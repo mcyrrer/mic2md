@@ -9,7 +9,7 @@ from mic2md import cli, web
 from mic2md.writer import SessionType, session_path, write_final
 
 
-def _session(out, started, title, kind=SessionType.MEETING, tags="", summary=None, raw="hello"):
+def _session(out, started, title, kind=SessionType.meeting, tags="", summary=None, raw="hello"):
     path = session_path(out, started, title, kind)
     path.parent.mkdir(parents=True, exist_ok=True)
     meta = {"date": started.isoformat(), "meeting": title, "type": kind.value}
@@ -22,7 +22,7 @@ def _session(out, started, title, kind=SessionType.MEETING, tags="", summary=Non
 @pytest.fixture
 def out(tmp_path):
     _session(tmp_path, datetime(2026, 9, 1, 10, 0, 0), "Old plan", tags="release", summary="S1")
-    _session(tmp_path, datetime(2026, 9, 2, 11, 0, 0), "Ideas", SessionType.THOUGHTS, tags="misc")
+    _session(tmp_path, datetime(2026, 9, 2, 11, 0, 0), "Ideas", SessionType.thoughts, tags="misc")
     return tmp_path
 
 
@@ -78,7 +78,7 @@ def test_search_title_case_insensitive(client):
 
 def test_session_page_has_summary_notes_transcript(out, client):
     path = next(out.rglob("*old-plan.md"))
-    path.write_text(path.read_text() + "\nNOTE: [00:00:05] remember this\n")
+    path.write_text(path.read_text() + "\n[00:00:05] NOTE: remember this\n")
     r = client[0].get("/s/" + path.relative_to(out).as_posix())
     assert r.status_code == 200
     for h in ("<h2>Summary</h2>", "<h2>Notes</h2>", "<h2>Transcript</h2>"):
