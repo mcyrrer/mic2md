@@ -43,6 +43,7 @@ src/mic2md/
   index.py        index.md builder (scans transcripts/**/ front matter), migrate_flat()
   writer.py       SessionWriter (incremental append), write_final(), parse_document()
   keys.py         KeyReader (stdin cbreak, non-blocking) + parse_keys, for typed notes
+  web.py          `mic2md web` (alias `w`): read-only stdlib http.server UI on 127.0.0.1
   ui.py           rich LiveView: fullscreen Layout (header, transcript panel, session sidebar
                   ≥100 cols, mic history footer) or inline partial line + status bar
 tests/            pytest; pure-logic tests with synthetic audio and httpx.MockTransport
