@@ -1473,6 +1473,51 @@ def reindex(
     console.print(f"[green]✔ Updated[/] {index.update(output_dir)}", soft_wrap=True)
 
 
+@app.command("web")
+def web(
+    ctx: typer.Context,
+    output_dir: Annotated[
+        Path,
+        typer.Option(
+            "--output-dir",
+            "-o",
+            envvar="MIC2MD_OUTPUT_DIR",
+            file_okay=False,
+            help="Folder that holds index.md and transcripts/.",
+        ),
+    ] = DEFAULT_OUTPUT_DIR,
+    port: Annotated[
+        int,
+        typer.Option("--port", "-p", envvar="MIC2MD_PORT", help="Port on 127.0.0.1."),
+    ] = 8765,
+    no_open: Annotated[bool, typer.Option("--no-open", help="Do not open the browser.")] = False,
+) -> None:
+    """Serve a read-only web page of your sessions on 127.0.0.1 (Ctrl+C stops it)."""
+    import webbrowser
+
+    from mic2md import web as web_ui
+
+    output_dir = _inherit(ctx, "output_dir", output_dir).expanduser()
+    if not output_dir.is_dir():
+        console.print(f"[red]No such folder:[/] {output_dir}")
+        raise typer.Exit(1)
+    try:
+        server = web_ui.make_server(output_dir, "127.0.0.1", port)
+    except OSError as e:
+        console.print(f"[red]Can't listen on port {port}:[/] {e}")
+        raise typer.Exit(1) from e
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    console.print(f"Serving {escape(str(output_dir))} at {url} (Ctrl+C to stop)", highlight=False)
+    if not no_open:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
 @app.command("models")
 def list_models() -> None:
     """List available Whisper models and whether they are downloaded."""
@@ -1491,6 +1536,7 @@ def list_models() -> None:
 app.command("p", short_help="Short for polish.")(polish)
 app.command("s", short_help="Short for summarize.")(summarize)
 app.command("n", short_help="Short for notes.")(notes)
+app.command("w", short_help="Short for web.")(web)
 
 
 if __name__ == "__main__":
