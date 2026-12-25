@@ -55,7 +55,7 @@ _KEYS = {
 _KEY = "|".join(_KEYS)
 _GROUP = re.compile(rf"\((?=(?:{_KEY})[ \t]*:)", re.I)
 _LOOKALIKE = re.compile(rf"\(\s*({_KEY})\s*:[\s:]*", re.I)
-_PAIR = re.compile(r"\s*([^\W\d_]+)\s*:\s*(.*?)\s*\Z", re.S)
+_PAIR = re.compile(r"\s*([^\W\d_]+)\s*:\s*(.*)\Z", re.S)
 _LINE = re.compile(r"(\s*(?:[-*+]|\d{1,9}[.)])\s+)(.*)\Z", re.S)
 _BOX = re.compile(r"\[(.?)\](?:\s+|\Z)")
 _LEADING = re.compile(r"\A(?:(?:[-*+]|#{1,6}|\[.?\])(?:\s+|\Z))+")
@@ -65,7 +65,7 @@ _ISO_DATE = re.compile(r"\d{4}-\d\d-\d\d")
 _PLUGIN_TAIL = re.compile(r"\s*(?:[⏫🔼🔽🔺⏬🔁➕🛫⏳📅✅❌🆔⛔🏁]|\^[\w-]+\s*\Z)")
 _DONE_ON = re.compile(r"\s*✅\ufe0f?\s*(?:\d{4}-\d\d-\d\d)?")
 _DUE_ON = re.compile(r"📅\ufe0f?\s*(\d{4}-\d\d-\d\d)")
-_HEADING = re.compile(r"#{1,6}\s+(.*?)\s*\Z")
+_HEADING = re.compile(r"#{1,6}\s+(.*)\Z")
 _ACTION_WORD = re.compile(
     r"\b(?:action|task|to-?do|next step|åtgärd|uppgift|att göra|nästa steg)", re.I
 )
@@ -161,7 +161,7 @@ def _parse_line(line: str, section: Kind | None) -> Item | None:
             pair = _PAIR.match(part)
             key = _KEYS.get(pair[1].casefold()) if pair else None
             if key and key not in values:
-                values[key] = pair[2]
+                values[key] = pair[2].rstrip()
             elif part.strip():
                 extra.append(part.strip())
         text, tail = rest[: groups[-1].start()].rstrip(), rest[end + 1 :]

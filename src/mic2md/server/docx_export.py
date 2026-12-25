@@ -22,7 +22,7 @@ from docx.text.run import Run
 from markdown_it.token import Token
 
 from mic2md.server import markdown
-from mic2md.server.export import Document, clock
+from mic2md.server.export import Document, TextLine, clock
 
 _CODE_FONT = "Courier New"
 _ALIGN = {"ta-center": WD_ALIGN_PARAGRAPH.CENTER, "ta-right": WD_ALIGN_PARAGRAPH.RIGHT}
@@ -198,7 +198,7 @@ class _Writer:
             tokens = markdown.parse(text)
         except markdown.TooComplex:
             self._run(self.paragraph(), self._notice, bold=True)
-            self.lines([(None, line) for line in text.split("\n") if line.strip()])
+            self.lines([TextLine(None, line) for line in text.split("\n") if line.strip()])
             return
         # One entry per open list: [its number, whether the item's marker is still to be placed].
         lists: list[list] = []
@@ -284,14 +284,14 @@ class _Writer:
         repeated.append(_element("tblHeader"))
         self.paragraph().paragraph_format.space_after = Pt(0)
 
-    def lines(self, lines: list[tuple[int | None, str]]) -> None:
-        for at, text in lines[:_MAX_PARAGRAPHS]:
+    def lines(self, lines: list[TextLine]) -> None:
+        for line in lines[:_MAX_PARAGRAPHS]:
             paragraph = self.paragraph()
             paragraph.paragraph_format.space_after = Pt(4)
-            if at is not None:
-                self._run(paragraph, clock(at) + "  ", bold=True)
-            self._run(paragraph, text)
-        rest = [text if at is None else f"{clock(at)}  {text}" for at, text in lines]
+            if line.at is not None:
+                self._run(paragraph, clock(line.at) + "  ", bold=True)
+            self._run(paragraph, line.box + line.text)
+        rest = [t.box + (t.text if t.at is None else f"{clock(t.at)}  {t.text}") for t in lines]
         for n in range(_MAX_PARAGRAPHS, len(rest), _MAX_PARAGRAPHS):
             self._run(self.paragraph(), " ¶ ".join(rest[n : n + _MAX_PARAGRAPHS]))
 

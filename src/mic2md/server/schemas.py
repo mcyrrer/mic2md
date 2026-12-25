@@ -129,7 +129,7 @@ class TagList(BaseModel):
 
 class SearchHit(BaseModel):
     at: int | None
-    field: Literal["title", "participants", "summary", "notes", "body", "original"]
+    field: Literal["title", "participants", "summary", "actions", "notes", "body", "original"]
     before: str
     match: str
     after: str

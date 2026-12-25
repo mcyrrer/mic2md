@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import re
 import threading
-import unicodedata
 from datetime import datetime
 from pathlib import Path
 
@@ -17,7 +16,9 @@ from mic2md.server.errors import ApiError
 from mic2md.server.schemas import ErrorBody, ImportRequest, Session
 from mic2md.server.sessions import SessionStore
 from mic2md.writer import (
+    INVISIBLE,
     MAX_TAGS,
+    clean_line,
     format_tags,
     import_document,
     is_sensitive,
@@ -38,24 +39,12 @@ log = logging.getLogger("mic2md.server")
 
 
 # Marks that change the reading direction, so a name can look like another: "gpj.exe" → "exe.jpg".
-_DIRECTION = {
-    *map(chr, (*range(0x202A, 0x202F), *range(0x2066, 0x206A))),
-    "\u200e",
-    "\u200f",
-    "\u061c",
-}
+_DIRECTION = dict.fromkeys((*range(0x202A, 0x202F), *range(0x2066, 0x206A), 0x200E, 0x200F, 0x061C))
 
 
 def one_line(text: str) -> str:
     """Without line breaks, control characters and direction marks."""
-    return "".join(
-        c for c in " ".join(text.split()) if unicodedata.category(c) != "Cc" and c not in _DIRECTION
-    )
-
-
-def _is_blank(text: str) -> bool:
-    """Whether nothing in it shows, e.g. only zero-width spaces."""
-    return all(unicodedata.category(c) in ("Cf", "Zs") for c in text)
+    return clean_line(text.translate(_DIRECTION))
 
 
 def _file_name(source_name: str) -> str:
@@ -82,7 +71,7 @@ def import_text(output_dir: Path, request: ImportRequest) -> Path:
     text = request.text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     meta, body = split_front_matter(text)
     meta = read_values(meta)
-    if not body.strip("\ufeff \t\n"):
+    if not INVISIBLE.sub("", body).strip():
         raise ApiError(422, "invalid", "text: There is no text.")
     if request.started.strip():
         if (when := _when(request.started)) is None:
@@ -97,7 +86,7 @@ def import_text(output_dir: Path, request: ImportRequest) -> Path:
             "write it as ISO 8601, e.g. 2026-09-23T20:15.",
         )
     title = one_line(request.title)
-    if title and _is_blank(title):
+    if title and not INVISIBLE.sub("", title).strip():
         raise ApiError(422, "invalid", "title: There is nothing to see in it.")
     language = request.language.strip().lower() or meta.get("language", "")
     if language not in LANGUAGE_NAMES:

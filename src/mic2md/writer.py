@@ -43,13 +43,19 @@ def session_type(meta: dict[str, str]) -> SessionType:
 
 
 def atomic_write(
-    path: Path, content: str | bytes, *, sync: bool = False, mode: int | None = None
+    path: Path,
+    content: str | bytes,
+    *,
+    sync: bool = False,
+    mode: int | None = None,
+    new: bool = False,
 ) -> None:
     """Replace ``path`` in one step, through a temp file beside it that a failure removes.
 
     A new file is only readable by the user (0600) unless ``mode`` says otherwise; an existing one
     keeps its mode. ``sync`` waits until the content is on the disk, for text that something else
-    is about to replace.
+    is about to replace. With ``new`` a file that already has the name is left alone:
+    FileExistsError.
     """
     data = content.encode("utf-8") if isinstance(content, str) else content
     with contextlib.suppress(FileNotFoundError):
@@ -65,7 +71,10 @@ def atomic_write(
         if mode is not None:
             with contextlib.suppress(OSError):  # then it stays 0600
                 tmp.chmod(mode)
-        tmp.replace(path)
+        if new:
+            _move_to_new(tmp, path)
+        else:
+            tmp.replace(path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -79,10 +88,27 @@ def atomic_write(
                 os.close(folder)
 
 
+def _move_to_new(tmp: Path, path: Path) -> None:
+    """Rename, but never over another file, also not one that got the name just now."""
+    try:
+        os.link(tmp, path)
+    except FileExistsError:
+        raise
+    except OSError:  # a file system without hard links: take the name with an empty file
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        try:
+            tmp.replace(path)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+    else:
+        tmp.unlink()
+
+
 # Control characters but for \n and \t: they can hide text, and move or reprogram a terminal.
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 # Invisible characters (Unicode's category Cf), such as a byte order mark or a zero-width space.
-_INVISIBLE = re.compile(
+INVISIBLE = re.compile(
     "[\u00ad\u0600-\u0605\u061c\u06dd\u070f\u08e2\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff"
     "\ufff9-\ufffb\U000110bd\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0001-\U000e007f]"
 )
@@ -105,7 +131,7 @@ _SENSITIVE = re.compile(r"[\s\-\"'{?]*sensitive\b[\s\"']*(.*)\Z", re.I | re.S)
 
 def _sensitive_value(line: str) -> str | None:
     """What a line (or key) that starts with the word sensitive says after it; else None."""
-    m = _SENSITIVE.match(_INVISIBLE.sub("", line))
+    m = _SENSITIVE.match(INVISIBLE.sub("", line))
     return m[1].strip().lstrip(":\uff1a=").strip().strip("\"'") if m else None
 
 
@@ -294,7 +320,7 @@ def _read_head(lines: Iterable[str]) -> tuple[list[str], int | None, bool]:
     opened: int | None = None
     for line in lines:
         head.append(line)
-        visible = _INVISIBLE.sub("", line)
+        visible = INVISIBLE.sub("", line)
         if _FENCE.fullmatch(visible):
             if opened is not None:
                 return head, opened, True
@@ -313,7 +339,7 @@ def split_front_matter(text: str) -> tuple[dict[str, str], str]:
     head, opened, closed = _read_head(io.StringIO(text, newline="\n"))
     if opened is None:
         # Something like " ---", "----" or "--- x".
-        dashes = head and _INVISIBLE.sub("", head[-1]).lstrip().startswith("---")
+        dashes = head and INVISIBLE.sub("", head[-1]).lstrip().startswith("---")
         return ({"sensitive": "true"} if dashes else {}), text
     if closed:
         meta = _parse_block("".join(head[opened + 1 : -1]))
@@ -337,7 +363,7 @@ def _parse_block(block: str) -> dict[str, str] | None:
     last = ""
     for line in lines:
         key, sep, value = (part.strip() for part in line.partition(":"))
-        key = _INVISIBLE.sub("", key).strip()
+        key = INVISIBLE.sub("", key).strip()
         if (mark := _sensitive_value(line)) is not None:
             # With duplicates, one that says yes wins.
             if not is_sensitive(meta):
@@ -365,7 +391,7 @@ def _set_line(head: str, key: str, value: str) -> str:
     """Front matter, with its dashes, with another value for ``key``. The rest of it stays as
     someone wrote it, also what this program can't read."""
     lines = head.splitlines(keepends=True)
-    end = max(i for i, line in enumerate(lines) if _FENCE.fullmatch(_INVISIBLE.sub("", line)))
+    end = max(i for i, line in enumerate(lines) if _FENCE.fullmatch(INVISIBLE.sub("", line)))
     new = f"{key}: {value}" + ("\r\n" if "\r\n" in head else "\n")
     old = [i for i, line in enumerate(lines[:end]) if re.match(rf"{key}[ \t]*:", line)]
     if old:
@@ -933,11 +959,14 @@ def import_document(output_dir: Path, started: datetime, meta: dict[str, str], b
     If a session (or the original left by a deleted one) already uses that second, the next
     free second is taken so the file name keeps the session pattern (and shows up in the index).
     """
+    content = render_front_matter(meta) + "\n" + body.strip() + "\n"
     path = free_session_path(output_dir, started, _file_title(meta), session_type(meta))
     new_folder = not path.parent.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        atomic_write(path, render_front_matter(meta) + "\n" + body.strip() + "\n")
+        atomic_write(path, content, sync=True, new=True)
+    except FileExistsError:  # a recording or another import took the name just now
+        return import_document(output_dir, started, meta, body)
     except BaseException:
         if new_folder:
             with contextlib.suppress(OSError):  # e.g. not empty after all

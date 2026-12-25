@@ -265,7 +265,7 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   Tests set `MIC2MD_CACHE_DIR`.
 - **Hostile text**: imports may be 2 MB of anything, so regexes on session text must be linear, and
   Markdown is parsed only through `server.markdown` (`parse` raises `TooComplex` after `MAX_STEPS`).
-- **Imported front matter** goes through `yaml_values.read_values` (quotes, comments), in the CLI and
+- **Imports** never replace a file: `writer.atomic_write(new=True)`. Their front matter goes through `yaml_values.read_values` (quotes, comments), in the CLI and
   the API.
 - **Glossary**: `--glossary` / `<output_dir>/glossary.txt` (`cli._glossary_terms`,
   `transcriber.read_glossary`). `transcriber.build_vocabulary` joins meeting, participants and

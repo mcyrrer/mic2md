@@ -919,7 +919,16 @@ def test_spans_are_what_fts_finds():
         )
         query = " ".join(rnd.sample([*words, "bud", "åt", "BUDGET"], rnd.choice([1, 1, 2])))
         terms = search._terms(query)
-        search._store(db, [(str(n), "", search._Doc((text, "", "", "", "", ""), ([],) * 6, False))])
+        search._store(
+            db,
+            [
+                (
+                    str(n),
+                    "",
+                    search._Doc((text, *[""] * (len(FIELDS) - 1)), ([],) * len(FIELDS), False),
+                )
+            ],
+        )
         match = " ".join(t.quoted for t in terms)
         found = db.execute(
             "SELECT count(*) FROM docs JOIN files ON files.id = docs.rowid "
@@ -971,3 +980,30 @@ def test_a_failed_change_is_undone(out):
         raise ZeroDivisionError
     assert not db.in_transaction
     assert db.execute("SELECT count(*) FROM files").fetchone()[0] == 0
+
+
+def test_actions_and_decisions_have_their_own_place(out, client):
+    path = _session(out, datetime(2026, 9, 1), "A", polished="Texten")
+    block = (
+        "<!-- mic2md:actions -->\n## Actions\n\n"
+        "- [ ] Rätta **login** (owner: Erik Lund?; at: 00:09:20)\n- [x] Boka rum\n\n"
+        "## Decisions\n\n- Flytta releasen (at: 00:16:20)\n\n"
+        "<!-- mic2md:suggested a1f0c2d9@560:3fa.9bc -->\n<!-- /mic2md:actions -->\n\n---\n\n"
+    )
+    path.write_text(path.read_text().replace("Texten", block + "Texten"))
+    hit = {"field": "actions", "at": 560, "before": "Rätta ", "match": "login"}
+    assert _hits(client, "login") == [{**hit, "after": " (Erik Lund)"}]
+    assert [(h["field"], h["at"]) for h in _hits(client, "rum")] == [("actions", None)]
+    assert [(h["field"], h["at"]) for h in _hits(client, "releasen")] == [("actions", 980)]
+    assert [h["field"] for h in _hits(client, "lund")] == ["actions"]
+    assert _titles(client, "suggested") == _titles(client, "a1f0c2d9") == []
+
+
+@pytest.mark.parametrize("line", ["# a{}b", "- [ ] a (owner: x{}y)"])
+def test_odd_actions_are_read_in_linear_time(out, client, line):
+    path = _session(out, datetime(2026, 9, 1), "A", polished="x")
+    block = "<!-- mic2md:actions -->\n" + line.format(" " * 400_000)
+    path.write_text(path.read_text() + block + "\n<!-- /mic2md:actions -->\n")
+    started = time.monotonic()
+    _find(client, "x")
+    assert time.monotonic() - started < 5

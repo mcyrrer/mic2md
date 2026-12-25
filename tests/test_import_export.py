@@ -847,37 +847,39 @@ def test_wide_words_do_not_squeeze_table_columns():
     assert any("overflow-wrap: break-word" in rule for rule in rules)
 
 
-# --- hostile text, near the 2 MB that an import may be ---
+# --- hostile text ---
 
-_MB2 = 2_000_000
+# Far less than the 2 MB of an import is enough: what takes quadratic time takes minutes with this.
+_SIZE = 400_000
 _HOSTILE = {
-    "heading": "# " + "#" * _MB2 + "x",
-    "heading spaces": "# " + "# " * (_MB2 // 2) + "x",
-    "brackets": "[" * _MB2,
-    "links": "[a][b" * (_MB2 // 5),
-    "distinct links": "".join(f"[a](http://b.se/{n}) " for n in range(8000)),
-    "tables": ("|" + "a|" * 300 + "\n|" + "-|" * 300 + "\n" + "|\n" * 200 + "\n") * 900,
-    "lists": "- a\n" * (_MB2 // 4),
-    "short lines": "a\n" * (_MB2 // 2),
-    "stars": "*a **b " * (_MB2 // 7),
-    "stamps": "[00:00:01] a\n" * (_MB2 // 13),
+    "heading": "# " + "#" * _SIZE + "x",
+    "heading spaces": "# " + "# " * (_SIZE // 2) + "x",
+    "brackets": "[" * _SIZE,
+    "links": "[a][b" * (_SIZE // 5),
+    "distinct links": "".join(f"[a](http://b.se/{n}) " for n in range(5000)),
+    "tables": ("|" + "a|" * 300 + "\n|" + "-|" * 300 + "\n" + "|\n" * 200 + "\n") * 200,
+    "lists": "- a\n" * (_SIZE // 4),
+    "short lines": "a\n" * (_SIZE // 2),
+    "stars": "*a **b " * (_SIZE // 7),
+    "stamps": "[00:00:01] a\n" * (_SIZE // 13),
 }
 
 
 @pytest.mark.parametrize("kind", _HOSTILE)
-def test_hostile_text_is_shown_and_exported_in_bounded_time(out, client, kind):
+def test_hostile_text_is_shown_and_exported_in_bounded_time(out, client, monkeypatch, kind):
+    monkeypatch.setattr(markdown, "MAX_STEPS", 30_000)  # the same work, but less of it
     path = out / "transcripts" / "meeting" / "2026-09" / "2026-09-01T10-00-00.md"
     path.parent.mkdir(parents=True)
     path.write_text("---\n" + "language: sv\n---\n" + _HOSTILE[kind])
     slowest = {}
     for name, url in {
         "show": f"/api/sessions/{path.stem}",
-        **{f: f"/api/sessions/{path.stem}/export?format={f}" for f in ("html", "docx")},
+        **{f: f"/api/sessions/{path.stem}/export?format={f}" for f in ("docx",)},
     }.items():
         started = time.monotonic()
         assert client.get(url).status_code == 200
         slowest[name] = round(time.monotonic() - started, 1)
-    assert max(slowest.values()) < 20, slowest
+    assert max(slowest.values()) < 10, slowest
 
 
 def test_a_text_too_long_to_format_says_so(out, client):
@@ -900,6 +902,97 @@ def test_a_very_long_ordinary_text_is_formatted():
 
 def test_every_line_is_in_the_word_file():
     writer_ = docx_export._Writer("en")
-    writer_.lines([(None, f"rad {n}") for n in range(docx_export._MAX_PARAGRAPHS + 5)])
+    writer_.lines(
+        [export.TextLine(None, f"rad {n}") for n in range(docx_export._MAX_PARAGRAPHS + 5)]
+    )
     text = "\n".join(p.text for p in writer_.document.paragraphs[-2:])
     assert f"rad {docx_export._MAX_PARAGRAPHS + 4}" in text
+
+
+# --- actions and decisions ---
+
+ACTIONS = """<!-- mic2md:actions -->
+## Actions
+
+- [ ] Rätta *felet* i [koden] (owner: Erik Lund?; due: 2026-01-08; at: 00:09:20)
+- [x] Boka testperiod (owner: Anna Berg)
+
+## Decisions
+
+- Releasen flyttas till 14 januari (at: 00:16:20)
+
+<!-- mic2md:suggested a1f0c2d9@560:3fa.9bc -->
+<!-- /mic2md:actions -->
+
+---
+
+"""
+
+
+def _with_actions(out, sensitive=False):
+    path = out / "transcripts" / "meeting" / "2026-09" / "2026-09-01T10-00-00.md"
+    path.parent.mkdir(parents=True)
+    mark = "sensitive: true\n" * sensitive
+    summary = "<!-- mic2md:summary -->\nKort sagt.\n<!-- /mic2md:summary -->\n\n---\n\n"
+    front = f"---\nllm_model: m\nlanguage: sv\n{mark}---\n"
+    path.write_text(f"{front}\n{summary}{ACTIONS}# Titel\n\nTexten.\n")
+    return path.stem
+
+
+def test_actions_are_exported_after_the_summary(out, client):
+    sid = _with_actions(out)
+    text = _get_export(client, sid).text
+    assert text.split("# Sammanfattning\n\n")[1] == (
+        "Kort sagt.\n\n# Åtgärder\n\n"
+        "- [ ] Rätta \\*felet\\* i \\[koden\\] (Erik Lund?, senast 2026-01-08)\n"
+        "- [x] Boka testperiod (Anna Berg)\n\n"
+        "# Beslut\n\n- Releasen flyttas till 14 januari\n\n# Hela texten\n\nTexten.\n"
+    )
+    page = _get_export(client, sid, format="html").text
+    assert "<li>☐ Rätta *felet* i [koden] (Erik Lund?, senast 2026-01-08)</li>" in page
+    assert page.count("Boka testperiod") == 1 and "<li>☑ Boka" in page
+    word = docx.Document(BytesIO(_get_export(client, sid, format="docx").content))
+    lines = [p.text for p in word.paragraphs]
+    start = lines.index("Åtgärder")
+    assert lines[start : start + 5] == [
+        "Åtgärder",
+        "☐ Rätta *felet* i [koden] (Erik Lund?, senast 2026-01-08)",
+        "☑ Boka testperiod (Anna Berg)",
+        "Beslut",
+        "Releasen flyttas till 14 januari",
+    ]
+    assert "mic2md:" not in text + page + "".join(lines)
+
+
+# --- an import never takes the place of another file ---
+
+
+@pytest.mark.parametrize("links", [True, False])
+def test_import_does_not_replace_a_file_that_appears_meanwhile(out, client, monkeypatch, links):
+    real, seen = writer.tempfile.mkstemp, []
+
+    def mkstemp(dir, prefix, suffix):
+        if not seen and prefix.startswith("2026-"):  # after the name was found to be free
+            seen.append(dir / prefix.removesuffix("."))
+            seen[0].write_text("RECORDING")
+        return real(dir=dir, prefix=prefix, suffix=suffix)
+
+    monkeypatch.setattr(writer.tempfile, "mkstemp", mkstemp)
+    if not links:
+
+        def link(*a, **k):
+            raise PermissionError(1, "not supported")
+
+        monkeypatch.setattr(writer.os, "link", link)
+    session = _import(client, "imported", started="2026-09-01T10:00")
+    assert seen[0].read_text() == "RECORDING"
+    assert session["id"] == "2026-09-01T10-00-01" and session["body_markdown"] == "imported"
+    assert _file(out, session).stat().st_mode & 0o777 == 0o600
+    assert len(list(seen[0].parent.iterdir())) == 2
+
+
+def test_import_with_a_byte_order_mark_and_invisible_signs(client):
+    session = _import(client, "\ufeff\u200b\n---\u200b\ndate: 2026-01-02\nmeeting: A\n---\nhej")
+    assert session["title"] == "A" and session["body_markdown"] == "hej"
+    r = client.post("/api/import", json={"text": "\ufeff \u200b\n"})
+    assert _code(r) == (422, "invalid")

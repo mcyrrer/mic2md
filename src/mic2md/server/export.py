@@ -9,17 +9,18 @@ import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from html import escape
-from typing import Literal
+from typing import Literal, NamedTuple
 from urllib.parse import quote
 
 from fastapi import APIRouter, Request
 from fastapi.responses import Response
 
+from mic2md.actions import HEADINGS
 from mic2md.index import PRIVATE_TITLE
 from mic2md.server import markdown
 from mic2md.server.auth import OWN_CSP
 from mic2md.server.importing import one_line
-from mic2md.server.schemas import ErrorBody, Line, Note, Session
+from mic2md.server.schemas import Action, ErrorBody, Line, Note, Session
 from mic2md.server.sessions import SessionStore
 from mic2md.transcriber import split_uncertain
 from mic2md.writer import NOTES_HEADINGS, format_duration
@@ -31,6 +32,8 @@ _LABELS = {
         "date": "Date",
         "participants": "Participants",
         "summary": "Summary",
+        **HEADINGS["en"],
+        "due": "due",
         "body": "Full text",
         "notes": NOTES_HEADINGS["en"],
         "original": "Original transcript",
@@ -41,6 +44,8 @@ _LABELS = {
         "date": "Datum",
         "participants": "Deltagare",
         "summary": "Sammanfattning",
+        **HEADINGS["sv"],
+        "due": "senast",
         "body": "Hela texten",
         "notes": NOTES_HEADINGS["sv"],
         "original": "Ursprunglig text",
@@ -96,11 +101,23 @@ PAGE_CSP = (
 )
 
 
+class TextLine(NamedTuple):
+    """Plain text, not Markdown."""
+
+    at: int | None
+    text: str
+    done: bool | None = None  # None: not something to do
+
+    @property
+    def box(self) -> str:
+        return "" if self.done is None else "☑ " if self.done else "☐ "
+
+
 @dataclass(frozen=True)
 class Section:
     heading: str
     markdown: str = ""
-    lines: list[tuple[int | None, str]] = field(default_factory=list)  # plain text, not Markdown
+    lines: list[TextLine] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -126,8 +143,14 @@ def _plain(text: str) -> str:
     )
 
 
-def _lines(items: list[Line] | list[Note]) -> list[tuple[int | None, str]]:
-    return [(item.at, item.text) for item in items]
+def _lines(items: list[Line] | list[Note]) -> list[TextLine]:
+    return [TextLine(item.at, item.text) for item in items]
+
+
+def _to_do(action: Action, due: str) -> TextLine:
+    owner = action.owner + "?" * bool(action.owner and not action.owner_confirmed)  # as in the file
+    details = ", ".join(d for d in (owner, action.due and f"{due} {action.due}") if d)
+    return TextLine(None, action.text + (f" ({details})" if details else ""), action.done)
 
 
 def build(session: Session, *, notes: bool = False, original: bool = False) -> Document:
@@ -144,6 +167,12 @@ def build(session: Session, *, notes: bool = False, original: bool = False) -> D
     sections = []
     if session.summary:
         sections.append(Section(label["summary"], _MARKER.sub("", session.summary).strip()))
+    if session.actions:
+        to_do = [_to_do(a, label["due"]) for a in session.actions]
+        sections.append(Section(label["action"], lines=to_do))
+    if session.decisions:
+        decided = [TextLine(None, d.text) for d in session.decisions]
+        sections.append(Section(label["decision"], lines=decided))
     if body:
         # The polished text's own title says more than "Full text", unless it is the same.
         repeated = own_title.casefold() in ("", title.casefold())
@@ -186,8 +215,11 @@ def to_markdown(doc: Document) -> str:
         if section.lines:
             parts.append(
                 "\n".join(
-                    "- " + (f"**{clock(at)}** " if at is not None else "") + _escape_markdown(text)
-                    for at, text in section.lines
+                    "- "
+                    + ("" if done is None else "[x] " if done else "[ ] ")
+                    + (f"**{clock(at)}** " if at is not None else "")
+                    + _escape_markdown(text)
+                    for at, text, done in section.lines
                 )
             )
     return "\n\n".join(parts) + "\n"
@@ -196,15 +228,15 @@ def to_markdown(doc: Document) -> str:
 def to_html(doc: Document) -> str:
     """A page of its own, for the browser's print dialog. Contains no script."""
 
-    def line(at: int | None, text: str) -> str:
-        stamp = f"<time>{clock(at)}</time> " if at is not None else ""
-        return f"<li>{stamp}{escape(text)}</li>\n"
+    def item(line: TextLine) -> str:
+        stamp = f"<time>{clock(line.at)}</time> " if line.at is not None else ""
+        return f"<li>{line.box}{stamp}{escape(line.text)}</li>\n"
 
     facts = "".join(f"<div><dt>{escape(n)}</dt><dd>{escape(v)}</dd></div>\n" for n, v in doc.facts)
     sections = "".join(
         f"<section>\n<h1>{escape(s.heading)}</h1>\n"
         + (markdown.render(s.markdown, doc.language) if s.markdown else "")
-        + (f'<ul class="lines">\n{"".join(line(*i) for i in s.lines)}</ul>\n' if s.lines else "")
+        + (f'<ul class="lines">\n{"".join(map(item, s.lines))}</ul>\n' if s.lines else "")
         + "</section>\n"
         for s in doc.sections
     )
@@ -253,8 +285,9 @@ def create_router(store: SessionStore) -> APIRouter:
         notes: bool = False,
         original: bool = False,
     ) -> Response:
-        """Title, date, participants, summary and text. Your typed notes and the original transcript
-        only with `notes=1` and `original=1`. `html` is a page to print, shown in the browser."""
+        """Title, date, participants, summary, actions, decisions and text. Your typed notes and
+        the original transcript only with `notes=1` and `original=1`. `html` is a page to print,
+        shown in the browser."""
         session = store.get(session_id)
         doc = build(session, notes=notes, original=original)
         kind = "attachment"

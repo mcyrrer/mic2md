@@ -159,8 +159,8 @@ Upper and lower case are the same. Accents are not: `horn` doesn't find `hörn`.
 
 | Field | |
 |---|---|
-| `field` | `title`, `participants`, `summary`, `notes`, `body` (the polished text) or `original`. What the original says is left out if the polished text has the words in the same section |
-| `at` | The nearest time before it: the line's own in `notes` and `original`, that of the section in `body`. `null` when there is none |
+| `field` | `title`, `participants`, `summary`, `actions` (text and owner of actions, and decisions), `notes`, `body` (the polished text) or `original`. What the original says is left out if the polished text has the words in the same section |
+| `at` | The nearest time before it: the line's own in `actions`, `notes` and `original`, that of the section in `body`. `null` when there is none |
 | `before`, `match`, `after` | Plain text, not HTML or Markdown: at most about 60, 100 and 100 characters. `…` shows that a line goes on |
 
 **Sensitive sessions** are found by their text and title, but with the empty fields of the list and
@@ -200,7 +200,7 @@ follow the date, language and type. A date that can't be read is an error (`inva
 
 ### `GET /api/sessions/{id}/export`
 
-The session as a file: title, date, participants, summary and polished text (or the raw text, if it was
+The session as a file: title, date, participants, summary, actions, decisions and polished text (or the raw text, if it was
 never polished).
 
 | Parameter | |

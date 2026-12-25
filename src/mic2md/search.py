@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import NamedTuple, TypeVar
 from urllib.parse import quote
 
-from mic2md import index, settings
+from mic2md import actions, index, settings
 from mic2md.content import decode, original_text
 from mic2md.transcriber import split_uncertain
 from mic2md.writer import (
@@ -45,12 +45,13 @@ from mic2md.writer import (
 )
 
 T = TypeVar("T")
-SCHEMA = 2  # raise it when the tables or what is put in them change
+SCHEMA = 3  # raise it when the tables or what is put in them change
 # The columns, with how much a word there counts. In this order in ``docs``.
 FIELDS = {
     "title": 10.0,
     "participants": 5.0,
     "summary": 3.0,
+    "actions": 3.0,  # and decisions
     "notes": 3.0,
     "body": 1.0,
     "original": 0.5,  # mostly says the same as the polished text
@@ -154,7 +155,7 @@ def _plain_line(line: str) -> str:
     return line.strip()
 
 
-Places = list[tuple[int, int]]  # (where in the text it starts, seconds)
+Places = list[tuple[int, int | None]]  # (where in the text it starts, seconds)
 
 
 def _markdown_text(text: str) -> tuple[str, Places]:
@@ -186,6 +187,18 @@ def _stamped_text(lines: list[str]) -> tuple[str, Places]:
     return "\n".join(texts), places
 
 
+def _actions_text(text: str) -> tuple[str, Places]:
+    """A line for every action, with its owner, and every decision."""
+    lines, places, length = [], [], 0
+    for found in actions.read(text):
+        for item, _, _ in found:
+            line = _plain_line(_clean(item.text)) + (f" ({_clean(item.owner)})" * bool(item.owner))
+            places.append((length, item.at))
+            lines.append(line)
+            length += len(line) + 1
+    return "\n".join(lines), places
+
+
 @dataclass(frozen=True)
 class _Doc:
     texts: tuple[str, ...] = ("",) * len(FIELDS)
@@ -203,6 +216,7 @@ def _document(output_dir: Path, path: Path, text: str) -> _Doc:
         (_clean(meta.get("meeting", "")), []),
         (_clean(meta.get("participants", "")), []),
         (_markdown_text(_clean(extract_summary(text) or ""))[0], []),
+        _actions_text(text),
         _stamped_text([_clean(note) for note in extract_notes(text)]),
         _markdown_text(_clean(body)),
         _stamped_text(said.split("\n")),
