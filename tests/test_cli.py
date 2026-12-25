@@ -1705,3 +1705,27 @@ def test_a_link_to_a_session_is_not_replaced(tmp_path, llm_calls, command):
     assert _invoke(command, link, "-o", tmp_path).exit_code == 0
     assert link.is_symlink() and "LLM text." in f.read_text()
     assert not (tmp_path / "link.raw.md").exists()
+
+
+def test_import_reads_yaml_as_the_api_does(tmp_path):
+    from typer.testing import CliRunner
+
+    from mic2md import cli
+
+    def notes(front):
+        text = f"---\n{front}\n---\nhej"
+        args = ["notes", "-o", str(tmp_path / "out")]
+        result = CliRunner().invoke(cli.app, args, input=text)
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    notes(
+        "date: \"2026-09-23T10:00\" # x\nlanguage: SV # x\ntype: 'thoughts'\n"
+        'meeting: "Budget: Q4"\nparticipants: "Bo, Åsa"'
+    )
+    (path,) = (tmp_path / "out" / "transcripts").rglob("*.md")
+    assert path.parent.parent.name == "thoughts" and path.name == "2026-09-23T10-00-00-budget-q4.md"
+    text = path.read_text()
+    assert "\nlanguage: sv\n" in text and "\nmeeting: Budget: Q4\n" in text
+    assert "\nparticipants: Bo, Åsa\n" in text
+    assert "Can't read the date" in notes("date: i går")

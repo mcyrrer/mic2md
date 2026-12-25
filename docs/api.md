@@ -54,6 +54,8 @@ Refused with 403, also with a valid key:
 | `method_not_allowed` | 405 | The address exists but doesn't support the method |
 | `too_large` | 413 | The body is over 1 MB, or 2 MB for an import |
 | `invalid` | 422 | A parameter or field is wrong; the message says which |
+| `invalid_date` | 422 | An import: the date in the text's front matter can't be read, and `started` is empty |
+| `busy` | 503 | Three searches are already running, or another program keeps the search index. Try again in a moment |
 | `internal` | 500 | E.g. a session file that can't be read |
 
 ## Calls
@@ -99,7 +101,9 @@ The id is the file name without `.md`. Everything in the list item, plus:
 | `actions`, `decisions`, `job` | Always empty so far |
 
 The HTML contains no raw HTML or images from the file, and only `http`, `https`, `mailto` and
-`#fragment` links. Aligned table cells have the class `ta-left`, `ta-center` or `ta-right`.
+`#fragment` links. Aligned table cells have the class `ta-left`, `ta-center` or `ta-right`. A text that is
+too long or complex to format (over a million characters, or e.g. many thousands of brackets) comes as a
+sentence that says so, in the session's language, and the text as it is in a `<pre>`.
 
 ### `GET /api/tags`
 
@@ -109,11 +113,11 @@ it first, then most used, then alphabetical with å, ä, ö last. `limit` is 8 b
 ### `GET /api/search`
 
 `{"total": 1, "items": [{"session": {…}, "hits": [{"at": 560, "field": "body", "before": "The ",
-"match": "budget", "after": " is due"}]}]}`. Most relevant first; of about equally relevant ones, the newest.
+"match": "budget", "after": " is due"}]}], "indexing": null}`. Most relevant first; of about equally relevant ones, the newest.
 
 | Parameter | |
 |---|---|
-| `q` | At most 200 characters. Every word must be in the session, not necessarily together. The last word also matches as the beginning of a longer one, if it has two letters or more. No operators: quotes, `*`, `-` and the like are ordinary signs. Without a letter or digit nothing is found |
+| `q` | At most 200 characters. Every word must be in the session, not necessarily together. A word of three letters or more also matches the beginning of a longer one; the last word from two letters. Other parts of a word aren't found: `möte` finds `mötesrum` but not `budgetmöte`. No operators: quotes, `*`, `-` and the like are ordinary signs. Without a letter or digit nothing is found |
 | `type`, `tag` | As for the list |
 | `person` | A part of a participant's name |
 | `from`, `to` | Dates (`2026-09-23`), both inclusive |
@@ -132,8 +136,10 @@ Upper and lower case are the same. Accents are not: `horn` doesn't find `hörn`.
 **Sensitive sessions** are found by their text and title, but with the empty fields of the list and
 without `hits`. They are not found by tag or person.
 
-The first search reads every session, which can take some seconds. Later ones only read files that
-changed. The index is a cache outside the output folder; see [security](security.md#the-search-index).
+The server indexes the sessions in the background when it starts, newest first; 2000 hours of speech take
+about 15 seconds. A search doesn't wait for that. Until it is done, `indexing` is `{"done": 50, "total":
+2000}` and the answer only covers the sessions that are done, so ask again. Otherwise `indexing` is
+`null`, and changes in the files are always included. The index is a cache outside the output folder; see [security](security.md#the-search-index).
 
 ### `POST /api/import`
 
@@ -158,7 +164,8 @@ jq -n --rawfile text notes.md '{text: $text, title: "Budget", tags: ["q4"], sour
 | `source_name` | A file name, saved as `source: imported (notes.md)`. A path is cut to its last part |
 
 Everything but `text` may be left out or empty. Then front matter at the top of the text decides, as with
-`mic2md notes`, else now, `en` and `meeting`. Front matter can also mark the text as sensitive;
+`mic2md notes`, else now, `en` and `meeting`. Values may be in quotes, as YAML allows, and a comment may
+follow the date, language and type. A date that can't be read is an error (`invalid_date`). Front matter can also mark the text as sensitive;
 `"sensitive": false` doesn't change that. Its tags are kept after yours. The body is at most 2 MB.
 
 ### `GET /api/sessions/{id}/export`

@@ -90,7 +90,8 @@ reader/writer threads per external CLI call, joined before returning.
   list is cached per file by time and size), `markdown.py` makes harmless HTML. Holds no state of its
   own that matters: Markdown files stay the source of truth. Imported only by that command.
 - **`search.py`** — Full-text search in the sessions (SQLite FTS5). The database is a cache outside
-  the output folder, compared with the files before every search and rebuilt when needed.
+  the output folder, compared with the files before every search. A thread builds it in small batches from when
+  the server starts; searches answer from what is there.
 - **`settings.py`** — The user's config folder and the API key in it, and where the search index is.
 
 ## Key Use Cases

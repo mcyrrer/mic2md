@@ -35,6 +35,12 @@ def _session(out, started, title="", kind=SessionType.meeting, raw="hello", poli
     return path
 
 
+@pytest.fixture(autouse=True)
+def cache(tmp_path_factory, monkeypatch):
+    """The search index, which the server builds when it starts."""
+    monkeypatch.setenv("MIC2MD_CACHE_DIR", str(tmp_path_factory.mktemp("cache")))
+
+
 @pytest.fixture
 def out(tmp_path):
     folder = tmp_path / "out"

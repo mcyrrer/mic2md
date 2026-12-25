@@ -46,6 +46,7 @@ src/mic2md/
   writer.py       SessionWriter (incremental append), write_final(), parse_document()
   keys.py         KeyReader (stdin cbreak, non-blocking) + parse_keys, for typed notes
   search.py       SearchIndex: SQLite FTS5 over all sessions, for `GET /api/search`
+  yaml_values.py  read_values(): front matter by other programs, for imports
   content.py      decode() and original_text(): tolerant reading, shared by server and search
   settings.py     config_dir() (`MIC2MD_CONFIG_DIR`, else XDG, else ~/.config/mic2md) and api_key()
   server/         `mic2md web` (alias `w`): FastAPI on 127.0.0.1, see docs/api.md
@@ -181,11 +182,20 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
 - **Local calls skip proxies**: httpx calls to an Ollama on this machine use `trust_env=False`, or
   `HTTP_PROXY` and the macOS system proxy would get the text.
 - **Search index** (`search.py`): a cache in `settings.search_dir()`, never in the output folder; it
-  holds private text (0600, `secure_delete`). `_refresh` compares times, size and inode of session and
-  original before every search. Raise `search.SCHEMA` when tables or indexed text change. Queries are
-  always quoted (`_match_expression`), never FTS5 syntax. Locked or unusable → in memory. Code that
-  deletes a session calls `SearchIndex.refresh()`; `mic2md reindex` calls `search.clear`. Sensitive
-  sessions never get hits. Tests set `MIC2MD_CACHE_DIR`.
+  holds private text (0600, `secure_delete`). `_changes` compares times, size and inode of session and
+  original. A search (`_take_in`) reads a few changed files itself; the thread (`start`/`stop`, hooks of
+  `Lifecycle`) does the rest in committed batches, newest first, and nothing is parsed while the file
+  lock is held. A big file is noted in `trying` before it is read, so one that ends the program is given
+  up. In use by another program → try later (`Busy`, 503); unusable → in memory. Deletions put `purge`
+  in `todo`: the thread copies the rest to a new file, since FTS5 leaves single words. Raise
+  `search.SCHEMA` when tables or indexed text change. Queries are always quoted (`_terms`), never FTS5
+  syntax; `_spans` finds the places, not `highlight()` (quadratic). Code that deletes a session calls
+  `SearchIndex.refresh()`; `mic2md reindex` calls `search.clear`. Sensitive sessions never get hits.
+  Tests set `MIC2MD_CACHE_DIR`.
+- **Hostile text**: imports may be 2 MB of anything, so regexes on session text must be linear, and
+  Markdown is parsed only through `server.markdown` (`parse` raises `TooComplex` after `MAX_STEPS`).
+- **Imported front matter** goes through `yaml_values.read_values` (quotes, comments), in the CLI and
+  the API.
 - **Glossary**: `--glossary` / `<output_dir>/glossary.txt` (`cli._glossary_terms`,
   `transcriber.read_glossary`). `transcriber.build_vocabulary` joins meeting, participants and
   terms (≤600 chars) into `Transcriber.vocabulary`, which leads every Whisper prompt. The LLM

@@ -38,9 +38,11 @@ No microphone, downloaded Whisper model, or running Ollama instance is required.
   web UI in Chromium with Playwright against `tests/ui/fake_server.py`, an in-memory stand-in for
   the API that uses the same security headers. `SHOTS=<folder>` saves screenshots.
 - **`test_search.py`** — the search index and `GET /api/search`: Swedish letters, hostile queries, hits,
-  files changed by others, damaged, locked and unusable databases.
+  files changed by others, damaged, locked and unusable databases, building in the background, and
+  what is left of deleted sessions. A fixture stops the threads.
 - **`test_import_export.py`** — import, size limits and the three export formats. Word files are read back
-  with python-docx, and their relationships and numbering are checked in the XML.
+  with python-docx, and their relationships and numbering are checked in the XML. Both files have
+  time limits for hostile text of 2 MB; most of the time goes there.
 - **`test_server.py`**, **`test_server_process.py`**, **`test_settings.py`** — the web server through FastAPI's `TestClient`
   (access rules, hostile files and Markdown), the key file, and one test that starts the real command
   and talks to it over a socket.

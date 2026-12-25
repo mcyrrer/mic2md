@@ -69,8 +69,13 @@ what the session files say, as plain text, so protect the disk and backups the s
 - The folder is 0700 and the files 0600; looser modes are set back. A folder that is a link or belongs to
   someone else isn't used. Never inside the output folder, which may be synced or shared.
 - If the database can't be used, the index is kept in memory while the server runs.
-- Text of a deleted or changed session is overwritten in the database at the next search, or when the
-  app itself deletes the session. After deleting files by hand, run `mic2md reindex`: it deletes the
+- Text of a deleted or changed session is overwritten in the database at the next search, at the
+  server's next start, or when the app itself deletes the session. SQLite can then still have a few
+  single words of it, without context. So after a deletion, or when a session is marked sensitive, the
+  server also makes a new database without them, some seconds later; for 2000 sessions that takes about 3
+  seconds. If the server is stopped before that, or another program uses the database, it is done later.
+  A session that is only edited can leave a few of its old words until the next time that happens.
+- After deleting files by hand when the server isn't running, run `mic2md reindex`: it deletes the
   database. A deleted file's blocks can stay on the disk, as with any file.
 - What you search for isn't saved or logged.
 - Hits never show text from a sensitive session.
