@@ -45,7 +45,9 @@ src/mic2md/
                   (polish), SUMMARY_PROMPT (summarize), check(), strip_wrapping(). Every call
                   takes a `cancel` event
   longtext.py     Token estimate, cutting a text in parts and joining polished parts (no model calls)
-  pipeline.py     process_session(): the LLM steps polish, tags and summary on a session file,
+  actions.py      The list of decisions and actions: read(), edit(), merge() (re-run), suggest() (LLM)
+  deadlines.py    resolve(): "on Friday" / "8 januari" → a date, or None if it isn't certain
+  pipeline.py     process_session(): the LLM steps polish, tags, actions, summary on a session file,
                   with events and a Result. No typer, rich or printing
   locks.py        file_lock() (threads + processes), try_flock()
   meetings.py     EventKit lookup of the meetings in progress (title + attendees) for front
@@ -107,9 +109,10 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   - raises `ConsentRequired` before sending a sensitive session to a cloud (`check_consent`; the CLI's
     `_may_send` asks first and then passes `allow_cloud=True`);
   - saves every finished step at once, and re-reads the file first: if it was edited while the model
-    worked, tags and summary go into the new text and polish fails, since it would replace the edit;
+    worked, tags, actions and summary go into the new text and polish fails, since it would replace the
+    edit (but not for a change in the actions block, which it carries over as it is by then);
   - keeps the steps that didn't finish in `failed:` (front matter), also those never run because an
-    earlier one failed, until they succeed. Only `tags` may fail without stopping the run;
+    earlier one failed, until they succeed. Only `tags` and `actions` may fail without stopping it;
   - runs `llm.check` first and reads the file after it: nothing slow between the consent check and the
     sending. `before_send` is called last of all, before every step; if it raises, nothing more is sent;
   - returns a `Result`; it never raises for a failed step. A callback that raises is ignored.
@@ -179,6 +182,16 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   accepts the older `voice2text:summary` markers from before the rename.
   `parse_document` strips that block so it is never fed back to the LLM as transcript;
   `insert_summary` replaces it in place; `polish` carries it over via `extract_summary`.
+- **Actions block** (`actions.py`): between `<!-- mic2md:actions -->` markers after the summary block, a
+  task list with `(owner: X?; due: YYYY-MM-DD; at: HH:MM:SS)`; `?` = not confirmed by the user. It is
+  the only store: Obsidian and `PATCH /api/sessions/{id}/actions/{n}` edit the same lines. The comment
+  `mic2md:suggested` holds hashes of what the LLM wrote. A line that still matches is the LLM's and
+  `merge()` may replace it; any other line is the user's and is never changed, dropped or doubled, and
+  what the user edited or removed isn't suggested again. `writer.find_actions` also finds a block that
+  has lost a marker. `parse_document` strips it, so it never reaches a model. Text from outside goes
+  through `clean_text`/`clean_owner`. The model gives deadlines as they were said; only
+  `deadlines.resolve` makes dates. A summary of a session that has been through this step
+  (`actions_model:`) gets a prompt without decisions and actions (`llm.summary_prompt`).
 - **Typed notes**: `n` while recording opens an editor (`RecordingScreen.handle_keys`, keys from
   `keys.KeyReader`, which uses cbreak so Ctrl+C still works) and saves with
   `RecordingEngine.add_note` (any thread). `SessionWriter.append_note` writes
@@ -213,7 +226,7 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   everything under `/api` needs the key. Raise `errors.ApiError(status, code, message)`; never put
   request input or paths in a message. Turn an id into a path only with `index.find_session`.
   HTML comes only from `server.markdown.render`. List items of sensitive sessions have no title,
-  tags or participants. Every `StreamingResponse` goes through `app.state.lifecycle.stream(...)`, or
+  tags or participants, and their actions and decisions no text or owner. Every `StreamingResponse` goes through `app.state.lifecycle.stream(...)`, or
   Ctrl+C hangs; work before stopping goes in `lifecycle.on_stop(...)`. Never send the key to a
   server that hasn't proved that it knows it (`running.login_code`). FastAPI's docs pages (CDN), telemetry and uvicorn's access log stay off. A new part of the
   API is a module with `create_router(...)`, included in `create_app`.
@@ -278,7 +291,7 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   No `--model` unless `--llm` is given, so Copilot picks its default.
 - **Ollama calls** set `think: false`, so reasoning models like qwen3.5 answer directly.
   `strip_wrapping` still removes `<think>` blocks and code fences as a fallback.
-- **Long texts are never cut off** (`llm._Calls`). Every step estimates its tokens
+- **Long texts are never cut off** (`llm.Calls`). Every step estimates its tokens
   (`longtext.estimate_tokens`, rather too many; checked against Qwen's tokenizers) and splits a text
   that doesn't fit: polish in parts with some preceding text in `<before>`, joined by
   `longtext.join`; summary from detailed notes of each part (`DIGEST_PROMPT`); tags per part,
@@ -287,7 +300,7 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   what doesn't fit without a word, so we send `truncate: false, shift: false`, and check the token
   counts of its last message for versions that don't know those. `TooLong` makes the step start again
   with shorter parts, at most twice. One failed part fails the step. `before_part` asks for consent
-  again before each further part. A new step must go through `_Calls` too.
+  again before each further part. A new step must go through `Calls` too.
 - **Fullscreen view** (default; `--no-fullscreen`, or stderr not a TTY, gives the inline
   status line): `cli.Screen` (KeyReader + `Live(screen=True)`) on the alternate screen.
   `_record` puts it on the caller's `ExitStack`, so it stays up from recording through

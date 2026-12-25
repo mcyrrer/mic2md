@@ -2,7 +2,7 @@
 
 `mic2md web` serves a JSON API and the web UI on `http://127.0.0.1:8765` (`--port` changes the
 port). Only programs on this computer can reach it. The exact schemas are in
-`/api/openapi.json`; this page covers what exists today, which is reading.
+`/api/openapi.json`; this page covers what exists today, which is reading, and changing actions.
 
 ## Access
 
@@ -50,6 +50,7 @@ Refused with 403, also with a valid key:
 | `unauthorized` | 401 | No key or cookie, or a wrong one. Also for addresses that don't exist |
 | `forbidden` | 403 | Wrong `Host` or `Origin`, or `X-Mic2md` is missing |
 | `not_found` | 404 | No such session or address |
+| `conflict` | 409 | The session changed since you read it, is being written, or isn't UTF-8 |
 | `duplicate_id` | 409 | Two files have this id. The message says what to do; `mic2md reindex` doesn't solve it |
 | `method_not_allowed` | 405 | The address exists but doesn't support the method |
 | `invalid` | 422 | A parameter is wrong; the message says which |
@@ -76,7 +77,7 @@ Newest first: `{"total": 2, "items": [...]}`. `total` counts everything that mat
 | `limit`, `offset` | Default 50 and 0; `limit` is at most 500 |
 
 Each item: `id`, `title`, `type`, `started`, `duration`, `language`, `participants`, `tags`,
-`sensitive`, `polished`, `has_summary`, `failed_steps`, `open_actions` (always 0 so far) and `duplicate` (another file has the same id, so
+`sensitive`, `polished`, `has_summary`, `failed_steps`, `open_actions` (how many aren't done) and `duplicate` (another file has the same id, so
 neither can be opened until one is renamed).
 
 **Sensitive sessions** have an empty `title`, no `tags` and no `participants` in the list, and can't be
@@ -95,10 +96,38 @@ The id is the file name without `.md`. Everything in the list item, plus:
 | `user_tags` | The tags you chose yourself |
 | `revision` | Changes whenever the session file does. It doesn't cover the `.raw.md` file behind `original` |
 | `llm_model`, `summary_model`, `whisper_model` | `null` when unknown |
-| `actions`, `decisions`, `job` | Always empty so far |
+| `actions` | `[{n, text, done, owner, owner_confirmed, due, at}]`. `n` counts from 1. `owner` and `due` can be empty; `due` is a date like `2026-01-08`, unless somebody typed something else in the file |
+| `decisions` | `[{n, text, at}]` |
+| `job` | Always empty so far |
 
 The HTML contains no raw HTML or images from the file, and only `http`, `https`, `mailto` and
 `#fragment` links. Aligned table cells have the class `ta-left`, `ta-center` or `ta-right`.
+
+### `GET /api/actions`
+
+Actions of every session, newest session first:
+`{"counts": {"open", "done", "unconfirmed", "decisions"}, "items": [{"session", "revision", "action"}]}`.
+`status` is `all` (default), `open`, `done` or `unconfirmed` (open, with an owner that only the LLM has
+suggested). `counts` is always for everything. `session` is an item as in `GET /api/sessions`.
+
+Actions of **sensitive sessions** have an empty `text` and `owner` here; `GET /api/sessions/{id}` has them.
+
+### `GET /api/decisions`
+
+`{"items": [{"session", "decision": {n, text, at}}]}`, with the same rule for sensitive sessions.
+
+### `PATCH /api/sessions/{id}/actions/{n}`
+
+Changes one line of the session file, as if you had edited it in Obsidian:
+
+```json
+{"revision": "…", "done": true, "text": "…", "owner": "Anna", "owner_confirmed": true, "due": "2026-01-08"}
+```
+
+Only `revision` is required; what you leave out stays as it is. An `owner` you give is confirmed unless
+you say otherwise. `due` is a date or empty. The answer is `{"revision", "action"}`. If the file has
+changed since you read that `revision`, the answer is 409 `conflict` and nothing is changed: read the
+session again, since `n` may now be another action.
 
 ### `GET /api/tags`
 

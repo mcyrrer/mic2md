@@ -72,8 +72,10 @@ stdin and read stderr.
   level, busy, error). `stop()` can be called from any thread at any time; the sentence in progress is
   always finished, and nothing said after it is kept. `recording_lock()` allows one recording per computer.
 - **`longtext.py`** — Estimates tokens, cuts a transcript between lines and joins the polished parts.
-  `llm._Calls` uses it when a text and its answer don't fit in the model's window.
-- **`pipeline.py`** — The LLM steps (`polish`, `tags`, `summary`) on a session file, for the CLI and
+  `llm.Calls` uses it when a text and its answer don't fit in the model's window.
+- **`actions.py`**, **`deadlines.py`** — The task list of actions and decisions in the session file: reading,
+  editing, merging new suggestions with your changes, and the LLM call for them.
+- **`pipeline.py`** — The LLM steps (`polish`, `tags`, `actions`, `summary`) on a session file, for the CLI and
   the web server. `process_session` checks that the model is there, reads the file, checks consent, runs the steps in order, saves each
   result at once and rebuilds the index. Progress goes to a callback as `Event`; the outcome is a
   `Result`. Knows nothing about terminals. `cancel` (a `threading.Event`) stops it from another
@@ -119,7 +121,7 @@ stdin and read stderr.
    again (a third time within 5 seconds gives up on them, for a Whisper that hangs). Then runs one polish pass and
    (if not `--no-llm`) one tagging pass, writes the final file, and rebuilds the
    index. With no subcommand this is actually implemented as `summarize` under the
-   hood (record → polish → summarize → tag in one pass).
+   hood (record → polish → tag → list actions → summarize in one pass).
 2. **Polish** (`mic2md polish FILE` / `p`) — Re-runs just the LLM cleanup pass on an
    existing session file's raw transcript (or imports an external file first). Used to
    retry a failed/skipped polish, or to re-polish with a different backend/model.

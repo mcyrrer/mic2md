@@ -1,5 +1,5 @@
 """Texts that are longer than a model can read at once: how long they are, and cutting and joining
-them. No model is called here; see ``llm._Calls``."""
+them. No model is called here; see ``llm.Calls``."""
 
 from __future__ import annotations
 

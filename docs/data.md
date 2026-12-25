@@ -18,9 +18,10 @@ Markdown file per recording session, plus a derived, fully-regenerated `index.md
 | **Token confidence** | `list[tuple[bytes, float]]` (token bytes, probability) | `Transcriber._text_tokens` | `uncertain_words` → `Transcriber.last_uncertain` |
 | **Session Markdown file** | `<output_dir>/transcripts/<type>/YYYY-MM/<ISO-timestamp>[-slug].md` (`<type>` = `meeting` or `thoughts`, also the `type:` front matter): flat `key: value` front matter, then either raw `[HH:MM:SS] text` lines (mid-recording / no-LLM) or a polished body, plus an optional `<!-- mic2md:summary -->…<!-- /mic2md:summary -->` block | `SessionWriter` (raw), `write_final`/`insert_summary` (final) | `parse_document`, `index.collect`, re-`polish`/`summarize` |
 | **Original transcript** | `<name>.raw.md` beside the session file: the raw `[HH:MM:SS] text` lines with `word(?)` marks; no front matter, no typed notes. Not listed in `index.md`. Off with `--no-keep-raw` | `writer.keep_raw`, just before the first polished rewrite; never overwritten. One that no longer matches an unpolished session is renamed to `<name>.raw.1.md` (`writer.set_aside_raw`) | `writer.polish_source` (re-`polish`), humans |
-| **Front matter** | `dict[str, str]`: `date`, `language`, `whisper_model`, `llm_model`/`summary_model`/`tags_model` (which LLM did each pass), `meeting`, `participants`, `tags`, `user_tags`, `sensitive`, `duration`, `source` (imports), `failed` (LLM steps that didn't finish, e.g. `polish, tags`; removed when they succeed) | `SessionWriter.__init__`, `_meeting_meta`, `_import_external` | `render_front_matter`/`split_front_matter`, `index.py` |
+| **Front matter** | `dict[str, str]`: `date`, `language`, `whisper_model`, `llm_model`/`summary_model`/`tags_model`/`actions_model` (which LLM did each pass), `meeting`, `participants`, `tags`, `user_tags`, `sensitive`, `duration`, `source` (imports), `failed` (LLM steps that didn't finish, e.g. `polish, tags`; removed when they succeed) | `SessionWriter.__init__`, `_meeting_meta`, `_import_external` | `render_front_matter`/`split_front_matter`, `index.py` |
 | **Tags** | `list[str]`, lowercase-hyphenated, max 8, front matter as one-line YAML flow list `[a, b-c]` | `--tags` (yours, also saved in `user_tags:`) and `llm.extract_tags`, joined by `writer.merge_tags`: yours first, and only the LLM's are replaced by a re-run | `writer.format_tags`/`parse_tags`, `index.tag_counts`/`known_tags`, `index.render` (Tags section) |
-| **Summary block** | Markdown (exec summary, decisions, action-item table, open questions, risks) wrapped in HTML comment markers | `llm.summarize` | `writer.insert_summary`/`extract_summary` |
+| **Summary block** | Markdown (exec summary, open questions, risks; also decisions and an action-item table if the actions step failed) wrapped in HTML comment markers | `llm.summarize` | `writer.insert_summary`/`extract_summary` |
+| **Actions block** | Task list of actions and list of decisions between `<!-- mic2md:actions -->` markers, after the summary block. `(owner: X?; due: date; at: time)` after the text. Ends with a comment of hashes of what the LLM suggested, to tell its lines from yours | `actions.suggest` + `actions.merge`, Obsidian, `PATCH …/actions/{n}` | `actions.read`; carried over by `polish`, never sent to a model |
 | **index.md** | `<output_dir>/index.md`: one table per `YYYY-MM` (date, time, type, title, tags) + a `## Tags` section + footer. Sensitive sessions are listed as "Private session" without tags | `index.render` from `index.collect` (scans front matter) | Humans / Obsidian; `index.tag_counts` counts tags from the same scan, not from this file |
 | **glossary.txt** | Plain text, one term per line, `#` comments/blank lines skipped | User-authored, at `--glossary` or `<output_dir>/glossary.txt` | `transcriber.read_glossary` → `build_vocabulary` (Whisper prompt) and `llm.terms_rule` (LLM prompt) |
 | **api-key** | 64 hex characters in the config folder (`MIC2MD_CONFIG_DIR`, `$XDG_CONFIG_HOME/mic2md` or `~/.config/mic2md`), mode 0600 | `settings.api_key`, first `mic2md web` | `server.auth`, other programs that call the API |
@@ -44,8 +45,8 @@ Markdown file per recording session, plus a derived, fully-regenerated `index.md
   All but `models.download` share `writer.atomic_write`: temp files and new files are 0600, a
   rewrite keeps the file's mode, and a failed write removes its temp file.
 - **Read again before writing back.** An LLM step takes minutes, so the file may have been edited in
-  the meantime. Under `file_lock(path)` the pipeline reads it again: tags and a summary go into the
-  text as it is now, and a polish is given up if anything changed. `SessionWriter` takes the same
+  the meantime. Under `file_lock(path)` the pipeline reads it again: tags, actions and a summary go into
+  the text as it is now, and a polish is given up if anything but the actions block changed. `SessionWriter` takes the same
   lock for every line, so a command that rewrites the file during a recording can't drop one.
 - **A line that can't be written is kept** in memory (`SessionWriter.unsaved`) and written together
   with the next one. Half a line on a full disk is cut off again first.
@@ -96,7 +97,7 @@ read as logical components, each owning a slice of the data flow:
 |---|---|---|
 | `mic2md` (record, default) | Microphone audio, glossary.txt, calendar meeting metadata | New session `.md` (polished + tagged), updated `index.md` |
 | `mic2md polish FILE` (`p`) | Existing session `.md` (or external file, imported first) | Same `.md` rewritten in place with polished body + tags; `<name>.raw.md` if there was none; updated `index.md`; stdout gets the polished text if piped |
-| `mic2md summarize [FILE]` (`s`) | Existing `.md`, or (no FILE) records first like the default command | `.md` with a summary block inserted at the top + tags; updated `index.md` |
+| `mic2md summarize [FILE]` (`s`) | Existing `.md`, or (no FILE) records first like the default command | `.md` with a summary block and an actions block inserted at the top + tags; updated `index.md` |
 | `mic2md tag [FILES...] \| --all` | Existing session `.md` file(s) | Same file(s) with `tags:` front matter updated; updated `index.md` |
 | `mic2md reindex` | All files under `transcripts/` (and any flat or pre-type `transcripts/YYYY-MM/` legacy files, moved to `transcripts/meeting/`) | Migrated file layout + regenerated `index.md` |
 | `mic2md models` | Local model cache + static registry | Table printed to stderr (read-only, no file output) |

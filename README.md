@@ -43,8 +43,8 @@ Index updated: ~/Documents/mic2md/index.md
   say it, so a crash or a closed terminal can't cost you the recording. The original transcript
   is kept beside the polished document.
 - **It reads like someone took real notes.** Not a wall of transcript — a title, headings,
-  bullet points, and (with `summarize`) an executive summary, decisions, action items with
-  owners, and open questions.
+  bullet points, and (with `summarize`) an executive summary, a task list of action items with
+  owners, decisions, and open questions.
 - **It knows what meeting you're in.** On macOS, mic2md checks your calendar and stamps the
   meeting name and attendees into the file automatically — and feeds them to Whisper so names
   are spelled right while you talk.
@@ -108,10 +108,15 @@ Index updated: ~/Documents/mic2md/index.md
   (`claude -p`) or GitHub Copilot CLI (`copilot -p`) with `--backend`.
 - **Meeting notes on demand.** `mic2md summarize` records a meeting, polishes it and then
   adds meeting notes in one go; `mic2md summarize FILE` does the same for an existing file.
-  The LLM is asked for an executive summary, a detailed summary, key decisions, an
-  action-item table (owner, deadline), open questions and risks, which go at the top of the
-  file. The meeting name and participants are passed along to help assign owners. Running it
-  again replaces the old summary, and `polish` keeps it.
+  The LLM is asked for an executive summary, a detailed summary, open questions and risks, which go
+  at the top of the file. Running it again replaces the old summary, and `polish` keeps it.
+- **Actions and decisions you can tick off.** `mic2md` and `summarize` also list the action items (owner,
+  deadline) and decisions, in a list of their own below the summary, as tasks that work in
+  Obsidian: `- [ ] Fix the login bug (owner: Erik Lund?; due: 2026-01-08; at: 00:09:20)`. The `?`
+  means that the LLM guessed the owner; remove it to confirm. Only a deadline that is certainly
+  one date becomes `due:`; "next week" stays in the text. Tick off, edit, add or remove lines as you
+  like: running it again keeps yours and only replaces suggestions you haven't touched. If the
+  list can't be made, the summary has sections for decisions and actions instead.
 - **Import from elsewhere.** `polish` and `summarize` also take a file from outside the
   output folder (e.g. notes or a transcript from another tool). It is imported first: you're
   asked for the date, language, type and (for meetings) meeting name and participants, it's
@@ -300,7 +305,9 @@ this was added have no original.
 
 `mic2md summarize` adds `summary_model:` to the front matter and puts the meeting notes
 between `<!-- mic2md:summary -->` and `<!-- /mic2md:summary -->` right after it, followed by
-a `---` line and the transcript. Imported files also get `source:` with the original path.
+a `---` line, the actions and decisions between `<!-- mic2md:actions -->` and
+`<!-- /mic2md:actions -->`, another `---` and the transcript. The comment `mic2md:suggested` in that
+list remembers what the LLM suggested; without it, a new run treats every line as yours. Imported files also get `source:` with the original path.
 
 ## How it works
 

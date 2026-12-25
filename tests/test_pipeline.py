@@ -314,8 +314,6 @@ def test_polishing_again_starts_from_the_original(tmp_path, session, model):
 
 
 def test_what_cannot_be_processed_is_refused(tmp_path, session, model):
-    with pytest.raises(NotImplementedError):
-        process_session(session, tmp_path, CFG, ["polish", "actions"])
     with pytest.raises(ValueError, match="Unknown"):
         process_session(session, tmp_path, CFG, ["poetry"])
     original = session.with_name("2026-09-23T10-00-00.raw.md")

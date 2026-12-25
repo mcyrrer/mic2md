@@ -31,7 +31,7 @@ def _fake_llm(monkeypatch, text, tags=("shipping", "release-planning")):
     """Stand-in for the model: ``text`` for polish and summary, ``tags`` for tagging; None fails.
 
     Returns the calls: (step, transcript, the other arguments)."""
-    from mic2md import llm
+    from mic2md import actions, llm
 
     calls = []
 
@@ -48,6 +48,7 @@ def _fake_llm(monkeypatch, text, tags=("shipping", "release-planning")):
     monkeypatch.setattr(llm, "polish", answer("polish", text))
     monkeypatch.setattr(llm, "summarize", answer("summary", text))
     monkeypatch.setattr(llm, "extract_tags", answer("tags", tags and list(tags)))
+    monkeypatch.setattr(actions, "suggest", lambda *a, **k: [])
     return calls
 
 
@@ -74,6 +75,24 @@ def test_summarize_imports_external_file(tmp_path, monkeypatch):
     assert "tags: [shipping, release-planning]" in text
     index_text = (out / "index.md").read_text()
     assert "From file" in index_text and "`release-planning`" in index_text
+
+
+def test_summarize_shows_the_actions_after_the_summary(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from mic2md import actions, cli
+
+    f = tmp_path / "transcripts" / "meeting" / "2026-09" / "2026-09-23T10-00-00.md"
+    f.parent.mkdir(parents=True)
+    f.write_text("---\nlanguage: en\n---\n\n# T\n\nBody.\n")
+    calls = _fake_llm(monkeypatch, "## S")
+    monkeypatch.setattr(actions, "suggest", lambda *a, **k: [actions.Item("action", "Do it", " ")])
+    result = CliRunner().invoke(cli.app, ["summarize", str(f), "-o", str(tmp_path)], input="")
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "## S\n\n## Actions\n\n- [ ] Do it\n"
+    assert "Actions: 1 · Decisions: 0" in result.stderr
+    assert [step for step, *_ in calls] == ["tags", "summary"]
+    assert calls[-1][2]["actions_listed"]
 
 
 def test_summarize_does_not_import_files_already_in_output_dir(tmp_path, monkeypatch):
@@ -1054,7 +1073,7 @@ def test_import_as_thoughts_lands_in_thoughts_folder(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     (imported,) = (out / "transcripts" / "thoughts").rglob("*.md")
     assert "type: thoughts" in imported.read_text()
-    assert calls[0][2]["session_type"] == "thoughts"
+    assert calls[-1][2]["session_type"] == "thoughts"
     assert "| thoughts |" in (out / "index.md").read_text()
 
 
@@ -1071,7 +1090,7 @@ def test_summarize_file_uses_its_type(tmp_path, monkeypatch):
     result = CliRunner().invoke(cli.app, ["summarize", str(f), "-o", str(tmp_path)])
 
     assert result.exit_code == 0, result.output
-    assert calls[0][2]["session_type"] == "thoughts"
+    assert calls[-1][2]["session_type"] == "thoughts"
 
 
 def _no_llm(monkeypatch):

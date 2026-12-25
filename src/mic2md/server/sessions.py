@@ -16,10 +16,12 @@ from typing import Annotated, Literal, get_args
 
 from fastapi import APIRouter, Query
 
-from mic2md import index
+from mic2md import actions, index
 from mic2md.server import markdown
 from mic2md.server.errors import ApiError
 from mic2md.server.schemas import (
+    Action,
+    Decision,
     ErrorBody,
     Line,
     Note,
@@ -82,6 +84,27 @@ def _note(text: str) -> Note:
     return Note(at=at, text=words)
 
 
+def action_of(n: int, item: actions.Item) -> Action:
+    return Action(
+        n=n,
+        text=item.text,
+        done=item.done,
+        owner=item.owner,
+        owner_confirmed=item.confirmed,
+        due=item.deadline,
+        at=item.at,
+    )
+
+
+def read_actions(text: str) -> tuple[list[Action], list[Decision]]:
+    """The decisions and actions in a session file, numbered from 1."""
+    found, decided = actions.read(text)
+    return (
+        [action_of(n, f.item) for n, f in enumerate(found, 1)],
+        [Decision(n=n, text=f.item.text, at=f.item.at) for n, f in enumerate(decided, 1)],
+    )
+
+
 def _split(value: str) -> list[str]:
     return [part for p in value.split(",") if (part := p.strip())]
 
@@ -111,7 +134,7 @@ def _describe(path: Path, text: str) -> tuple[datetime, SessionItem] | None:
         polished=bool(meta.get("llm_model")),
         has_summary=bool(extract_summary(text)),
         failed_steps=[s for s in _split(meta.get("failed", "")) if s in get_args(StepName)],
-        open_actions=0,  # item 14
+        open_actions=sum(not f.item.done for f in actions.read(text)[0]),
     )
     return started.replace(tzinfo=None), item
 
@@ -183,18 +206,23 @@ class SessionStore:
             found = found[0], neutral
         return _Cached(version, found)
 
-    def items(self) -> list[SessionItem]:
-        """Every session, newest first; sensitive ones without title, tags and participants."""
+    def by_path(self) -> dict[str, SessionItem]:
+        """Every session by its file, newest first; sensitive ones without title, tags and
+        participants."""
         with self._lock:
             read = {e.path: c for e in self._files() if (c := self._read(e)) is not None}
             self._cache = read
-        found = [c.found for c in read.values() if c.found is not None]
+        found = [(*c.found, path) for path, c in read.items() if c.found is not None]
         found.sort(key=lambda f: (f[0], f[1].id), reverse=True)
-        ids = Counter(item.id for _, item in found)
-        return [
-            item.model_copy(update={"duplicate": True}) if ids[item.id] > 1 else item
-            for _, item in found
-        ]
+        ids = Counter(item.id for _, item, _ in found)
+        return {
+            path: item.model_copy(update={"duplicate": True}) if ids[item.id] > 1 else item
+            for _, item, path in found
+        }
+
+    def items(self) -> list[SessionItem]:
+        """The sessions of :meth:`by_path`."""
+        return list(self.by_path().values())
 
     def tag_counts(self) -> list[tuple[str, int]]:
         """As ``index.tag_counts``, but from the cache."""
@@ -227,6 +255,7 @@ class SessionStore:
         summary = extract_summary(text) or None
         body = readable_body(text)
         original = self._original(path, text)
+        found_actions, decisions = read_actions(text)
         return Session(
             **described[1].model_dump(),
             user_tags=normalize_tags(user_tags(meta)),
@@ -239,8 +268,8 @@ class SessionStore:
             if original is None
             else [_line(line) for line in original.splitlines() if line.strip()],
             notes=[_note(n) for n in extract_notes(text)],
-            actions=[],
-            decisions=[],
+            actions=found_actions,
+            decisions=decisions,
             llm_model=meta.get("llm_model") or None,
             summary_model=meta.get("summary_model") or None,
             whisper_model=meta.get("whisper_model") or None,

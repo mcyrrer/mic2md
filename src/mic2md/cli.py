@@ -490,6 +490,7 @@ class LineStreamer:
 STEP_TASKS = {
     "polish": ("polishing", "keeping raw transcript"),
     "tags": ("tagging", "no tags added"),
+    "actions": ("collecting decisions and actions", "no list added"),
     "summary": ("summarizing", "file left unchanged"),
 }
 
@@ -516,7 +517,7 @@ class StepPrinter:
             return
         task, fallback = STEP_TASKS[event.step]
         title = f"{task.capitalize()} with {self.label}"
-        quiet = event.step == "tags"
+        quiet = event.step in ("tags", "actions")  # nothing to read while it works
         if event.kind == "started":
             self._start(task, title, quiet)
         elif event.kind == "token":
@@ -557,6 +558,9 @@ class StepPrinter:
             _say(f"[yellow]⚠ {task.capitalize()} cancelled, {fallback}.[/]")
         elif event.step == "tags":
             _say(f"[dim]Tags:[/] {escape(event.text)}", highlight=False)
+        elif event.step == "actions":
+            found, _, decided = event.text.partition(", ")
+            _say(f"[dim]Actions:[/] {found} [dim]· Decisions:[/] {decided}", highlight=False)
         elif _screen is not None:
             _screen.end_step(progress, title, quiet)
         else:
@@ -1267,7 +1271,9 @@ def _record(
             keep_original=opts.keep_raw,
         )
         if result and result.failed and not tag:
-            pipeline.mark_failed(writer.path, ["tags", "summary"])  # the caller's, now skipped
+            pipeline.mark_failed(
+                writer.path, ["tags", "actions", "summary"]
+            )  # the caller's, now skipped
     if result and result.done:
         _say_index(result.index, result.index_error)
     else:
@@ -1585,7 +1591,7 @@ def summarize(
     sensitive: SensitiveOpt = False,
     allow_cloud: AllowCloudOpt = False,
 ) -> None:
-    """Add a summary (for meetings: decisions and action items) to the top of a session file.
+    """Add a summary, and a list of actions and decisions, to the top of a session file.
 
     Without FILE it records a meeting first (like plain `mic2md`), polishes it and then
     summarizes it. Recording options such as -m, -d or --no-calendar go before the command:
@@ -1594,7 +1600,8 @@ def summarize(
     The summary follows the session's type (front matter `type:`): meeting notes for meetings,
     key ideas and next steps for thoughts. --type picks the type of a new recording or import.
 
-    Running it again replaces the previous summary. A file from outside the output folder is
+    Running it again replaces the previous summary. In the list of actions, what you ticked off,
+    edited or added stays. A file from outside the output folder is
     copied into transcripts/<type>/YYYY-MM/ first, with front matter you are asked for; the
     original is left untouched.
     """
@@ -1643,7 +1650,7 @@ def _summarize(
     allow_cloud: bool = False,
     tags: str = "",
 ) -> str:
-    """The body of `summarize`; returns the summary that was inserted."""
+    """The body of `summarize`; returns the summary, and the decisions and actions after it."""
     imported = False
     if file is not None:
         _refuse_original(file)
@@ -1681,7 +1688,7 @@ def _summarize(
             file,
             output_dir,
             cfg,
-            ["summary", "tags"],
+            ["tags", "actions", "summary"],
             terms=terms,
             language=lang.value if lang else None,
             allow_cloud=allowed,
@@ -1693,7 +1700,7 @@ def _summarize(
         raise typer.Exit(1)
     _say_index(result.index, result.index_error)
     _say(f"[green]✔ Updated[/] {file}", soft_wrap=True)
-    return result.summary
+    return "\n\n".join(part for part in (result.summary, result.actions) if part)
 
 
 @app.command()

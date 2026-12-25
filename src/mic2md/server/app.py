@@ -22,7 +22,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import Receive, Scope, Send
 
 from mic2md import __version__, llm
-from mic2md.server import auth, errors, sessions
+from mic2md.server import actions, auth, errors, sessions
 from mic2md.server.auth import AccessMiddleware, Auth, is_api
 from mic2md.server.lifecycle import Lifecycle, Server
 from mic2md.server.schemas import ErrorBody, Status
@@ -151,6 +151,7 @@ def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
     for router in (
         _status_router(output_dir, deps),
         sessions.create_router(store),
+        actions.create_router(store),
         auth.create_code_router(deps.auth),
     ):
         app.include_router(router, dependencies=documented)

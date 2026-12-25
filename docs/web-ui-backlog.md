@@ -210,12 +210,12 @@ running the server.
 
 Today they are free text in the summary. The status you set must live in the Markdown file.
 
-- [ ] An LLM call that returns decisions and actions as JSON (text, owner, deadline, time), with
+- [x] An LLM call that returns decisions and actions as JSON (text, owner, deadline, time), with
   validation. A bad answer only warns.
-- [ ] Stored in the session as an Obsidian-friendly task list between `mic2md:actions` markers.
-- [ ] Owners suggested by the LLM are marked as unconfirmed.
-- [ ] A re-run keeps what you ticked off, confirmed or edited.
-- [ ] `GET` and `PATCH /api/actions`.
+- [x] Stored in the session as an Obsidian-friendly task list between `mic2md:actions` markers.
+- [x] Owners suggested by the LLM are marked as unconfirmed.
+- [x] A re-run keeps what you ticked off, confirmed or edited.
+- [x] `GET /api/actions` and `PATCH /api/sessions/{id}/actions/{n}`. Ticking in the web UI is item 15.
 
 **Done when:** an action ticked in Obsidian shows as done in the app, and the reverse.
 

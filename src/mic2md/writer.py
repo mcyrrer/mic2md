@@ -138,6 +138,15 @@ SUMMARY_CLOSE = "<!-- /mic2md:summary -->"
 _SUMMARY_OPEN = re.compile(r"<!-- (?:mic2md|voice2text):summary -->")
 _SUMMARY_CLOSE = re.compile(r"<!-- /(?:mic2md|voice2text):summary -->")
 _SUMMARY_TAIL = re.compile(r"\s*(?:---\s*)?")
+ACTIONS_OPEN = "<!-- mic2md:actions -->"
+ACTIONS_CLOSE = "<!-- /mic2md:actions -->"
+_ACTIONS_MARK = re.compile(r"<!--[ \t]*(/?)mic2md:actions[ \t]*-->")
+# A line that belongs to the actions block, for a block that has lost one of its markers.
+_ACTIONS_LINE = re.compile(
+    r"\s*\Z|(?: {2,}|\t)\S|\s*(?:[-*+]|\d{1,9}[.)])\s|<!-- mic2md:suggested\b"
+    r"|#{1,6}\s+(?:actions?|decisions?|åtgärder|beslut)\s*\Z",
+    re.I,
+)
 # Only as write_final and SessionWriter write it: "# Transcript plan" may be the LLM's own title.
 _TRANSCRIPT_HEADING = re.compile(r"\A\s*# Transcript (?:\d{4}-\d\d-\d\d(?: \d\d:\d\d)?)?[ \t]*\n")
 NOTES_OPEN = "<!-- mic2md:notes -->"
@@ -404,6 +413,87 @@ def _find_notes(text: str) -> tuple[int, str, int] | None:
     return len(text[:start].rstrip()), contents, _SPACE.match(text, end).end()
 
 
+def find_actions(text: str) -> list[tuple[int, int, int, int]]:
+    """Every actions block: where it starts, its contents start and end, and where it ends, with the
+    ``---`` that follows. Normally there is one.
+
+    If an edit removed one of the markers, the block is the lines around the other one that look
+    like its contents."""
+    found: list[tuple[int, int, int, int]] = []
+    opened: re.Match | None = None
+
+    def add(start: int, inner: int, inner_end: int, end: int) -> None:
+        found.append((start, inner, inner_end, _SUMMARY_TAIL.match(text, end).end()))
+
+    def close_early(limit: int) -> None:
+        end = opened.end()
+        while end < limit:
+            line_end = text.find("\n", end, limit) + 1 or limit
+            if end > opened.end() and not _ACTIONS_LINE.match(text[end:line_end]):
+                break
+            end = line_end
+        add(opened.start(), opened.end(), end, end)
+
+    for m in _ACTIONS_MARK.finditer(text):
+        if not m[1]:
+            if opened:
+                close_early(m.start())
+            opened = m
+        elif opened:
+            add(opened.start(), opened.end(), m.start(), m.end())
+            opened = None
+        else:
+            start, limit = m.start(), found[-1][3] if found else 0
+            while start > limit:
+                line = max(text.rfind("\n", limit, start - 1) + 1, limit)
+                if not _ACTIONS_LINE.match(text[line:start]):
+                    break
+                start = line
+            add(start, start, m.start(), m.end())
+    if opened:
+        close_early(len(text))
+    return found
+
+
+def _drop_actions(body: str) -> str:
+    parts, at = [], 0
+    for start, _, _, end in find_actions(body):
+        parts.append(body[at:start])
+        at = end
+    return "".join([*parts, body[at:]])
+
+
+def extract_actions(text: str) -> str | None:
+    """The contents of the actions block, as they are; None without one."""
+    body = split_front_matter(text)[1]
+    found = [body[start:end].strip("\n") for _, start, end, _ in find_actions(body)]
+    return "\n\n".join(found) if found else None
+
+
+def without_actions(text: str) -> str:
+    """The whole file but for the actions block, to see whether anything else in it changed."""
+    body = split_front_matter(text)[1]
+    return text[: len(text) - len(body)] + _drop_actions(body)
+
+
+def _actions_block(contents: str) -> str:
+    return f"{ACTIONS_OPEN}\n{contents}\n{ACTIONS_CLOSE}\n\n---\n\n"
+
+
+def insert_actions(path: Path, meta: dict[str, str], text: str, contents: str) -> None:
+    """Put the actions block where it was, else after the summary; keep the rest verbatim.
+    Without ``contents`` the block is removed."""
+    body = split_front_matter(text)[1].lstrip()
+    if found := find_actions(body):
+        start = found[0][0]
+    else:
+        summary = _find_summary(body)
+        start = summary[2] if summary else 0
+    block = _actions_block(contents) if contents else ""
+    content = body[:start] + block + _drop_actions(body[start:]).lstrip("\n")
+    atomic_write(path, render_front_matter(meta) + "\n" + content)
+
+
 def _find_raw_section(text: str, start: int = 0) -> tuple[int, str, int] | None:
     if not (block := _find_block(text, _RAW_SECTION_OPEN, _RAW_SECTION_CLOSE, start)):
         return None
@@ -422,7 +512,7 @@ def _drop_raw_notes(text: str) -> str:
 
 def extract_notes(text: str) -> list[str]:
     """Typed notes as ``[HH:MM:SS] text`` lines, from a notes block or raw ``NOTE:`` lines."""
-    text = split_front_matter(text)[1]
+    text = _drop_actions(split_front_matter(text)[1])
     if found := _find_notes(text):
         return [
             f"[{t}] {note}" if t else note
@@ -433,9 +523,9 @@ def extract_notes(text: str) -> list[str]:
 
 
 def _strip_blocks(text: str) -> tuple[dict[str, str], str]:
-    """(front matter, body without the summary block and typed notes)."""
+    """(front matter, body without the summary and actions blocks and typed notes)."""
     meta, body = split_front_matter(text)
-    body = _drop_summary(body)
+    body = _drop_actions(_drop_summary(body))
     if notes := _find_notes(body):
         body = body[: notes[0]] + "\n" + body[notes[2] :]
     return meta, _drop_raw_notes(body)
@@ -445,7 +535,7 @@ def parse_document(text: str) -> tuple[dict[str, str], str]:
     """Split a session file into (front matter, transcript).
 
     The transcript is the raw text when the file still has it, otherwise the polished body.
-    A summary block added by ``summarize`` and typed notes are never part of it.
+    The summary and actions blocks added by ``summarize`` and typed notes are never part of it.
     """
     meta, body = _strip_blocks(text)
     if raw := _find_raw_section(body):
@@ -802,10 +892,14 @@ def write_final(
     polished: str | None,
     summary: str | None = None,
     notes: list[str] | None = None,
+    actions: str | None = None,
 ) -> None:
+    """``actions`` is the contents of the actions block, which is only carried over."""
     content = render_front_matter(meta) + "\n"
     if summary:
         content += f"{SUMMARY_OPEN}\n{safe_markdown(summary).strip()}\n{SUMMARY_CLOSE}\n\n---\n\n"
+    if actions:
+        content += _actions_block(actions)
     if polished:
         content += safe_markdown(polished).strip() + "\n"
     else:

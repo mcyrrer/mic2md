@@ -32,6 +32,8 @@ No microphone, downloaded Whisper model, or running Ollama instance is required.
   consent, cancelling, and files that are edited or deleted while the model works.
 - **`test_longtext.py`** — texts longer than the model's window, against a fake Ollama that cuts off what
   doesn't fit like the real one, old and new versions.
+- **`test_actions.py`**, **`test_server_actions.py`** — the list of actions: random edits as in Obsidian
+  between re-runs, damaged blocks, hostile text, deadlines, and the API.
 - **`test_locks.py`** — file locks between threads and between two real processes.
 - **`test_writer.py`** — `SessionWriter` incremental append/finalize, `parse_document`,
   summary-block insertion/extraction, tag formatting/parsing — all against real temp files

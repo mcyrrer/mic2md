@@ -1,4 +1,4 @@
-"""The LLM steps on a session file: polish, tags and summary. No terminal code.
+"""The LLM steps on a session file: polish, tags, actions and summary. No terminal code.
 
 Used by the CLI and the web server. Progress goes to a callback as :class:`Event`; the outcome is a
 :class:`Result`, also when a step fails. Every finished step is written to the file at once.
@@ -14,16 +14,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, get_args
 
-from mic2md import index, llm
+from mic2md import actions, index, llm
 from mic2md.llm import Cancelled
 from mic2md.locks import file_lock
 from mic2md.writer import (
     PolishSource,
     drop_gaps,
+    extract_actions,
     extract_notes,
     extract_summary,
     failed_steps,
     format_tags,
+    insert_actions,
     insert_summary,
     is_raw_path,
     is_sensitive,
@@ -37,6 +39,7 @@ from mic2md.writer import (
     split_front_matter,
     update_front_matter,
     user_tags,
+    without_actions,
     write_final,
 )
 
@@ -72,9 +75,10 @@ class LlmConfig:
 
 @dataclass(frozen=True)
 class Event:
-    """What a run reports. ``text``: the token, the reason of a failure, the tags when they are
-    done, or a message. ``chars``: received so far in this step. A step that fails without having
-    ``started`` couldn't reach its model, and nothing was read or sent."""
+    """What a run reports. ``text``: the token, the reason of a failure, a message, or when the step
+    is done the tags, or the number of actions and decisions ("3, 1"). ``chars``: received so far in
+    this step. A step that fails without having ``started`` couldn't reach its model, and nothing
+    was read or sent."""
 
     kind: EventKind
     step: Step
@@ -93,6 +97,7 @@ class Result:
     polished: str | None = None
     summary: str | None = None
     tags: list[str] | None = None
+    actions: str | None = None  # the list of decisions and actions as it is in the file now
     index: Path | None = None  # index.md, if it was updated
     index_error: str = ""
 
@@ -171,7 +176,8 @@ def process_session(
 ) -> Result:
     """Run ``steps`` in the order given on the session file ``path`` and save what they give.
 
-    A step that fails or is cancelled stops the run, except ``tags``, which nothing depends on.
+    A step that fails or is cancelled stops the run, except ``tags`` and ``actions``: without a list
+    of decisions and actions, the summary gets sections for them.
     The steps that didn't finish are kept in ``failed:`` until they succeed; the file is otherwise
     left as it was. ``cancel`` stops the run from another thread; Ctrl+C stops the step it hits.
 
@@ -188,8 +194,6 @@ def process_session(
         raise ValueError(f"{path.name} is a kept original, not a session.")
     if unknown := [s for s in steps if s not in STEPS]:
         raise ValueError(f"Unknown step: {unknown[0]!r}")
-    if "actions" in steps:
-        raise NotImplementedError("The actions step doesn't exist yet.")
     steps = list(dict.fromkeys(steps))
     run = _Run(path, output_dir, cfg, terms, on_event, cancel, allow_cloud, language, keep_original)
     run.before_send = before_send
@@ -210,7 +214,7 @@ def process_session(
                     run.result.errors[later] = run.result.errors[step]
                     run.emit("failed", later, run.result.errors[step])
                 break
-            if step != "tags" or run.result.cancelled:
+            if step not in ("tags", "actions") or run.result.cancelled:
                 break
     result = run.result
     result.failed = [s for s in steps if s not in result.done]
@@ -361,8 +365,13 @@ class _Run:
     def _write_polished(
         self, text: str, source: PolishSource, meta: dict[str, str], polished: str
     ) -> None:
-        # Unlike tags and a summary this replaces the text, so an edit would be gone.
-        if self._read_again() != text or polish_source(self.path, text) != source:
+        # Unlike tags and a summary this replaces the text, so an edit would be gone. Only the
+        # actions may have been ticked off meanwhile: they are taken from the file as it is now.
+        now = self._read_again()
+        if (
+            without_actions(now) != without_actions(text)
+            or polish_source(self.path, text) != source
+        ):
             raise _StepFailed(_CHANGED)
         meta["llm_model"] = self.cfg.label
         _set_failed(meta, remove="polish")
@@ -383,6 +392,7 @@ class _Run:
             polished,
             summary=extract_summary(text),
             notes=extract_notes(text),
+            actions=extract_actions(now),
         )
 
     def _known_tags(self) -> list[str]:
@@ -407,6 +417,27 @@ class _Run:
         self.result.tags = tags
         return ", ".join(tags)
 
+    def _actions(self, text: str, meta: dict[str, str]) -> str:
+        found = actions.suggest(
+            drop_gaps(self.transcript("actions", text)),
+            said=index.session_date(meta, self.path),
+            meeting=meta.get("meeting", ""),
+            participants=meta.get("participants", ""),
+            terms=self.terms,
+            notes=extract_notes(text),
+            **self._options("actions", meta),
+        )
+        with file_lock(self.path, timeout=30.0):
+            now = self._read_again()
+            meta = split_front_matter(now)[0]
+            language = self.language or meta.get("language", "en")
+            block = actions.merge(extract_actions(now), found, language)
+            meta["actions_model"] = self.cfg.label
+            _set_failed(meta, remove="actions")
+            insert_actions(self.path, meta, now, block)
+        self.result.actions = actions.readable(block)
+        return ", ".join(str(len(items)) for items in actions.read(self._read_again()))
+
     def _summary(self, text: str, meta: dict[str, str]) -> str:
         summary = llm.summarize(
             self.transcript("summary", text),
@@ -415,6 +446,8 @@ class _Run:
             terms=self.terms,
             notes=extract_notes(text),
             session_type=session_type(meta).value,
+            # So that nothing is said twice in the document.
+            actions_listed="actions_model" in meta or bool(extract_actions(text)),
             **self._options("summary", meta),
         )
         with file_lock(self.path, timeout=30.0):

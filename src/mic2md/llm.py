@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import itertools
 import json
 import os
 import queue
@@ -127,6 +128,15 @@ unclear) and include what they add, but don't quote them as something a speaker 
 - Keep it concise. Someone who wasn't in the meeting should understand the result in under \
 2 minutes.
 - Output only these sections: no title, no preamble, no explanations, no code fences."""
+
+
+# What the actions block of the session lists already; see summary_prompt().
+_LISTED_SECTIONS = re.compile(
+    r"^\d\. (?:Key decisions|Action items|Next steps)\n(?: {3}.*\n)+\n", re.M
+)
+ACTIONS_LISTED_RULE = """
+- The decisions and the action items are listed separately in the same document, with owners and \
+deadlines. Don't write a section or a list of them."""
 
 
 THOUGHTS_SUMMARY_PROMPT = """\
@@ -451,6 +461,19 @@ def build_digest_messages(
     ]
 
 
+def summary_prompt(session_type: str, actions_listed: bool = False) -> str:
+    """The summary prompt; without its sections for decisions and actions if they are listed."""
+    prompt = SUMMARY_PROMPTS.get(session_type, SUMMARY_PROMPT)
+    if not actions_listed:
+        return prompt
+    numbers = itertools.count(1)
+    prompt = _LISTED_SECTIONS.sub("", prompt)
+    prompt = re.sub(r"^\d\. ", lambda m: f"{next(numbers)}. ", prompt, flags=re.M)
+    prompt = re.sub(r"\n- If the transcript has times like .* a decision or .*", "", prompt)
+    prompt = prompt.replace("an idea or next step came up", "an idea came up")
+    return prompt + ACTIONS_LISTED_RULE
+
+
 def build_summary_messages(
     transcript: str,
     language: str,
@@ -459,9 +482,10 @@ def build_summary_messages(
     terms: list[str] | None = None,
     notes: list[str] | None = None,
     session_type: str = "meeting",
+    actions_listed: bool = False,
 ) -> list[dict[str, str]]:
     lang = LANGUAGE_NAMES.get(language, language)
-    prompt = SUMMARY_PROMPTS.get(session_type, SUMMARY_PROMPT)
+    prompt = summary_prompt(session_type, actions_listed)
     context = ""
     if meeting:
         context += f"Meeting: {meeting}\n"
@@ -568,7 +592,7 @@ def model_context(url: str, model: str, timeout: float = 3.0) -> int | None:
         return None
 
 
-class _Calls:
+class Calls:
     """The calls of one step. A text that doesn't fit in one is read in parts, never cut off."""
 
     def __init__(
@@ -672,7 +696,7 @@ def extract_tags(
     before_part: Callable[[], None] | None = None,
 ) -> list[str]:
     """Ask the model for topic tags; reuses ``known_tags`` from other notes when they fit."""
-    calls = _Calls(model, url, on_token, timeout, backend, cancel, before_part)
+    calls = Calls(model, url, on_token, timeout, backend, cancel, before_part)
 
     def step() -> list[str]:
         messages = build_tags_messages(transcript, language, known_tags)
@@ -708,7 +732,7 @@ def polish(
 
     A long one is polished in parts, each with the end of the one before it to read. If one fails,
     all of it does."""
-    calls = _Calls(model, url, on_token, timeout, backend, cancel, before_part)
+    calls = Calls(model, url, on_token, timeout, backend, cancel, before_part)
 
     def step() -> str:
         messages = build_messages(transcript, language, terms)
@@ -749,18 +773,20 @@ def summarize(
     session_type: str = "meeting",
     cancel: threading.Event | None = None,
     before_part: Callable[[], None] | None = None,
+    actions_listed: bool = False,
 ) -> str:
     """Stream notes for ``transcript``: for a meeting a summary, decisions and action items,
     for thoughts a summary, key ideas and next steps (``session_type`` picks the prompt).
 
     ``notes`` are what the user typed while recording, as ``[HH:MM:SS] text`` lines. A long
     transcript is first turned into detailed notes, part by part, and the summary is made of those.
+    ``actions_listed``: the session has a list of decisions and actions, so the summary gets none.
     """
-    calls = _Calls(model, url, on_token, timeout, backend, cancel, before_part)
+    calls = Calls(model, url, on_token, timeout, backend, cancel, before_part)
 
     def messages_for(text: str) -> list[dict[str, str]]:
         return build_summary_messages(
-            text, language, meeting, participants, terms, notes, session_type
+            text, language, meeting, participants, terms, notes, session_type, actions_listed
         )
 
     def step() -> str:
@@ -778,7 +804,7 @@ def summarize(
     return calls.run(step)
 
 
-def _digest(calls: _Calls, text: str, language: str, terms: list[str] | None) -> str:
+def _digest(calls: Calls, text: str, language: str, terms: list[str] | None) -> str:
     """Detailed notes of a long text, part by part."""
     size = calls.part_size(build_digest_messages(text, language, terms), text, _SUMMARY_ROOM)
     done = []
@@ -800,11 +826,13 @@ def chat(
     cancel: threading.Event | None = None,
     *,
     num_ctx: int = NUM_CTX,
+    schema: dict | None = None,
 ) -> str:
     """Stream one completion from the chosen backend; return the cleaned-up full response.
 
     Raises :class:`TooLong` if it can't have read all of ``messages`` (``num_ctx`` is the room it
-    gets in Ollama, for them and the answer).
+    gets in Ollama, for them and the answer). ``schema`` makes Ollama answer with such JSON; the
+    CLIs have nothing like it.
 
     Raises :class:`Cancelled` soon after ``cancel`` is set, also before the first token. By then
     the request is closed or the CLI is gone, so the model doesn't go on working for nobody.
@@ -820,7 +848,7 @@ def chat(
     elif backend == COPILOT:
         text = _copilot_chat(messages, model, on_item, limits, cancel)
     else:
-        text = _ollama_chat(messages, model, url, on_item, timeout, limits, cancel, num_ctx)
+        text = _ollama_chat(messages, model, url, on_item, timeout, limits, cancel, num_ctx, schema)
     text = strip_wrapping(strip_control(text))
     if not text:
         name = "Ollama" if backend == OLLAMA else f"{backend} -p"
@@ -1238,6 +1266,7 @@ def _ollama_chat(
     limits: _Limits,
     cancel: threading.Event | None = None,
     num_ctx: int = NUM_CTX,
+    schema: dict | None = None,
 ) -> str:
     limits = _Limits(limits.chars, max(OLLAMA_DEADLINE_S, timeout))
     payload = {
@@ -1252,6 +1281,8 @@ def _ollama_chat(
         # num_predict: well above the size of any real answer; the default is no limit.
         "options": {"temperature": 0.2, "num_ctx": num_ctx, "num_predict": limits.chars // 2},
     }
+    if schema is not None:
+        payload["format"] = schema
     parts: list[str] = []
     connection = _Connection()
 
