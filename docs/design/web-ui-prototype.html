@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="sv"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>mic2md prototyp</title>
+<meta name="claude:search" content="Clickable prototype in Swedish of a desktop web interface for mic2md, a local dictation and meeting notes app. Browse sample meetings, follow a meeting on a metro-style timeline, simulate a recording with autocompleted tags, tick off actions, search transcripts and change settings. White ground, black type, blue, amber and red lines like a metro map.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;800&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0e1116);--ink:light-dark(#111,#f3f4f6);--dim:light-dark(#5a5d63,#a9afb9);--soft:light-dark(#f2f2f0,#1a1f27);--rule:light-dark(#d9d9d6,#323945);--blue:light-dark(#0a5cff,#6b9cff);--red:light-dark(#d81f18,#ff6a61);--amber:#ffb400;--on:light-dark(#fff,#0e1116)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Figtree,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3,p,ul{margin:0}h1{font-size:clamp(32px,4vw,44px);line-height:1.05;font-weight:800;letter-spacing:-.02em;text-wrap:balance}
+h2{font-size:21px;line-height:1.2;font-weight:800}h3{font-size:16px;font-weight:800}
+a{color:inherit}button,input,select,textarea{font:inherit;color:inherit}
+:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+button{cursor:pointer;min-height:44px;border:1.5px solid var(--rule);background:var(--bg);border-radius:8px;padding:0 16px;font-weight:600}
+button:hover{border-color:var(--ink)}
+button.pri{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+button.rec{background:var(--red);color:var(--on);border-color:var(--red)}
+button.txt{border:0;background:none;padding:0 6px;text-decoration:underline;text-underline-offset:3px}
+input,select,textarea{width:100%;min-height:44px;border:1.5px solid var(--rule);border-radius:8px;background:var(--bg);padding:8px 12px}
+textarea{line-height:1.5;resize:vertical}
+input[type=checkbox]{width:22px;min-height:22px;height:22px;margin:0;accent-color:var(--blue);flex:none}
+label{display:grid;gap:5px;font-weight:600}
+label.ck{display:flex;gap:12px;align-items:center;min-height:44px;font-weight:500}
+small,.dim{color:var(--dim);font-size:14px;font-weight:400}
+#app{display:grid;grid-template-columns:232px minmax(0,1fr);min-height:100%}
+#side{border-right:1.5px solid var(--rule);padding:24px 16px;display:flex;flex-direction:column;gap:20px;position:sticky;top:0;height:100vh}
+.logo{font-weight:800;font-size:24px;letter-spacing:-.03em;text-decoration:none;padding-left:10px}
+#side nav{display:grid;gap:2px}
+#side nav a{display:flex;align-items:center;gap:12px;min-height:44px;padding:0 10px;border-radius:8px;text-decoration:none;font-weight:600}
+#side nav a:hover{background:var(--soft)}#side nav a[aria-current]{background:var(--ink);color:var(--bg)}
+#side nav span{margin-left:auto;font-variant-numeric:tabular-nums}
+svg.i{width:20px;height:20px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+#mode{margin-top:auto;font-size:14px;display:grid;gap:4px;padding:12px;border-radius:8px;background:var(--soft)}
+#mode b{display:flex;gap:8px;align-items:center}#mode.cloud{background:var(--amber);color:#111}#mode.cloud small{color:#111}
+main{padding:clamp(24px,3.5vw,48px) clamp(16px,4vw,56px) 80px;max-width:1240px;width:100%}
+.head{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-end;justify-content:space-between;margin-bottom:28px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.cols{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:clamp(28px,4vw,56px);align-items:start}
+.stack{display:grid;gap:18px}.stack.big{gap:32px}
+/* session line */
+.line{list-style:none;padding:0;position:relative}
+.line li{position:relative;padding-left:44px}
+.line li::before{content:"";position:absolute;left:10px;top:0;bottom:0;width:9px;background:var(--c)}
+.line li:first-child::before{top:30px}.line li:last-child::before{bottom:calc(100% - 30px)}
+.line li::after{content:"";position:absolute;left:4px;top:19px;width:21px;height:21px;border-radius:50%;background:var(--bg);border:5px solid var(--ink)}
+.line a{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 16px;padding:14px 12px;border-radius:8px;text-decoration:none}
+.line a:hover{background:var(--soft)}.line b{font-size:18px;line-height:1.3}
+.line p{grid-column:1/-1;color:var(--dim)}
+.line time{font-variant-numeric:tabular-nums;color:var(--dim);white-space:nowrap}
+.t-m{--c:var(--blue)}.t-t{--c:var(--amber)}
+.warn,.line p.warn{color:var(--red);font-weight:600}
+.act{display:grid;grid-template-columns:22px minmax(0,1fr) auto;gap:2px 14px;align-items:start;padding:14px 0;border-top:1.5px solid var(--rule)}
+.act input{margin-top:1px}.act div{display:grid;gap:3px}.act.done strong{text-decoration:line-through;color:var(--dim)}
+.act strong{font-weight:600;line-height:1.35}.act button{min-height:36px;padding:0 12px;font-size:14px}
+.tag{display:inline-flex;align-items:center;background:var(--soft);border:0;border-radius:6px;padding:0 10px;min-height:32px;font-size:14px;font-weight:500}
+/* map */
+#map{position:relative;height:216px;background:var(--soft);border-radius:12px;margin:24px 0 0;overflow:hidden}
+#map svg{position:absolute;inset:0;width:100%;height:100%}
+#map i{position:absolute;left:16px;font-style:normal;font-size:14px;font-weight:600;transform:translateY(-34px)}
+#map button{position:absolute;width:44px;height:44px;min-height:0;padding:0;border:0;background:none;transform:translate(-50%,-50%);display:grid;place-items:center}
+#map button::before{content:"";width:24px;height:24px;border-radius:50%;background:var(--bg);border:5px solid var(--ink)}
+#map button[aria-pressed=true]::before{background:var(--red);width:30px;height:30px}
+#cap{display:flex;gap:14px;align-items:baseline;padding:14px 0 26px;min-height:78px}
+#cap time{flex:none}#cap time,.ts{font-variant-numeric:tabular-nums;font-weight:800;white-space:nowrap}
+.tabs{display:flex;gap:4px;overflow-x:auto;border-bottom:1.5px solid var(--rule);margin-bottom:24px}
+.tabs button{border:0;border-bottom:4px solid transparent;border-radius:0;background:none;white-space:nowrap;flex:none;padding:0 14px;color:var(--dim)}
+.tabs button[aria-pressed=true]{border-color:var(--blue);color:var(--ink)}
+.prose{max-width:68ch;display:grid;gap:22px}.prose ul{padding-left:20px;display:grid;gap:6px}
+.tr{display:grid;grid-template-columns:84px minmax(0,1fr);gap:14px;padding:9px 0;max-width:76ch}
+.tr.on{background:var(--soft);box-shadow:0 0 0 8px var(--soft);border-radius:4px}
+.unsure{text-decoration:underline wavy var(--amber) 2px;text-underline-offset:4px}
+mark{background:var(--amber);color:#111;border-radius:2px}
+/* tag picker */
+#pick{position:relative;display:grid;gap:5px}
+#box{display:flex;flex-wrap:wrap;gap:6px;border:1.5px solid var(--rule);border-radius:8px;padding:5px}
+#box:focus-within{outline:3px solid var(--blue);outline-offset:2px}
+#box input{flex:1 1 150px;width:auto;min-height:36px;border:0;outline:0;padding:0 7px;background:none}
+#chips{display:contents}#chips span{display:inline-flex;align-items:center;background:var(--soft);border-radius:6px;padding-left:10px;font-size:15px;overflow-wrap:anywhere}
+#chips button{border:0;background:none;min-height:36px;width:36px;padding:0;font-size:18px;flex:none}
+#opts{list-style:none;margin:0;padding:6px;position:absolute;top:calc(100% - 20px);left:0;right:0;z-index:6;background:var(--bg);border:1.5px solid var(--ink);border-radius:8px;max-height:282px;overflow-y:auto}
+#opts li{display:flex;justify-content:space-between;align-items:center;gap:12px;min-height:44px;padding:0 10px;border-radius:6px;cursor:pointer}
+#opts li[aria-selected=true]{background:var(--soft);box-shadow:inset 0 0 0 2px var(--blue)}
+/* rec */
+#stage{background:var(--red);color:var(--on);margin:calc(-1*clamp(24px,3.5vw,48px)) calc(-1*clamp(16px,4vw,56px)) 32px;padding:clamp(24px,3.5vw,48px) clamp(16px,4vw,56px)}
+#clock{font-size:clamp(56px,10vw,112px);font-weight:800;line-height:1;font-variant-numeric:tabular-nums;letter-spacing:-.04em}
+#bars{display:flex;align-items:center;gap:4px;height:84px;margin-top:20px}#bars i{flex:1;background:currentColor;border-radius:4px;height:6%}
+#stage button{background:var(--on);color:var(--red);border-color:var(--on);min-height:52px;padding:0 24px}
+.form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}.form .w{grid-column:1/-1}
+.note{background:var(--soft);border-radius:8px;padding:14px 16px}
+.steps{list-style:none;padding:0;display:grid;gap:14px;font-size:18px}.steps li{display:flex;gap:12px;color:var(--dim)}.steps li.d,.steps li.n{color:var(--ink);font-weight:600}
+.set{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.7fr);gap:16px 40px;padding:26px 0;border-top:1.5px solid var(--rule)}
+code{font:14px ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+details.menu{position:relative}details.menu summary{list-style:none;display:flex;align-items:center;min-height:44px;border:1.5px solid var(--rule);border-radius:8px;padding:0 16px;font-weight:600;cursor:pointer}
+details.menu summary::-webkit-details-marker{display:none}
+details.menu>div{position:absolute;right:0;top:50px;z-index:5;background:var(--bg);border:1.5px solid var(--ink);border-radius:8px;padding:6px;display:grid;width:230px}
+details.menu>div button{border:0;text-align:left}details.menu>div button:hover{background:var(--soft)}
+dialog{border:0;border-radius:12px;padding:28px;width:min(560px,calc(100vw - 32px));background:var(--bg);color:var(--ink)}dialog::backdrop{background:#000a}
+#toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--ink);color:var(--bg);border-radius:8px;padding:6px 8px 6px 18px;display:flex;align-items:center;gap:10px;z-index:20;width:max-content;max-width:calc(100vw - 32px);min-height:52px}
+#toast[hidden]{display:none}#toast button{background:none;border:0;color:inherit;text-decoration:underline}
+.demo{margin-top:48px;color:var(--dim);font-size:14px}
+@media(max-width:860px){#app{display:block}#side{position:static;height:auto;border:0;border-bottom:1.5px solid var(--rule);padding:12px 16px;display:grid;grid-template-columns:auto 1fr;gap:10px 12px;align-items:center}#side>button{justify-self:end}#side nav{grid-column:1/-1;display:flex;overflow-x:auto}#side nav a{flex:none}#side nav a svg{display:none}#side nav span{margin:0}#mode{grid-column:1/-1;margin:0;padding:8px 12px;display:flex;flex-wrap:wrap;gap:2px 10px}.logo{padding:0}}
+@media(max-width:760px){.cols,.set{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:520px){.form{grid-template-columns:minmax(0,1fr)}.tr{grid-template-columns:minmax(0,1fr);gap:0}.head .row{width:100%}details.menu>div{right:auto;left:0}}
+</style></head><body>
+<div id="app"><aside id="side"></aside><main id="main" tabindex="-1" style="outline:0"></main></div>
+<dialog id="dlg"></dialog><div id="toast" role="status" hidden></div>
+<script>
+{
+const $=i=>document.getElementById(i),E=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const hms=s=>[s/3600,s/60%60,s%60].map(n=>String(Math.floor(n)).padStart(2,'0')).join(':');
+const I={home:'<path d="M4 11l8-7 8 7v9H4z"/>',check:'<path d="M4 12l5 5L20 6"/>',find:'<circle cx="11" cy="11" r="6"/><path d="M16 16l5 5"/>',book:'<path d="M5 4h14v16H5zM9 4v16"/>',gear:'<path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/>',lock:'<path d="M6 11h12v9H6zM9 11V7a3 3 0 016 0v4"/>'};
+const ic=n=>`<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${I[n]}</svg>`;
+// Session: events are [second, lane, text]; lane 0 decision, 1 action, 2 own note
+const LANE=['Beslut','Åtgärder','Egna anteckningar'];
+let S={q:'',type:'',tag:'',tab:'sum',sel:0,af:'open',edit:false,rec:null,
+ form:{title:'Planering av release 2.4',people:'Anna Berg, Erik Lund, Sara Holm',type:'m',lang:'sv',mic:'MacBook Pro-mikrofon',secret:false,tags:[],tq:''},
+ cfg:{llm:'ollama',raw:true,neutral:true,lang:'sv',theme:'Möte'},gloss:'KB-Whisper\nmic2md\nOllama\nSara Holm',tpl:'Sammanfattning, högst tre punkter\nBeslut som faktiskt fattades\nÅtgärder med ägare och deadline\nÖppna frågor\nRisker',
+ ms:[
+ {id:'release',type:'m',title:'Releaseplanering 2.4',day:'Tisdag 22 december',at:'10.00',dur:2520,people:'Anna Berg, Erik Lund, Sara Holm',tags:['release-2-4','inloggning','dokumentation'],
+  sum:['Version 2.4 släpps den 14 januari, en vecka senare än planerat.','Inloggningsfelet måste vara löst innan testperioden börjar.','Ny dokumentation skickas till kunderna samma dag som releasen.'],
+  open:['Ska pilotkunderna få versionen tidigare?'],
+  ev:[[190,2,'Kolla med supporten hur många som har drabbats'],[560,1,'Rätta inloggningsfelet'],[980,0,'Releasen flyttas till den 14 januari'],[1420,1,'Uppdatera installationsguiden'],[1830,0,'Dokumentationen ska vara klar samma dag'],[2230,1,'Boka testperiod med pilotkunderna']],
+  act:[['Rätta inloggningsfelet','Erik Lund','8 januari',0,1],['Uppdatera installationsguiden','Sara Holm','14 januari',0,1],['Boka testperiod med pilotkunderna','Anna Berg','',0,0]],
+  tx:[[12,'Eh då kör vi, idag ska vi prata om, om releasen av två punkt fyra.','Idag ska vi prata om releasen av 2.4.'],[190,'Supporten har fått in rätt många ärenden om inloggningen den här veckan.','Supporten har fått in många ärenden om inloggningen den här veckan.'],[560,'Erik du tar inloggningsfelet va, det måste vara klart innan testperioden(?)','Erik tar inloggningsfelet. Det måste vara klart före testperioden.'],[980,'Då säger vi så, vi flyttar till fjortonde januari.','Då flyttar vi releasen till den 14 januari.'],[1420,'Installationsguiden är ju helt gammal, Sara(?) kan du ta den?','Installationsguiden är inaktuell. Sara, kan du ta den?'],[1830,'Och dokumentationen ska ut samma dag, inte veckan efter som sist.','Dokumentationen ska ut samma dag, inte veckan efter som förra gången.'],[2230,'Någon behöver boka in piloterna(?), alltså testperioden.','Någon behöver boka testperioden med pilotkunderna.']]},
+ {id:'ideer',type:'t',title:'Tankar om sökfunktionen',day:'Måndag 21 december',at:'16.20',dur:540,people:'',tags:['sök','idéer'],
+  sum:['Sökningen bör gå igenom hela texten, inte bara titeln.','Träffar ska leda direkt till rätt tidpunkt.'],open:['Behövs filter på person från början?'],
+  ev:[[90,2,'Jämför med sökningen i Obsidian'],[270,1,'Skissa på en träfflista'],[430,1,'Testa SQLite som sökindex']],
+  act:[['Skissa på en träfflista','Jag','',1,1],['Testa SQLite som sökindex','Jag','',0,1]],
+  tx:[[8,'Jag tänkte på det där med sökningen, man hittar ju ingenting.','Jag har tänkt på sökningen. Det är svårt att hitta något.'],[90,'Obsidian(?) gör det här ganska bra faktiskt.','Obsidian gör det här ganska bra.'],[270,'Man borde få en lista med träffar och tiden bredvid.','Man borde få en träfflista med tiden bredvid.'],[430,'SQLite kanske räcker som index.','SQLite kan räcka som index.']]},
+ {id:'samtal',type:'m',title:'Lönesamtal med Erik',secret:true,day:'Fredag 18 december',at:'13.00',dur:1800,people:'Erik Lund',tags:[],
+  sum:['Genomgång av året och målen för våren.'],open:[],ev:[[600,2,'Följ upp målen i mars'],[1300,1,'Skicka underlaget']],
+  act:[['Skicka underlaget','Jag','4 januari',0,1]],tx:[[15,'Vi börjar med hur du tycker att året har varit.','Vi börjar med hur du tycker att året har varit.'],[600,'Målen tittar vi på igen i mars.','Vi tittar på målen igen i mars.'],[1300,'Jag skickar underlaget efter helgerna.','Jag skickar underlaget efter helgerna.']]},
+ {id:'budget',type:'m',title:'Budgetavstämning Q1',day:'Torsdag 17 december',at:'09.00',dur:3120,people:'Anna Berg, Maria Ek',tags:['budget','q1'],fail:true,
+  sum:[],open:[],ev:[[700,2,'Be om siffrorna i ett kalkylark']],act:[],
+  tx:[[20,'Okej budgeten för första kvartalet(?), vi ligger lite över.',''],[700,'Licenserna(?) är det som sticker ut mest.',''],[2100,'Vi får ta det igen när vi har alla siffror.','']]}
+ ]};
+let timer=0,tt=0,undo=null;
+const M=id=>S.ms.find(m=>m.id===id),name=m=>m.secret&&S.cfg.neutral?'Enskilt samtal':m.title;
+const route=()=>{const h=location.hash.slice(1);return h.startsWith('mote-')?['mote',h.slice(5)]:[h||'oversikt']};
+const go=h=>{if(location.hash==='#'+h)draw();else location.hash=h};
+const acts=()=>S.ms.flatMap(m=>m.act.map((a,i)=>({m,a,i})));
+const toast=(t,fn)=>{undo=fn;$('toast').innerHTML=`<span>${E(t)}</span>${fn?'<button id="undo" data-a="undo">Ångra</button>':'<button data-a="hush">Stäng</button>'}`;$('toast').hidden=false;clearTimeout(tt);tt=setTimeout(()=>$('toast').hidden=true,7000)};
+const actRow=({m,a,i},src)=>`<div class="act ${a[3]?'done':''}"><input type="checkbox" id="a-${m.id}-${i}" aria-label="Klar: ${E(a[0])}" data-a="tick" data-v="${m.id}|${i}" ${a[3]?'checked':''}><div><strong>${E(a[0])}</strong><small>${E(a[1]||'Ingen ägare')}${a[2]?', senast '+E(a[2]):', ingen deadline'}${src?`. <a href="#mote-${m.id}">${E(name(m))}</a>`:''}</small></div>${a[4]?'':`<button id="o-${m.id}-${i}" data-a="own" data-v="${m.id}|${i}">Bekräfta ägare</button>`}</div>`;
+const list=ms=>`<ul class="line">${ms.map(m=>`<li class="t-${m.type}"><a href="#mote-${m.id}"><b>${E(name(m))}</b><time>${E(m.at)}</time><p>${E(m.day)}, ${Math.max(1,Math.round(m.dur/60))} min${m.type==='t'?', tankar':''}</p>${m.fail?'<p class="warn">Putsningen misslyckades. Originaltexten är sparad.</p>':''}</a></li>`).join('')}</ul>`;
+const sel=(id,p,o)=>`<select id="${id}" data-m="${p}">${o.map(([v,t])=>`<option value="${E(v)}" ${get(p)===v?'selected':''}>${E(t)}</option>`).join('')}</select>`;
+const get=p=>p.split('.').reduce((o,k)=>o[k],S),put=(p,v)=>{const k=p.split('.'),l=k.pop();k.reduce((o,x)=>o[x],S)[l]=v};
+const LL=[['ollama','Ollama på den här datorn'],['claude','Claude (moln)'],['copilot','GitHub Copilot (moln)']];
+const demo='<p class="demo">Prototyp med påhittade möten. Inget spelas in eller sparas på riktigt.</p>';
+
+const V={
+oversikt(){const o=acts().filter(x=>!x.a[3]);return`<div class="head"><h1>Översikt</h1><button id="imp" data-a="import">Importera text</button></div>
+<div class="cols"><section class="stack"><h2>Senaste inspelningar</h2>${list(S.ms)}</section>
+<section class="stack big"><div class="note stack"><div><h3>Nästa i kalendern</h3><p>${E(S.form.title)}</p><small>${E(S.form.people)}</small></div><div><button id="prep" data-a="goto" data-v="spela-in">Förbered inspelning</button></div></div>
+<div><h2 style="margin-bottom:14px">${o.length} öppna åtgärder</h2>${o.slice(0,4).map(x=>actRow(x,1)).join('')}<p style="border-top:1.5px solid var(--rule);padding-top:14px"><a href="#atgarder">Visa alla åtgärder</a></p></div></section></div>${demo}`},
+
+mote(id){const m=M(id);if(!m)return`<h1>Inspelningen finns inte</h1><p style="margin-top:16px"><a href="#oversikt">Till översikten</a></p>`;
+const T=[['sum','Sammanfattning'],['pol','Putsad text'],['raw','Originaltext'],['not','Anteckningar']],tab=m.fail&&S.tab!=='not'?'raw':S.tab,on=m.ev[S.sel]?.[0];
+const tr=k=>m.tx.map(l=>`<div class="tr ${l[0]===on?'on':''}"><span class="ts">${hms(l[0])}</span><p>${E(l[k]).replace(/([\p{L}\d-]+)\(\?\)/gu,'<span class="unsure" title="Osäkert ord">$1</span>')}</p></div>`).join('');
+const body={sum:()=>S.edit?`<label>Sammanfattning, en punkt per rad<textarea id="edsum" rows="8">${E(m.sum.join('\n'))}</textarea></label><div class="row" style="margin-top:14px"><button class="pri" data-a="save" data-v="${id}">Spara</button><button data-a="edit">Avbryt</button></div>`
+:`<div class="cols"><div class="prose"><section class="stack"><h2>Det viktigaste</h2><ul>${m.sum.map(s=>`<li>${E(s)}</li>`).join('')}</ul></section>${m.ev.some(e=>e[1]===0)?`<section class="stack"><h2>Beslut</h2><ul>${m.ev.filter(e=>e[1]===0).map(e=>`<li>${E(e[2])} <small>${hms(e[0])}</small></li>`).join('')}</ul></section>`:''}${m.open.length?`<section class="stack"><h2>Öppna frågor</h2><ul>${m.open.map(s=>`<li>${E(s)}</li>`).join('')}</ul></section>`:''}<div><button id="ed" data-a="edit">Redigera</button></div></div><section><h2 style="margin-bottom:14px">Åtgärder</h2>${m.act.map((a,i)=>actRow({m,a,i})).join('')||'<p class="dim">Inga åtgärder.</p>'}</section></div>`,
+pol:()=>tr(2),raw:()=>`<p class="dim" style="margin-bottom:12px">Exakt det som transkriberades. Osäkra ord är understrukna.</p>${tr(1)}`,
+not:()=>m.ev.filter(e=>e[1]===2).map(e=>`<div class="tr"><span class="ts">${hms(e[0])}</span><p>${E(e[2])}</p></div>`).join('')||'<p class="dim">Inga egna anteckningar.</p>'}[tab]();
+return`<div class="head"><div class="stack" style="gap:10px"><h1>${E(m.title)}</h1><p class="dim">${E(m.day)} kl. ${E(m.at)}, ${Math.max(1,Math.round(m.dur/60))} min${m.people?'. '+E(m.people):''}</p><div class="row">${m.tags.map(t=>`<button class="tag" data-a="tag" data-v="${E(t)}">${E(t)}</button>`).join('')}${m.secret?`<span class="tag">${ic('lock')}&nbsp;Neutral titel i listor</span>`:''}</div></div>
+<div class="row"><details class="menu"><summary>Exportera</summary><div><button data-a="copy" data-v="${id}">Kopiera som Markdown</button><button data-a="exp" data-v="Word">Word</button><button data-a="exp" data-v="PDF">PDF</button><button data-a="exp" data-v="e-post">E-post</button></div></details>
+<details class="menu"><summary>Mer</summary><div><button data-a="rerun" data-v="${id}">Kör om sammanfattning</button><button data-a="secret" data-v="${id}">${m.secret?'Visa titeln i listor':'Dölj titeln i listor'}</button><button class="warn" data-a="del" data-v="${id}">Ta bort</button></div></details></div></div>
+${m.fail?`<div class="note row" style="justify-content:space-between"><p><b class="warn">Putsningen misslyckades.</b> Ollama svarade inte. Inget av originaltexten har gått förlorat.</p><button class="pri" data-a="rerun" data-v="${id}">Försök igen</button></div>`:''}
+<div id="map" class="t-${m.type}" aria-label="Mötets tidslinje"></div><div id="cap"></div>
+<div class="tabs">${T.map(([k,t])=>`<button id="t-${k}" data-a="tab" data-v="${k}" aria-pressed="${tab===k}" ${m.fail&&(k==='sum'||k==='pol')?'disabled':''}>${t}</button>`).join('')}</div>${body}${demo}`},
+
+'spela-in'(){const r=S.rec;if(!r)return`<div class="head"><h1>Ny inspelning</h1></div><div class="cols"><form id="recform" class="form">
+<label class="w">Titel <input id="f-title" data-m="form.title" value="${E(S.form.title)}"><small>Hämtad från kalendern</small></label>
+<label class="w">Deltagare <input id="f-people" data-m="form.people" value="${E(S.form.people)}"><small>Namnen hjälper till med stavningen</small></label>
+<div class="w" id="pick"><label for="f-tag">Taggar</label><div id="box"><div id="chips"></div><input id="f-tag" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="opts" aria-describedby="taghelp" autocomplete="off" autocapitalize="off" spellcheck="false" value="${E(S.form.tq)}"></div><small id="taghelp">Välj bland dina taggar eller skriv en ny. Fler kan föreslås efter inspelningen.</small><ul id="opts" role="listbox" aria-label="Taggförslag" hidden></ul></div>
+<label>Typ ${sel('f-type','form.type',[['m','Möte'],['t','Tankar']])}</label><label>Språk ${sel('f-lang','form.lang',[['sv','Svenska'],['en','Engelska']])}</label>
+<label class="w">Mikrofon ${sel('f-mic','form.mic',[['MacBook Pro-mikrofon','MacBook Pro-mikrofon'],['USB-mikrofon','USB-mikrofon']])}</label>
+<label class="ck w"><input type="checkbox" id="f-secret" data-m="form.secret" ${S.form.secret?'checked':''}>Känsligt möte, visa neutral titel i listor</label>
+<div class="w"><button class="rec" id="start" style="min-height:56px;padding:0 28px;font-size:18px">Starta inspelning</button></div></form>
+<div class="stack"><h2>Innan du startar</h2><p>Tala om för deltagarna att mötet transkriberas.</p><p>Varje färdig mening sparas direkt. Ljudet sparas inte.</p><p>${S.cfg.llm==='ollama'?'Texten bearbetas på den här datorn.':'Texten skickas till '+E(LL.find(l=>l[0]===S.cfg.llm)[1])+' när du stoppar.'} <a href="#installningar">Ändra</a></p></div></div>${demo}`;
+if(r.step>=0)return`<h1>Bearbetar inspelningen</h1><ul class="steps" style="margin-top:28px">${['Transkriberar de sista orden','Putsar texten','Väljer taggar','Skriver sammanfattning'].map((t,i)=>`<li class="${i<r.step?'d':i===r.step?'n':''}"><span aria-hidden="true">${i<r.step?'✓':i===r.step?'●':'○'}</span>${t}</li>`).join('')}</ul><p class="dim" style="margin-top:28px">Originaltexten är redan sparad.</p>`;
+return`<div id="stage"><div class="head" style="margin:0;align-items:center"><div><h2>${E(r.title)}</h2>${r.tags?.length?`<p style="overflow-wrap:anywhere">${r.tags.map(E).join(', ')}</p>`:''}<div id="clock">${hms(r.t)}</div></div><button id="stop" data-a="stop">Stoppa och sammanfatta</button></div><div id="bars" aria-hidden="true">${'<i></i>'.repeat(48)}</div></div>
+<div class="cols"><section><h2 style="margin-bottom:8px">Livetext</h2><div id="live" aria-live="polite"></div></section><section class="stack"><h2>Egna anteckningar</h2><form id="noteform" class="stack" style="gap:10px"><label>Ny anteckning<input id="note" data-m="rec.draft" value="${E(r.draft)}" autocomplete="off"></label><div><button>Spara anteckning</button></div></form><div id="notes"></div></section></div>${demo}`},
+
+atgarder(){const a=acts(),f=a.filter(x=>S.af==='open'?!x.a[3]:S.af==='done'?x.a[3]:S.af==='own'?!x.a[4]:0);const d=S.ms.flatMap(m=>m.ev.filter(e=>e[1]===0).map(e=>({m,e})));
+return`<div class="head"><h1>Åtgärder och beslut</h1></div><div class="tabs">${[['open','Öppna',a.filter(x=>!x.a[3]).length],['own','Ägare att bekräfta',a.filter(x=>!x.a[4]).length],['done','Klara',a.filter(x=>x.a[3]).length],['dec','Beslut',d.length]].map(([k,t,n])=>`<button id="af-${k}" data-a="af" data-v="${k}" aria-pressed="${S.af===k}">${t} ${n}</button>`).join('')}</div>
+<div style="max-width:820px">${S.af==='own'?'<p class="dim" style="margin-bottom:14px">Appen gissar ägare från det som sades. Bekräfta innan du litar på dem.</p>':''}${S.af==='dec'?d.map(({m,e})=>`<div class="tr" style="border-top:1.5px solid var(--rule);padding:14px 0"><span class="ts">${hms(e[0])}</span><div><strong>${E(e[2])}</strong><br><small><a href="#mote-${m.id}">${E(name(m))}</a>, ${E(m.day.toLowerCase())}</small></div></div>`).join(''):f.map(x=>actRow(x,1)).join('')||'<p>Inget här just nu.</p>'}</div>${demo}`},
+
+sok(){const tags=[...new Set(S.ms.flatMap(m=>m.tags))].sort();return`<div class="head"><h1>Sök</h1></div><div class="form" style="grid-template-columns:repeat(auto-fit,minmax(200px,1fr));margin-bottom:28px"><label>Text<input id="q" type="search" data-m="q" value="${E(S.q)}" placeholder="Sök i allt som sagts"></label><label>Typ ${sel('q-type','type',[['','Alla'],['m','Möten'],['t','Tankar']])}</label><label>Tagg ${sel('q-tag','tag',[['','Alla'],...tags.map(t=>[t,t])])}</label></div><div id="hits"></div>${demo}`},
+
+ordlista(){return`<div class="head"><h1>Ordlista och mallar</h1></div><div class="cols" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr))"><section class="stack"><h2>Ordlista</h2><p class="dim">Namn och termer som ska stavas rätt, ett per rad.</p><label>Ord<textarea id="gloss" data-m="gloss" rows="10">${E(S.gloss)}</textarea></label></section><section class="stack"><h2>Mall för möten</h2><p class="dim">Avsnitten i sammanfattningen, i ordning.</p><label>Avsnitt<textarea id="tpl" data-m="tpl" rows="10">${E(S.tpl)}</textarea></label></section></div><p style="margin-top:20px"><button class="pri" data-a="saved">Spara</button></p>${demo}`},
+
+installningar(){const c=S.cfg,ck=(k,t,s)=>`<label class="ck"><input type="checkbox" id="c-${k}" data-m="cfg.${k}" ${c[k]?'checked':''}><span>${t}<br><small>${s}</small></span></label>`;return`<div class="head"><h1>Inställningar</h1></div>
+<section class="set"><div><h2>Textbearbetning</h2><p class="dim">Putsning, taggar och sammanfattning</p></div><div class="stack"><label>Tjänst ${sel('c-llm','cfg.llm',LL)}</label><p class="note">${c.llm==='ollama'?'All text stannar på datorn.':'<b class="warn">Texten lämnar datorn.</b> Hela transkriptet skickas till tjänsten. Ljudet skickas aldrig.'}</p></div></section>
+<section class="set"><div><h2>Integritet</h2></div><div class="stack">${ck('raw','Spara originaltexten','Så att du kan jämföra med den putsade versionen')}${ck('neutral','Neutral titel för känsliga möten','Den riktiga titeln syns bara när du öppnar mötet')}</div></section>
+<section class="set"><div><h2>Inspelning</h2></div><div class="form"><label>Standardspråk ${sel('c-lang','cfg.lang',[['sv','Svenska'],['en','Engelska']])}</label><label>Mikrofon ${sel('c-mic','form.mic',[['MacBook Pro-mikrofon','MacBook Pro-mikrofon'],['USB-mikrofon','USB-mikrofon']])}</label></div></section>
+<section class="set"><div><h2>Lokalt API</h2><p class="dim">Låter andra program på datorn styra mic2md</p></div><div class="stack"><p><code>http://127.0.0.1:8765/api</code></p><p>Kräver en nyckel och går bara att nå från den här datorn.</p><div><button data-a="key">Skapa ny nyckel</button></div></div></section>${demo}`}};
+
+// Tag picker. Same rules as the app: lowercase, hyphens, at most eight.
+const MAX=8,norm=t=>t.trim().replace(/^#+/,'').toLowerCase().replace(/[\s_/]+/g,'-').replace(/[^\p{L}\p{N}-]/gu,'').replace(/-{2,}/g,'-').replace(/^-+|-+$/g,'');
+let hi=-1,opts=[];
+function known(){const c={};S.ms.forEach(m=>m.tags.forEach(t=>c[t]=(c[t]||0)+1));return Object.entries(c).sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0],'sv'))}
+function chips(){if($('chips'))$('chips').innerHTML=S.form.tags.map(t=>`<span>${E(t)}<button type="button" data-a="untag" data-v="${E(t)}" aria-label="Ta bort taggen ${E(t)}">×</button></span>`).join('')}
+function suggest(open=true){const el=$('opts');if(!el)return;const q=norm(S.form.tq),full=S.form.tags.length>=MAX,all=known();
+opts=!open||full?[]:all.filter(([t])=>!S.form.tags.includes(t)&&t.includes(q)).sort((a,b)=>b[0].startsWith(q)-a[0].startsWith(q)).slice(0,6).map(([t,n])=>({t,n}));
+if(open&&!full&&q&&!S.form.tags.includes(q)&&!all.some(([t])=>t===q))opts.push({t:q});
+if(hi>=opts.length)hi=opts.length-1;
+const mk=t=>{const i=q?t.indexOf(q):-1;return i<0?E(t):E(t.slice(0,i))+'<b>'+E(q)+'</b>'+E(t.slice(i+q.length))};
+el.innerHTML=opts.map((o,i)=>`<li role="option" id="opt-${i}" aria-selected="${i===hi}" data-t="${E(o.t)}"><span>${o.n?mk(o.t):`Skapa ”${E(o.t)}”`}</span><small>${o.n?`${o.n} ${o.n===1?'inspelning':'inspelningar'}`:'Ny tagg'}</small></li>`).join('');
+el.hidden=!opts.length;const f=$('f-tag');f.setAttribute('aria-expanded',!!opts.length);if(hi>=0){f.setAttribute('aria-activedescendant','opt-'+hi);$('opt-'+hi).scrollIntoView({block:'nearest'})}else f.removeAttribute('aria-activedescendant');
+$('taghelp').textContent=full?'Högst åtta taggar. Ta bort en för att byta.':'Välj bland dina taggar eller skriv en ny. Fler kan föreslås efter inspelningen.'}
+function addTag(t,open=true){t=norm(t);if(t&&!S.form.tags.includes(t)&&S.form.tags.length<MAX)S.form.tags.push(t);else if(t&&!S.form.tags.includes(t))return suggest(open);S.form.tq='';$('f-tag').value='';hi=-1;chips();suggest(open)}
+addEventListener('input',e=>{if(e.target.id!=='f-tag')return;const v=e.target.value;if(v.includes(',')){const a=v.split(','),last=a.pop();a.forEach(x=>addTag(x));e.target.value=S.form.tq=last.trimStart()}else S.form.tq=v;hi=-1;suggest()});
+addEventListener('keydown',e=>{if(e.target.id!=='f-tag'||e.isComposing)return;const k=e.key,n=opts.length;
+if(k==='ArrowDown'||k==='ArrowUp'){e.preventDefault();if(!n){hi=-1;suggest()}else{hi=k==='ArrowDown'?(hi+1)%n:hi<=0?n-1:hi-1;suggest()}}
+else if(k==='Enter'){e.preventDefault();addTag(hi>=0?opts[hi].t:S.form.tq)}
+else if(k==='Tab'&&hi>=0){e.preventDefault();addTag(opts[hi].t)}
+else if(k==='Escape'){hi=-1;suggest(false)}
+else if(k==='Backspace'&&!e.target.value&&S.form.tags.length){S.form.tags.pop();chips();suggest()}});
+addEventListener('focusin',e=>{if(e.target.id==='f-tag'){hi=-1;suggest()}});
+addEventListener('focusout',e=>{if(e.target.id==='f-tag'){hi=-1;suggest(false)}});
+// Keep focus in the field while a suggestion is pressed, so the list stays open for the click.
+addEventListener('mousedown',e=>{if(e.target.closest?.('#opts'))e.preventDefault()});
+addEventListener('click',e=>{const o=e.target.closest('#opts li');if(o)addTag(o.dataset.t);else if(e.target.id==='box')$('f-tag').focus()});
+function side(){const [r]=route(),n=acts().filter(x=>!x.a[3]).length,c=S.cfg.llm!=='ollama';
+$('side').innerHTML=`<a class="logo" href="#oversikt">mic2md</a><button class="rec" id="recbtn" data-a="goto" data-v="spela-in">${S.rec?'Inspelning pågår':'Spela in'}</button><nav aria-label="Huvudmeny">${[['oversikt','Översikt','home'],['atgarder','Åtgärder','check',n],['sok','Sök','find'],['ordlista','Ordlista','book'],['installningar','Inställningar','gear']].map(([h,t,i,k])=>`<a href="#${h}" ${r===h||(r==='mote'&&h==='oversikt')?'aria-current="page"':''}>${ic(i)}${t}${k?`<span>${k}</span>`:''}</a>`).join('')}</nav><div id="mode" class="${c?'cloud':''}"><b>${c?'Texten skickas till molnet':'Allt stannar på datorn'}</b><small>${E(LL.find(l=>l[0]===S.cfg.llm)[1])}</small></div>`}
+function map(){const el=$('map');if(!el)return;const m=M(route()[1]),w=el.clientWidth,L=w<560?28:184,R=w-28,Y=w<560?[58,122,186]:[44,108,172],x=s=>L+(R-L)*s/m.dur;
+let py=Y[m.ev[0]?.[1]??1],px=L-28,d=`M${px} ${py}`;m.ev.forEach(e=>{const X=x(e[0]),y=Y[e[1]],k=Math.min(Math.abs(y-py),X-px);d+=`L${X-k} ${py}L${X} ${y}`;px=X;py=y});d+=`L${w} ${py}`;
+el.innerHTML=`<svg aria-hidden="true"><path d="${d}" fill="none" stroke="var(--c)" stroke-width="12" stroke-linejoin="round"/></svg>${LANE.map((t,i)=>`<i style="top:${Y[i]+(w<560?0:23)}px;${w<560?'font-size:13px;transform:translateY(-44px)':''}">${w<560?t.split(" ")[0]:t}</i>`).join('')}${m.ev.map((e,i)=>`<button id="ev-${i}" data-a="ev" data-v="${i}" aria-pressed="${S.sel===i}" aria-label="${hms(e[0])} ${E(e[2])}" style="left:${x(e[0])}px;top:${Y[e[1]]}px"></button>`).join('')}`;
+const e=m.ev[S.sel];$('cap').innerHTML=e?`<time>${hms(e[0])}</time><p>${E(e[2])}<br><small>${['Beslut','Åtgärd','Egen anteckning'][e[1]]}${m.tx.some(l=>l[0]===e[0])?'. Markerat i transkriptet.':''}</small></p>`:'<p class="dim">Välj en station på linjen.</p>'}
+function hits(){const el=$('hits');if(!el)return;const q=S.q.trim().toLowerCase(),hl=t=>{if(!q)return E(t);const i=t.toLowerCase().indexOf(q);return i<0?E(t):E(t.slice(0,i))+'<mark>'+E(t.slice(i,i+q.length))+'</mark>'+E(t.slice(i+q.length))};
+const r=S.ms.filter(m=>(!S.type||m.type===S.type)&&(!S.tag||m.tags.includes(S.tag))).map(m=>({m,l:q?m.tx.map(t=>[t[0],(t[2]||t[1]).replace(/\(\?\)/g,'')]).concat(m.sum.map(s=>[null,s])).filter(t=>t[1].toLowerCase().includes(q)):[]})).filter(x=>!q||x.l.length||name(x.m).toLowerCase().includes(q));
+el.innerHTML=`<p class="dim" style="margin-bottom:10px">${r.length} ${r.length===1?'inspelning':'inspelningar'}</p>`+(r.length?r.map(({m,l})=>`<section style="border-top:1.5px solid var(--rule);padding:18px 0"><h2><a href="#mote-${m.id}">${hl(name(m))}</a></h2><p class="dim">${E(m.day)}</p>${l.slice(0,4).map(t=>`<div class="tr"><span class="${t[0]===null?'dim':'ts'}">${t[0]===null?'I korthet':hms(t[0])}</span><p>${hl(t[1])}</p></div>`).join('')}</section>`).join(''):'<p>Inga träffar. Prova ett kortare ord eller ta bort ett filter.</p>')}
+const SAY=['Då kan vi börja. Första punkten är tidplanen för releasen.','Erik är klar med rättningen och den är testad.','Bra, då kan vi skicka ut versionen till pilotkunderna på måndag.','Sara behöver två dagar till för guiden.','Vi bestämmer att guiden skickas ut på onsdag.','Finns det något mer som kan stoppa oss?','Nej, men vi följer upp på fredag.'];
+function live(){const r=S.rec;if(!r||r.step>=0||!$('live'))return;$('clock').textContent=hms(r.t);const n=Math.floor(r.t/4),part=SAY[n%SAY.length].split(' ').slice(0,1+(r.t%4)*3).join(' ');
+$('live').innerHTML=r.lines.slice(-7).map(l=>`<div class="tr"><span class="ts">${hms(l[0])}</span><p>${E(l[1])}</p></div>`).join('')+`<div class="tr"><span class="dim">nu</span><p class="dim" style="font-size:16px">${E(part)}…</p></div>`;
+$('notes').innerHTML=r.notes.map(l=>`<div class="tr"><span class="ts">${hms(l[0])}</span><p>${E(l[1])}</p></div>`).join('');
+[...$('bars').children].forEach((b,i)=>b.style.height=(12+80*Math.abs(Math.sin(i*1.7+r.t*2.3)*Math.cos(i*.37+r.t)))+'%')}
+function tick(){const r=S.rec;if(!r)return clearInterval(timer);if(r.step>=0){r.step++;if(r.step>3)return finish();if(route()[0]==='spela-in')draw();return}
+r.t++;if(r.t%4===0)r.lines.push([r.t-4,SAY[(r.t/4-1)%SAY.length]]);live()}
+function run(){clearInterval(timer);if(S.rec)timer=setInterval(tick,1000)}
+function finish(){const r=S.rec;clearInterval(timer);const id='ny'+Date.now(),now=new Date(),d=now.toLocaleDateString('sv-SE',{weekday:'long',day:'numeric',month:'long'});
+const has=i=>r.lines.find(l=>l[1]===SAY[i]),ev=r.notes.map(n=>[n[0],2,n[1]]),act=[];if(has(3)){ev.push([has(3)[0],1,'Färdigställ guiden']);act.push(['Färdigställ guiden','Sara Holm','',0,0])}if(has(4))ev.push([has(4)[0],0,'Guiden skickas ut på onsdag']);ev.sort((a,b)=>a[0]-b[0]);
+S.ms.unshift({id,type:r.type,title:r.title||'Namnlös inspelning',secret:r.secret,day:d[0].toUpperCase()+d.slice(1),at:now.toLocaleTimeString('sv-SE',{hour:'2-digit',minute:'2-digit'}).replace(':','.'),dur:Math.max(r.t,1),people:r.type==='m'?r.people:'',tags:[...new Set([...(r.tags||[]),'release-2-4'])].slice(0,MAX),sum:r.lines.length?r.lines.slice(0,3).map(l=>l[1]):['Inspelningen var för kort för en sammanfattning.'],open:[],ev,act,tx:r.lines.map(l=>[l[0],l[1],l[1]])});
+S.rec=null;S.sel=0;S.tab='sum';if(route()[0]==='spela-in')go('mote-'+id);else{draw();toast('Inspelningen är klar och finns i översikten.')}}
+function draw(){const f=document.activeElement?.id,[r,id]=route();side();$('main').innerHTML=(V[r]||V.oversikt)(id);map();hits();live();chips();if(f&&f!=='main')$(f)?.focus({preventScroll:true})}
+function md(m){return`# ${m.title}\n\n${m.sum.map(s=>'- '+s).join('\n')}\n\n## Åtgärder\n\n${m.act.map(a=>`- [${a[3]?'x':' '}] ${a[0]} (${a[1]||'ingen ägare'}${a[2]?', '+a[2]:''})`).join('\n')}\n\n## Transkript\n\n${m.tx.map(l=>`[${hms(l[0])}] ${l[2]||l[1]}`).join('\n\n')}\n`}
+const A={goto:go,untag(v){S.form.tags=S.form.tags.filter(t=>t!==v);chips();$('f-tag').focus();suggest()},undo(){undo?.();undo=null;$('toast').hidden=true;draw()},hush(){$('toast').hidden=true},
+tick(v){const [i,k]=v.split('|'),a=M(i).act[k];a[3]=a[3]?0:1;draw();toast(a[3]?'Markerad som klar.':'Öppen igen.',()=>{a[3]=a[3]?0:1})},
+own(v){const [i,k]=v.split('|'),a=M(i).act[k];a[4]=1;draw();toast('Ägaren är bekräftad: '+a[1]+'.',()=>{a[4]=0})},
+tab(v){S.tab=v;S.edit=false;draw()},af(v){S.af=v;draw()},ev(v){S.sel=+v;draw()},tag(v){S.tag=v;S.q='';S.type='';go('sok')},
+edit(){S.edit=!S.edit;draw()},save(v){const m=M(v),o=m.sum;m.sum=$('edsum').value.split('\n').map(s=>s.trim()).filter(Boolean);S.edit=false;draw();toast('Sammanfattningen är sparad.',()=>{m.sum=o})},
+rerun(v){const m=M(v);if(m.fail){m.fail=false;m.sum=['Budgeten för första kvartalet ligger något över plan.','Licenserna är den största avvikelsen.'];m.open=['Vad blir den slutliga kostnaden för licenserna?'];m.tx=m.tx.map((l,i)=>[l[0],l[1],['Budgeten för första kvartalet ligger lite över.','Licenserna är det som sticker ut mest.','Vi tar upp frågan igen när vi har alla siffror.'][i]]);S.tab='sum'}draw();toast('Texten är bearbetad igen.')},
+secret(v){const m=M(v);m.secret=!m.secret;draw()},del(v){const i=S.ms.findIndex(m=>m.id===v),[m]=S.ms.splice(i,1);go('oversikt');toast('Inspelningen är borttagen.',()=>S.ms.splice(i,0,m))},
+exp(v){draw();toast(v==='e-post'?'I den färdiga appen öppnas ett mejlutkast här.':`I den färdiga appen sparas en ${v}-fil här.`)},
+copy(v){navigator.clipboard.writeText(md(M(v))).then(()=>toast('Kopierat som Markdown.'),()=>toast('Det gick inte att kopiera i den här webbläsaren.'));draw()},
+saved(){toast('Sparat. Används från nästa inspelning.')},key(){toast('I den färdiga appen skapas en ny nyckel här.')},
+stop(){S.rec.step=0;draw()},close(){$('dlg').close()},
+import(){$('dlg').innerHTML=`<form id="impform" class="stack"><h2>Importera text</h2><label>Titel<input id="i-t" required></label><label>Klistra in texten<textarea id="i-b" rows="7" required></textarea></label><label>Eller välj en textfil<input id="i-f" type="file" accept=".md,.txt,.vtt"></label><div class="row"><button class="pri">Importera</button><button type="button" data-a="close">Avbryt</button></div></form>`;$('dlg').showModal()}};
+addEventListener('click',e=>{const b=e.target.closest('[data-a]');if(b)A[b.dataset.a](b.dataset.v);document.querySelectorAll('details.menu[open]').forEach(d=>{if(!d.contains(e.target))d.open=false})});
+addEventListener('input',e=>{const p=e.target.dataset?.m;if(!p||(p.startsWith('rec.')&&!S.rec))return;put(p,e.target.type==='checkbox'?e.target.checked:e.target.value);if(['q','type','tag'].includes(p))hits();if(p==='cfg.llm')draw()});
+addEventListener('change',async e=>{if(e.target.id==='i-f'&&e.target.files[0]){$('i-b').value=await e.target.files[0].text();if(!$('i-t').value)$('i-t').value=e.target.files[0].name.replace(/\.\w+$/,'')}});
+addEventListener('submit',e=>{e.preventDefault();const f=e.target.id;
+if(f==='recform'){if(S.form.tq.trim())addTag(S.form.tq,false);const tags=[...S.form.tags];S.form.tags=[];S.form.tq='';S.rec={...S.form,tags,t:0,step:-1,lines:[],notes:[],draft:''};run();draw();scrollTo(0,0)}
+if(f==='noteform'&&S.rec?.draft.trim()){S.rec.notes.push([S.rec.t,S.rec.draft.trim()]);S.rec.draft='';$('note').value='';live()}
+if(f==='impform'){const id='im'+Date.now(),t=$('i-b').value.split(/\n+/).filter(s=>s.trim());S.ms.unshift({id,type:'m',title:$('i-t').value,day:'Importerad nyss',at:'',dur:60,people:'',tags:[],sum:['Texten är importerad men inte sammanfattad än.'],open:[],ev:[],act:[],tx:t.map(s=>[0,s,s])});$('dlg').close();S.tab='raw';go('mote-'+id)}});
+addEventListener('hashchange',()=>{S.sel=0;S.edit=false;if(!route()[1]?.startsWith('im'))S.tab='sum';draw();scrollTo(0,0);$('main').focus({preventScroll:true})});
+let lw=0;const ro=new ResizeObserver(()=>{if(innerWidth!==lw){lw=innerWidth;map()}});ro.observe(document.body);
+const start=d=>{if(d?.ms){S=d;S.form.tags??=[];S.form.tq??=''}draw();run()},hot=window.claude?.hot;hot?.snapshot?.(()=>S);
+hot?.ready?hot.ready(start):start(hot?.data);
+}
+</script></body></html>

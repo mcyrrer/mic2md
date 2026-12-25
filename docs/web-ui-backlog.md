@@ -1,7 +1,8 @@
 # Web UI and local API: backlog
 
 Ordered plan for turning the read-only `mic2md web` page into a full local workspace with an
-API. Work from the top: each item only depends on items above it, and each is one pull request.
+API. Work from the top: each item only depends on items above it, and each is one commit in the same
+pull request. Interfaces are fixed in `docs/superpowers/plans/2026-12-25-web-ui.md`.
 
 **Scope:** one person on one computer. No SSO, roles, sharing, central server or integration
 with a specific other program. The API is general.
@@ -23,7 +24,7 @@ with a specific other program. The API is general.
 
 - Existing files must open unchanged. Never lose transcript text.
 - Tests run without a mic, model or LLM. `pytest` and `ruff` pass.
-- `CLAUDE.md`, `README.md` and the affected file in `docs/` are updated in the same PR.
+- `CLAUDE.md`, `README.md` and the affected file in `docs/` are updated in the same commit.
 
 ## Overview
 
@@ -61,7 +62,7 @@ with a specific other program. The API is general.
 
 Today only `uv.lock` is checked. The refactoring in B needs a safety net.
 
-- [ ] Workflow that runs `pytest`, `ruff check` and `ruff format --check` on every PR.
+- [x] Workflow that runs `pytest`, `ruff check` and `ruff format --check` on every PR.
 
 **Done when:** a failing test makes the PR check fail.
 
@@ -134,7 +135,8 @@ sentence, and a manual recording on macOS works from the terminal.
 - [ ] `GET /api/sessions`, `GET /api/sessions/{id}`, `GET /api/tags?q=`, `GET /api/status`.
 
 **Done when:** calls without a key, from another origin or with `../` in the id are refused in
-tests, and the API is documented at `/api/docs`.
+tests, and the API is documented in `docs/api.md` and
+`/api/openapi.json`.
 
 ### 8. API: recording and live text (L)
 
