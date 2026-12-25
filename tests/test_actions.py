@@ -677,3 +677,36 @@ def test_the_models_own_checkboxes_are_not_the_users(tmp_path, session, model):
         _run(session, tmp_path, ["summary"])
         assert extract_actions(session.read_text()) is None
         assert extract_summary(session.read_text()) == "## Next\n\n- Call Bo"
+
+
+def test_a_list_after_a_block_without_its_end_is_there_once(tmp_path, session, model):
+    model.answers["polish"] = "# Shipping\n\n- by Friday\n- first point\n\nMore."
+    _run(session, tmp_path)
+    damaged = session.read_text().replace(f"{ACTIONS_CLOSE}\n\n---\n\n# Shipping\n\n", "")
+    for steps in (["polish"], ["actions"], ["summary"]):
+        session.write_text(damaged)
+        assert _run(session, tmp_path, steps).done == steps
+        text = session.read_text()
+        assert text.count("- first point") == text.count("- by Friday") == 1
+        assert text.count("Fix the login bug") == 1
+    # What you wrote below our comment still belongs to the list.
+    for end in ("\n---\n\n# Shipping", "\n# Shipping"):
+        text = damaged.replace("- by Friday", f"- [ ] mine\n{end}\n\n- by Friday")
+        assert [f.item.text for f in read(text)[0]] == ["Fix the login bug", "mine"]
+        assert readable_body(text).startswith("# Shipping\n\n- by Friday")
+
+
+def test_merging_many_long_lines_reads_the_words_of_each_once(monkeypatch):
+    long = " ".join(f"word{chr(97 + i % 26)}{i}" for i in range(70))
+    many = [act(f"{long} {i}") for i in range(60)]
+    edited = merge(None, many).replace("[ ]", "[x]")
+    real, count = actions._hash, [0]
+
+    def counted(*args):
+        count[0] += 1
+        return real(*args)
+
+    monkeypatch.setattr(actions, "_hash", counted)
+    actions._words.cache_clear() if hasattr(actions._words, "cache_clear") else None
+    merge(edited, many)
+    assert count[0] < 60 * 71 * 3

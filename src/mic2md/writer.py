@@ -477,7 +477,8 @@ def find_actions(text: str) -> list[tuple[int, int, int, int]]:
         end = opened.end()
         if other := _ANY_MARK.search(text, end, limit):
             limit = other.start()
-        if last := _LEDGER_LINE.search(text, end, limit):
+        last = _LEDGER_LINE.search(text, end, limit)
+        if last:
             end = last.end()
         elif after := _AFTER_ACTIONS.search(text, end, limit):
             end = limit = after.start()
@@ -486,6 +487,10 @@ def find_actions(text: str) -> list[tuple[int, int, int, int]]:
             if end > opened.end() and not _ACTIONS_LINE.match(text[end:line_end]):
                 break
             end = line_end
+        # Lines below our comment are the block's only if the line or title after it is still there:
+        # else they may be a list that the text starts with.
+        if last and not _AFTER_ACTIONS.match(text, end):
+            end = last.end()
         add(opened.start(), opened.end(), end, end)
 
     for m in _ACTIONS_MARK.finditer(text):

@@ -31,6 +31,7 @@ import unicodedata
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import date
+from functools import lru_cache
 from typing import Literal, NamedTuple
 
 from mic2md import llm
@@ -350,6 +351,7 @@ def _hash(text: str, length: int) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:length]
 
 
+@lru_cache(maxsize=2_000)  # merge() compares every line with every other
 def _words(text: str) -> frozenset[str]:
     """Short hashes of the start of every meaningful word: the same for "budget" and "budgeten".
     Numbers are marked, since "report 1" and "report 2" are different things."""
