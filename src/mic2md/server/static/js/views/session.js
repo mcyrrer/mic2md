@@ -2,7 +2,7 @@ import { get, sessionPath } from "../api.js";
 import { fill, h, icon, keepFocus, serverHtml } from "../dom.js";
 import { clock, day, duration, failedText, marked, time } from "../format.js";
 import { plural, t } from "../i18n.js";
-import { followJob, isBusy, jobMessage, jobProgress, retrySession } from "../process.js";
+import { followJob, isBusy, jobMessage, jobProgress, retrySession, stepsFor } from "../process.js";
 import { overviewHash, sessionHash } from "../router.js";
 import { currentRecording, pageTitle, recordingNotice, refreshJobs, toast } from "../shell.js";
 
@@ -72,12 +72,23 @@ export default {
       const failed = session.failed_steps.length > 0;
       const why = failed && session.job ? jobMessage(session.job) : "";
       const cancelled = session.job?.status === "cancelled";
+      const fresh = !failed && !session.job && stepsFor(session).length > 0; // nobody has tried yet
       const missing = session.missing > 0 && plural("missing", session.missing);
       const message = retry || why;
-      fill(notice, (failed || message || missing) && h("div", { class: "note split" },
+      const waiting = unsaved();
+      fill(notice, waiting, !waiting && (failed || message || missing || fresh) && h("div", { class: "note split" },
         h("div", null, missing && h("p", null, missing), failed && !cancelled && h("p", { class: "warn" }, failedText(session.failed_steps)),
+          fresh && !message && h("p", null, t("not_processed")),
           h("p", { role: "status" }, message)),
-        failed && h("button", { type: "button", id: "retry", class: "pri", onclick: again }, t(cancelled ? "process_again" : "retry"))));
+        (failed || fresh) && h("button", { type: "button", id: "retry", class: "pri", onclick: again }, t(cancelled || fresh ? "process_again" : "retry"))));
+    }
+
+    /** Lines that are only in the server's memory, since the disk was full. */
+    function unsaved() {
+      if (!session.unsaved?.length) return null;
+      const text = h("textarea", { id: "unsaved", readonly: true, rows: Math.min(10, session.unsaved.length + 1), lang: session.language });
+      text.value = session.unsaved.map((line) => `${line.at === null ? "" : `[${clock(line.at)}] `}${line.text}`).join("\n");
+      return h("div", { class: "note stack", id: "unsaved-note" }, h("p", { class: "warn", role: "alert" }, t("unsaved_warning")), h("label", null, t("unsaved_text"), text));
     }
 
     function drawTabs() {
@@ -256,7 +267,7 @@ export default {
       wasLive = live();
     });
     ctx.listen(window, "mic2md:jobs", () => following || catchUp());
-    ctx.interval(() => live() && !document.hidden && catchUp(), 3000);
+    ctx.interval(() => (live() || session.unsaved?.length) && !document.hidden && catchUp(), 3000);
     ctx.listen(window, "mic2md:session", (e) => e.detail === session.id && reload());
     draw();
     follow();

@@ -252,7 +252,7 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   `state` only goes forward. The engine's `done`/`failed` isn't shown: `_follow` sets the last
   state when the session is listed and its LLM steps are in the queue, so the next recording can start.
   `partial`, `level` and `download` go through `publish_latest`. Lines that a full disk refused stay in
-  `_unsaved` and are written by `save_unsaved` (next start, `process`, shutdown); what is left is handed
+  `_unsaved` and are written by `save_unsaved` (every 10 s, next start or end, `process`, shutdown); what is left is handed
   to `rescue`, which shows text only in a real terminal.
 - **Errors from the LLM** reach the browser only as `errors.llm_problem`: a code (translated as `error_<code>` in
   `i18n.js`) and a message from a list of harmless ones. A new message in `llm.py` needs a row there.

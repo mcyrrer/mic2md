@@ -17,6 +17,7 @@ from fastapi.responses import StreamingResponse
 
 from mic2md import audio, engine, index, pipeline
 from mic2md.engine import AlreadyRecording, RecordingConfig, RecordingEngine
+from mic2md.models import DownloadCancelled
 from mic2md.server.cloud import CloudGuard, Consent
 from mic2md.server.downloads import FAILED as DOWNLOAD_FAILED
 from mic2md.server.downloads import Downloads
@@ -58,6 +59,7 @@ PROBLEMS = {
     "vad": "The speech detector could not be loaded, so loudness is used instead.",
     "internal": "Something went wrong in the recording.",
 }
+SAVE_AGAIN_S = 10.0  # after a full disk
 log = logging.getLogger("mic2md.server")
 
 
@@ -134,6 +136,8 @@ class RecordingManager:
         self._devices: list[tuple[int, str, bool]] | None = None  # as listed last
         self._unsaved: list[_Unsaved] = []
         self._saving = threading.Lock()  # for _unsaved
+        self._retrying = False  # whether there is a thread that saves them; under _saving
+        self._closing = threading.Event()
 
     # Reading
 
@@ -270,6 +274,9 @@ class RecordingManager:
             except OSError:
                 run.download_failed = True
                 raise
+            except DownloadCancelled:  # also from the form in another tab: that cancels the start
+                run.stopped = True
+                raise
             finally:
                 with self.feed.lock:
                     run.view.download = None
@@ -279,25 +286,25 @@ class RecordingManager:
 
     # While recording
 
-    def add_note(self, text: str, at: float | None) -> Note:
-        """``at``: when the request came, see :meth:`elapsed`."""
-        eng = self._run.engine
-        if eng is None or at is None:
+    def add_note(self, note: NewNote, run: _Run, at: float | None) -> Note:
+        """``run`` and ``at``: what was recorded when the request came, see :meth:`moment`."""
+        eng = run.engine
+        if eng is None or at is None or note.session_id not in (None, run.view.session_id):
             raise _not_recording()
         try:
-            note = eng.add_note(text, at)
+            saved = eng.add_note(note.text, at)
         except RuntimeError:
             raise _not_recording() from None
-        if note is None:
+        if saved is None:
             raise ApiError(422, "invalid", "text: The note is empty.")
-        return Note(at=int(note.at), text=note.text)
+        return Note(at=int(saved.at), text=saved.text)
 
-    def elapsed(self) -> float | None:
-        """Seconds into the recording; None if there is none."""
+    def moment(self) -> tuple[_Run, float | None]:
+        """The recording and how many seconds it has lasted; None if there is none."""
         run = self._run
         if run.engine is None or run.view.state not in ("recording", "finishing"):
-            return None
-        return run.engine.elapsed
+            return run, None
+        return run, run.engine.elapsed
 
     def stop(self) -> Recording:
         """End the recording. What was said so far is still transcribed."""
@@ -408,6 +415,7 @@ class RecordingManager:
         try:
             run.engine.wait()
             error = self._finish(run, consent)
+            self.save_unsaved()  # those of earlier recordings
         except Exception as e:
             log.error("Finishing the recording failed (%s)", type(e).__name__)
         finally:
@@ -418,7 +426,8 @@ class RecordingManager:
     def _finish(self, run: _Run, consent: Consent) -> ErrorDetail | None:
         """List the session, and put its LLM steps in the queue. Returns what went wrong."""
         eng, writer = run.engine, run.engine.writer
-        steps = LLM_STEPS if run.view.use_llm else ()
+        # Of notes alone nothing can be made.
+        steps = LLM_STEPS if run.view.use_llm and writer is not None and writer.has_speech else ()
         if run.cancelled:
             return None
         error = _problem(eng.error_code or "internal") if eng.error else None
@@ -428,6 +437,11 @@ class RecordingManager:
             error = _problem("disk")
             with self._saving:
                 self._unsaved.append(_Unsaved(writer, datetime.now(), steps))
+                if not self._retrying:
+                    self._retrying = True
+                    threading.Thread(
+                        target=self._keep_saving, name="mic2md-save", daemon=True
+                    ).start()
         path = eng.session_path
         with self.feed.lock:
             run.view.session_id = path.stem if path else None
@@ -436,7 +450,7 @@ class RecordingManager:
         self._update_index()
         if steps and error:
             pipeline.mark_failed(path, steps)  # so that they can be run from its page
-        elif steps and writer.has_speech:
+        elif steps:
             try:
                 self.jobs.start(path, steps, consent)
             except ApiError:  # the server is stopping
@@ -451,22 +465,47 @@ class RecordingManager:
 
     def save_unsaved(self) -> None:
         """Try again to complete the files of recordings that ended with a full disk."""
+        saved = []
         with self._saving:
             for left in list(self._unsaved):
                 try:
                     left.writer.finalize(left.ended)
                 except OSError:
                     continue
-                self._unsaved.remove(left)
                 pipeline.mark_failed(left.writer.path, left.steps)
-                self._update_index()
-                self.deps.say(f"There is room on the disk again: {left.session_id} is complete.")
+                self._unsaved.remove(left)
+                saved.append(left.session_id)
+        for session_id in saved:
+            self.deps.say(f"There is room on the disk again: {session_id} is complete.")
+        if saved:
+            self._update_index()
+
+    def _keep_saving(self) -> None:
+        """Until everything is in the files, or the server stops, which tries once more."""
+        while not self._closing.wait(SAVE_AGAIN_S):
+            self.save_unsaved()
+            with self._saving:
+                if not self._unsaved:
+                    self._retrying = False
+                    return
+
+    def unsaved_sessions(self) -> list[str]:
+        return [left.session_id for left in list(self._unsaved)]
+
+    def unsaved_lines(self, session_id: str) -> list[str]:
+        """What isn't in the session's file, as it should be there. The recording may go on."""
+        eng = self._run.engine
+        writers = [left.writer for left in list(self._unsaved)]
+        if eng is not None and eng.writer is not None:
+            writers.append(eng.writer)
+        return next((list(w.unsaved) for w in writers if w.path.stem == session_id), [])
 
     # When the server stops
 
     def shutdown(self, impatient: Callable[[], bool] = lambda: False) -> None:
         """Stop, transcribe what was said last, save it, and leave the LLM steps for later. Blocks
         until that is done, however often Ctrl+C is pressed."""
+        self._closing.set()
         with self.feed.lock:
             self._stopping = True
             run, recording = self._run, self.active
@@ -550,7 +589,7 @@ def create_router(manager: RecordingManager, lifecycle: Lifecycle) -> APIRouter:
     @router.post("/current/notes", status_code=201, responses=conflict)
     async def add_note(body: NewNote) -> Note:
         """Save a note with the time of this call."""
-        return await run_in_threadpool(manager.add_note, body.text, manager.elapsed())
+        return await run_in_threadpool(manager.add_note, body, *manager.moment())
 
     @router.post("/current/stop", status_code=202, responses=conflict)
     def stop() -> Recording:

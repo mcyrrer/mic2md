@@ -73,6 +73,7 @@ def session(id: str, title: str, **changes: Any) -> dict[str, Any]:
         "summary_model": "qwen3.5:9b",
         "whisper_model": "large",
         "missing": 0,
+        "unsaved": [],
         "job": None,
     }
     return item | changes
@@ -238,6 +239,7 @@ class Fake:
             "llm_ok": True,
             "llm_code": "",
             "llm_message": "",
+            "unsaved": [],
         }
         self.models = [
             {"language": "en", "name": "large-v3-turbo", "size_mb": 570, "downloaded": True},
@@ -371,8 +373,9 @@ class Fake:
         self.set_state("finishing")
         return self.snapshot()
 
-    def add_note(self, text: str) -> dict[str, Any]:
-        if self.recording["state"] != "recording":
+    def add_note(self, text: str, session_id: str | None = None) -> dict[str, Any]:
+        meant = session_id in (None, self.recording["session_id"])
+        if self.recording["state"] != "recording" or not meant:
             raise Problem(409, "not_recording", "Nothing is being recorded.")
         note = {"at": self.snapshot()["elapsed"], "text": text}
         self.emit("note", note)
@@ -568,7 +571,7 @@ def answer(fake: Fake, method: str, path: str, query: dict[str, str], body: Any)
     if (method, path) == ("POST", "/api/recordings"):
         return 201, fake.start(body)
     if (method, path) == ("POST", "/api/recordings/current/notes"):
-        return 201, fake.add_note(body["text"])
+        return 201, fake.add_note(body["text"], body.get("session_id"))
     if (method, path) == ("POST", "/api/recordings/current/stop"):
         return 202, fake.stop()
     if (method, path) == ("GET", "/api/settings"):

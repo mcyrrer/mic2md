@@ -44,7 +44,7 @@ export function send() {
   pending++;
   saving = saving.then(async () => {
     try {
-      await post("/api/recordings/current/notes", { text }); // shown when it comes back as an event
+      await post("/api/recordings/current/notes", { text, session_id: id }); // shown when it comes back as an event
     } catch (error) {
       const message = `${t("note_failed")} ${error.message}`;
       if (recording?.live && recording.id === id && !stopping && !draft) {
@@ -98,7 +98,7 @@ function keep(note) {
 
 async function add(note) {
   try {
-    if (recording?.live && recording.id === note.id) await post("/api/recordings/current/notes", { text: note.text });
+    if (recording?.live && recording.id === note.id) await post("/api/recordings/current/notes", { text: note.text, session_id: note.id });
     else await post(sessionPath(note.id, "/notes"), { text: note.text, at: note.at });
     drop(note);
     dispatchEvent(new CustomEvent("mic2md:session", { detail: note.id }));

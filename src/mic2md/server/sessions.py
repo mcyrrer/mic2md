@@ -141,6 +141,8 @@ class _Cached:
     found: tuple[datetime, SessionItem] | None
 
 
+ACTIVE = ("waiting", "running")  # the job
+
 # What the list doesn't tell about a sensitive session.
 _NEUTRAL = {"title": "", "tags": [], "participants": []}
 
@@ -150,9 +152,12 @@ class SessionStore:
     description is only reused while its times, size and inode are the same."""
 
     def __init__(
-        self, output_dir: Path, find_job: Callable[[str], Job | None] = lambda session_id: None
+        self,
+        output_dir: Path,
+        find_job: Callable[[str], Job | None] = lambda session_id: None,
+        unsaved_lines: Callable[[str], list[str]] = lambda session_id: [],
     ) -> None:
-        self.output_dir, self.find_job = output_dir, find_job
+        self.output_dir, self.find_job, self.unsaved_lines = output_dir, find_job, unsaved_lines
         self._cache: dict[str, _Cached] = {}
         self._lock = threading.Lock()
 
@@ -214,11 +219,22 @@ class SessionStore:
             self._cache = read
         found = [(*c.found, path) for path, c in read.items() if c.found is not None]
         found.sort(key=lambda f: (f[0], f[1].id), reverse=True)
+        found = [(when, self._without_pending(item), path) for when, item, path in found]
         ids = Counter(item.id for _, item, _ in found)
         return {
             path: item.model_copy(update={"duplicate": True}) if ids[item.id] > 1 else item
             for _, item, path in found
         }
+
+    def _without_pending(self, item: SessionItem) -> SessionItem:
+        """The file lists the steps of a job as failed from the start, so that they can be run
+        again if the program is killed. Until the job has ended they haven't failed."""
+        job = self.find_job(item.id) if item.failed_steps else None
+        if job is None or job.status not in ACTIVE:
+            return item
+        names = {step.name for step in job.steps}
+        left = [step for step in item.failed_steps if step not in names]
+        return item.model_copy(update={"failed_steps": left})
 
     def items(self) -> list[SessionItem]:
         """The sessions of :meth:`by_path`."""
@@ -258,23 +274,28 @@ class SessionStore:
 
     def get(self, session_id: str) -> Session:
         """The whole session; :class:`ApiError` as for :meth:`read`."""
-        path, data = self.read(session_id)
+        for _ in range(3):  # a job that begins or ends meanwhile changes both
+            job = self.find_job(session_id)
+            path, data = self.read(session_id)
+            now = self.find_job(session_id)
+            if (now and (now.id, now.status)) == (job and (job.id, job.status)):
+                break
         text = decode(data)
         described = _describe(path, text)
         if described is None:
             raise ApiError(404, "not_found", "There is no such session.")
+        item = self._without_pending(described[1])
         meta, _ = split_front_matter(text)
         language = meta.get("language", "")
         summary = extract_summary(text) or None
         body = readable_body(text)
         original = original_text(self.output_dir, path, text)
         found_actions, decisions = read_actions(text)
-        job = self.find_job(session_id)
-        if job is not None and job.status not in ("waiting", "running"):
+        if job is not None and job.status not in ACTIVE:
             # Why something is missing; if nothing is, someone has run the steps since.
-            job = job if described[1].failed_steps else None
+            job = job if item.failed_steps else None
         return Session(
-            **described[1].model_dump(),
+            **item.model_dump(),
             user_tags=normalize_tags(user_tags(meta)),
             revision=hashlib.sha256(data).hexdigest(),
             summary=summary,
@@ -291,6 +312,7 @@ class SessionStore:
             summary_model=meta.get("summary_model") or None,
             whisper_model=meta.get("whisper_model") or None,
             missing=len(_MISSING.findall(original or "")),
+            unsaved=[_line(line) for line in self.unsaved_lines(session_id)],
             job=job,
         )
 

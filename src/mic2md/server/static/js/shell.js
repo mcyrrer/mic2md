@@ -94,7 +94,7 @@ export function draw() {
   setCurrent(parts.record, nav === "record");
   parts.work.hidden = !jobs.length;
   if (jobs.length) {
-    setText(parts.work, t("process_running"));
+    setText(parts.work, t(jobs[0].status === "waiting" ? "process_queued" : "process_running"));
     parts.work.setAttribute("href", sessionHash(jobs[0].session_id));
   }
   pageTitle();
@@ -157,7 +157,7 @@ export async function refreshJobs() {
   if (!answer || mine !== jobsAsked) return; // an old answer would bring back a job that has ended
   const old = jobs;
   jobs = answer.items;
-  const key = (list) => list.map(({ id }) => id).join();
+  const key = (list) => list.map(({ id, status: how }) => `${id} ${how}`).join();
   if (key(old) === key(jobs)) return;
   draw();
   dispatchEvent(new Event("mic2md:jobs"));
@@ -185,10 +185,11 @@ function poll() {
   pollTimer = setTimeout(async () => {
     // A hidden tab asks only to take away the dot in its title when the recording has ended.
     if (!document.hidden || active) {
+      if (status?.unsaved?.length) refreshStatus(); // until it is in the file
       await Promise.all([streaming || fetchRecording().catch(() => {}), document.hidden || refreshJobs()]);
     }
     poll();
-  }, active || jobs.length ? POLL_MS : IDLE_MS);
+  }, active || jobs.length || status?.unsaved?.length ? POLL_MS : IDLE_MS);
 }
 
 export function refresh() {
@@ -210,6 +211,7 @@ export function heard(next) {
   draw();
   if (was !== now) poll();
   if (changed) dispatchEvent(new Event("mic2md:state"));
+  if (now && (!was || another)) closeToast(); // about the last one, and in the way on a small screen
   if (now && (!was || another)) dispatchEvent(new CustomEvent("mic2md:recording", { detail: next }));
   if (was && !now) {
     if (route?.name !== "record") {
@@ -217,6 +219,7 @@ export function heard(next) {
       else if (next.session_id) toast(t("recording_saved"), watching(next.session_id) ? {} : { href: sessionHash(next.session_id) });
     }
     refreshJobs();
+    refreshStatus(); // whether everything is in the file
     dispatchEvent(new Event("mic2md:sessions"));
   }
 }
@@ -225,10 +228,15 @@ export function heard(next) {
 
 let hide = 0;
 
+function closeToast() {
+  clearTimeout(hide);
+  fill(document.getElementById("toast"));
+}
+
 /** A short message at the bottom. Text the user wrote belongs in notes.js, not here. */
 export function toast(message, { href } = {}) {
   const el = document.getElementById("toast");
-  const close = () => fill(el);
+  const close = closeToast;
   clearTimeout(hide);
   fill(el, h("span", null, message), href && h("a", { href, onclick: close }, t("open")),
     h("button", { type: "button", class: "txt", onclick: close }, t("close")));

@@ -21,10 +21,11 @@ from recording_fakes import FakeOllama, Studio
 
 from mic2md import engine, llm, models
 from mic2md.engine import RecordingEngine, recording_lock
+from mic2md.locks import file_lock
 from mic2md.meetings import CalendarError, Meeting
 from mic2md.pipeline import LlmConfig, process_session
 from mic2md.server import app as server
-from mic2md.server import jobs
+from mic2md.server import jobs, recordings
 from mic2md.server.auth import Auth
 from mic2md.server.recordings import RecordingManager
 from mic2md.writer import (
@@ -403,6 +404,56 @@ def test_back_to_back_meetings(client, ollama, out):
     for session_id in (first, second):
         assert client.processed(session_id)["polished"]
     assert client.get("/api/jobs").json() == {"items": []}
+
+
+def test_queued_steps_are_in_the_file_in_case_of_a_crash(client, ollama, out):
+    ollama.mode = "hang"
+    ids = [client.record(f"Meeting {n}.")["session_id"] for n in (1, 2)]
+    until(lambda: ollama.prompts)
+    for path in (out / "transcripts").rglob("*.md"):
+        meta = split_front_matter(path.read_text())[0]
+        assert meta["failed"] == ", ".join(STEPS)
+    # But nothing has failed yet.
+    assert [i["failed_steps"] for i in client.get("/api/sessions").json()["items"]] == [[], []]
+    assert client.get(f"/api/sessions/{ids[0]}").json()["failed_steps"] == []
+    ollama.mode = "ok"
+    for session_id in ids:
+        assert client.processed(session_id)["failed_steps"] == []
+
+
+def test_a_session_that_another_program_works_on_lets_the_next_pass(client, out):
+    first = client.record("The first.", use_llm=False)["session_id"]
+    with file_lock(saved(out).path, "run"):  # as `mic2md polish` in a terminal has it
+        body = {"steps": ["polish"], "cloud_shown": False}
+        client.post(f"/api/sessions/{first}/process", json=body)
+        second = client.record("The second.")["session_id"]
+        assert client.processed(second)["polished"]
+        (job,) = client.get("/api/jobs").json()["items"]
+        assert (job["session_id"], job["status"]) == (first, "waiting")
+    assert client.processed(first)["polished"]
+
+
+def test_notes_without_speech_have_no_steps_to_run(client, studio):
+    client.begin()
+    client.post(f"{CURRENT}/notes", json={"text": "remember"})
+    studio.mic_error = OSError("gone")
+    studio.unplug()
+    failed = client.wait_for("failed")
+    path = f"/api/sessions/{failed['session_id']}"
+    assert client.get(path).json()["failed_steps"] == []
+    r = client.post(f"{path}/process", json={"steps": STEPS, "cloud_shown": False})
+    assert client.job(r.json()["id"])["error"]["code"] == "no_transcript"
+    assert client.get(path).json()["failed_steps"] == []
+
+
+def test_a_note_for_the_recording_before_is_refused(client):
+    first = client.record("One.", use_llm=False)["session_id"]
+    client.begin(use_llm=False)
+    r = client.post(f"{CURRENT}/notes", json={"text": "for the first", "session_id": first})
+    assert error(r) == (409, "not_recording") and client.state()["notes"] == []
+    now = client.state()["session_id"]
+    r = client.post(f"{CURRENT}/notes", json={"text": "for this one", "session_id": now})
+    assert r.status_code == 201
 
 
 def test_one_job_per_session_that_can_be_cancelled(client, ollama):
@@ -1195,6 +1246,31 @@ def test_lines_from_a_full_disk_are_saved_by_the_next_start(client, disk, out):
     assert "duration:" in text and "failed: polish, tags, actions, summary" in text
 
 
+def test_lines_from_a_full_disk_are_shown_and_saved_by_themselves(client, disk, out, monkeypatch):
+    monkeypatch.setattr(recordings, "SAVE_AGAIN_S", 0.05)
+    session_id = fill_up(client, disk)
+    client.begin(use_llm=False)  # the page of the next recording doesn't have them
+    path = f"/api/sessions/{session_id}"
+    (line,) = client.get(path).json()["unsaved"]
+    assert line["text"] == "It is not." and line["at"] is not None
+    assert client.get("/api/status").json()["unsaved"] == [session_id]
+    disk.full = False
+    until(lambda: client.get("/api/status").json()["unsaved"] == [])
+    assert client.state()["state"] == "recording"
+    session = client.get(path).json()
+    assert session["unsaved"] == [] and session["failed_steps"] == STEPS
+    assert [o["text"] for o in session["original"]] == ["It is on the disk.", "It is not."]
+
+
+def test_lines_from_a_full_disk_are_saved_when_the_next_recording_ends(client, disk):
+    """The timer is a long way off."""
+    session_id = fill_up(client, disk)
+    client.begin(use_llm=False)
+    disk.full = False
+    client.finish()
+    assert client.get(f"/api/sessions/{session_id}").json()["unsaved"] == []
+
+
 @pytest.mark.parametrize("room", [True, False])
 def test_shutdown_long_after_a_full_disk(client, studio, disk, out, room):
     """Nothing is being recorded any more, and there has even been another recording."""
@@ -1328,6 +1404,14 @@ def test_stop_leaves_a_download_that_someone_else_began(client, host):
     assert english(client)["download"] is not None and host.asked == 1
     host.go.set()
     until(lambda: english(client)["downloaded"])
+
+
+def test_cancelling_the_download_elsewhere_cancels_the_start(client, studio, host):
+    client.post("/api/recordings", json={"cloud_shown": False})
+    until(lambda: client.state()["download"])
+    client.post("/api/models/en/cancel")
+    done = client.wait_for("done", "failed")
+    assert done["state"] == "done" and done["error"] is None and done["session_id"] is None
 
 
 def test_a_failed_download_ends_the_start(client, studio, host, caplog):

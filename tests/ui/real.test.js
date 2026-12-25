@@ -199,6 +199,51 @@ test("back-to-back meetings: the next one is recorded while the first is process
   await eventually(async () => assert.equal((await page.innerText(".line")).includes("Processing"), false));
 });
 
+test("a hidden tab that comes back shows the recording of now", async (page, server) => {
+  await page.addInitScript(() => {
+    let hidden = false;
+    Object.defineProperty(document, "hidden", { get: () => hidden });
+    window.hide = (value) => { hidden = value; document.dispatchEvent(new Event("visibilitychange")); };
+  });
+  const call = (url, body = {}) => fetch(server.url + url, { method: "POST", body: JSON.stringify(body),
+    headers: { Authorization: `Bearer ${server.key}`, "Content-Type": "application/json" } });
+  const state = (name) => eventually(async () => assert.equal((await server.api("/api/recordings/current")).state, name));
+  await page.goto(`${server.url}/#oversikt`);
+  await page.reload(); // the script above runs
+  await call("/api/recordings", { title: "Meeting A", tags: ["aa"], sensitive: true, cloud_shown: false, use_llm: false });
+  await state("recording");
+  await page.goto(`${server.url}/#spela-in`);
+  await see(page, "#stage", /Sensitive, neutral title in lists\s+aa/);
+  await page.fill("#note", "draft for A");
+  await page.evaluate(() => window.hide(true));
+  await call("/api/recordings/current/stop");
+  await state("done");
+  await call("/api/recordings", { title: "Meeting B", cloud_shown: false });
+  await state("recording");
+  await page.evaluate(() => window.hide(false));
+  await see(page, "#stage h1", "Meeting B");
+  assert.ok(!(await page.innerText("#stage")).includes("Sensitive"));
+  await see(page, "#stop", "Stop and summarize");
+  assert.equal(await page.inputValue("#kept textarea"), "draft for A");
+  assert.equal(await page.inputValue("#note"), "");
+  const box = await page.locator("#kept").boundingBox();
+  assert.ok(box.y + box.height <= (await page.locator("#stage").boundingBox()).y); // not covered
+});
+
+test("a recording that a crash cut off can be processed from its page", async (page, server) => {
+  await record(page, server);
+  await server.say("Before the crash.");
+  await see(page, "#live", "Before the crash.");
+  const [text] = Object.values(server.files());
+  const name = "2026-01-02T10-00-00";
+  fs.writeFileSync(path.join(server.output_dir, "transcripts", `${name}.md`), text);
+  await page.goto(`${server.url}/#mote-${name}`);
+  await see(page, "#view .note", "has not been processed yet");
+  await page.click("#retry");
+  await see(page, "#panel", "The summary.");
+  assert.equal(await page.locator("#retry").count(), 0);
+});
+
 test("a microphone that comes back, and a sentence that failed", async (page, server) => {
   await record(page, server);
   await server.tell("unplug");

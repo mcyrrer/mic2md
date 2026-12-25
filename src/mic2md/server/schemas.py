@@ -33,6 +33,7 @@ class Status(BaseModel):
     llm_code: str  # as in Job.error; "" when llm_ok
     llm_message: str
     recording: bool
+    unsaved: list[str]  # sessions with lines that are not in their file, since the disk was full
 
 
 class LoginCode(BaseModel):
@@ -121,6 +122,7 @@ class Session(SessionItem):
     summary_model: str | None
     whisper_model: str | None
     missing: int  # sentences that could not be transcribed
+    unsaved: list[Line]  # not in the file, since the disk was full
     job: Job | None
 
 
@@ -215,6 +217,8 @@ class NewNote(Request):
     text: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_NOTE_CHARS)
     ]
+    # The recording it is meant for: the next one may have started. Null: the one in progress.
+    session_id: Name | None = None
 
 
 class NewJob(Request):

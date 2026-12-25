@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +23,7 @@ from rich.progress import (
 from mic2md.locks import file_lock
 
 HF_BASE = "https://huggingface.co"
+STALE_S = 60.0  # a download that goes on writes more often than this
 
 
 class DownloadCancelled(Exception):
@@ -101,6 +104,23 @@ def local_path(spec: ModelSpec) -> Path:
     return cache_dir() / spec.local_file
 
 
+def remove_stale_parts() -> None:
+    """Delete what a download left behind when the program was killed. One that goes on, here or in
+    another process, is left alone."""
+    for spec in {spec for sizes in REGISTRY.values() for spec in sizes.values()}:
+        target = local_path(spec)
+        partial = _partial(target)
+        with contextlib.suppress(OSError, TimeoutError):  # TimeoutError: it is being fetched
+            # The age, for a file system that can't lock.
+            if time.time() - partial.stat().st_mtime > STALE_S:
+                with file_lock(target, "download", timeout=0):
+                    partial.unlink(missing_ok=True)
+
+
+def _partial(target: Path) -> Path:
+    return target.with_name(target.name + ".part")
+
+
 def ensure_model(
     spec: ModelSpec,
     console: Console | None = None,
@@ -137,7 +157,7 @@ def fetch(
     stopped: Callable[[], bool] = lambda: False,
 ) -> None:
     """Download to ``target``, which exists only when all of it is there."""
-    partial = target.with_name(target.name + ".part")
+    partial = _partial(target)
     try:
         with httpx.stream("GET", url, follow_redirects=True, timeout=30.0) as resp:
             resp.raise_for_status()

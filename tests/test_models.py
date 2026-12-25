@@ -1,7 +1,10 @@
+import os
+
 import httpx
 import pytest
 
 from mic2md import models
+from mic2md.locks import file_lock
 
 
 def test_default_models():
@@ -39,3 +42,18 @@ def test_a_download_stops_at_once_and_leaves_nothing(tmp_path, monkeypatch):
     assert len(seen) == 4 and not list(tmp_path.iterdir())
     models.fetch("http://x/", tmp_path / "m", lambda *p: None)
     assert (tmp_path / "m").stat().st_size == 1000
+
+
+def test_what_a_killed_download_left_is_removed(monkeypatch):
+    spec = models.get_spec("en")
+    part = models._partial(models.local_path(spec))
+    part.parent.mkdir(parents=True, exist_ok=True)
+    part.write_bytes(b"x")
+    models.remove_stale_parts()
+    assert part.exists()  # written to just now
+    os.utime(part, (1, 1))
+    with file_lock(models.local_path(spec), "download"):
+        models.remove_stale_parts()
+        assert part.exists()  # someone is fetching it
+    models.remove_stale_parts()
+    assert not part.exists()

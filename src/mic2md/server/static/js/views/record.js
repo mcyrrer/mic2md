@@ -339,7 +339,7 @@ function followRecording(page, first) {
   const { ctx } = page;
   page.following = true;
   let rec = first;
-  let view = null; // what is on screen: {name, update(what, data)}
+  let view = null; // what is on screen: {key, el, update(what, data)}
   let clockBase = 0; // performance.now() when the recording was at 0 seconds
   let source = null;
   let over = false;
@@ -367,15 +367,17 @@ function followRecording(page, first) {
   function show() {
     if (over) return;
     shell.heard(rec);
+    if (rec.state === "loading") hadSession = false; // maybe the next one
     hadSession ||= !!rec.session_id;
     const views = { loading: waitView, recording: liveView, finishing: endView };
-    const name = Object.hasOwn(views, rec.state) ? rec.state : null;
-    if (name) {
-      if (view?.name !== name) {
+    if (Object.hasOwn(views, rec.state)) {
+      // Another recording may have begun while this tab was hidden: then everything is drawn anew.
+      const key = JSON.stringify([rec.state, rec.session_id, rec.title, rec.tags, rec.sensitive, rec.use_llm]);
+      if (view?.key !== key) {
         const had = refocus || content.contains(document.activeElement);
         refocus = false;
         view?.leave?.();
-        view = views[name]();
+        view = { key, ...views[rec.state]() };
         fill(content, view.el);
         view.update("all");
         if (had) focusHeading(content);
@@ -528,7 +530,6 @@ function followRecording(page, first) {
       bar?.update(rec.download);
     };
     return {
-      name: "loading",
       update,
       el: h("div", { id: "waiting", class: "stack" }, h("h1", null, t("wait_title")), rec.title && h("p", null, rec.title),
         text, place, problem, h("div", null, cancel)),
@@ -539,7 +540,6 @@ function followRecording(page, first) {
   function endView() {
     const problem = h("p", { class: "note warn", role: "alert", hidden: true });
     return {
-      name: "finishing",
       update() {
         problem.hidden = !rec.error;
         if (rec.error) problem.textContent = errorText(rec.error);
@@ -602,7 +602,7 @@ function followRecording(page, first) {
     }
 
     const tick = () => { clockEl.textContent = clock(elapsed()); };
-    const stopTick = ctx.interval(() => (over || view?.name !== "recording" ? stopTick() : tick()), 250);
+    const stopTick = ctx.interval(() => (over || view?.el !== el ? stopTick() : tick()), 250);
 
     const update = {
       all() {
@@ -635,14 +635,11 @@ function followRecording(page, first) {
       },
     };
 
-    return {
-      name: "recording",
-      leave,
-      update: (what, data) => update[what]?.(data),
-      el: h("div", null,
+    const el = h("div", null,
         h("div", { id: "stage" },
           h("div", { class: "head" }, h("div", { class: "stack tight" }, h("h1", null, rec.title || t("untitled")),
-            (rec.tags.length > 0 || rec.sensitive) && h("p", { class: "row" }, rec.sensitive && [icon("lock"), t("sensitive_mark")], rec.tags.join(", ")),
+            (rec.tags.length > 0 || rec.sensitive) && h("p", { class: "row" }, rec.sensitive && h("span", { class: "row" }, icon("lock"), t("sensitive_mark")),
+              rec.tags.length > 0 && h("span", null, rec.tags.join(", "))),
             clockEl), stop),
           h("div", { id: "bars", "aria-hidden": "true" }, bars)),
         problem, missing,
@@ -651,8 +648,8 @@ function followRecording(page, first) {
             h("form", { id: "noteform", class: "stack tight", onsubmit: sendNote }, h("label", null, t("new_note"), note), noteProblem,
               h("div", null, h("button", null, t("save_note")))),
             noteList),
-          h("section", { class: "stack tight" }, h("h2", null, t("live_text")), live))),
-    };
+          h("section", { class: "stack tight" }, h("h2", null, t("live_text")), live)));
+    return { leave, el, update: (what, data) => update[what]?.(data) };
   }
 }
 

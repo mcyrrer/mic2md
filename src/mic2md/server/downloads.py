@@ -132,12 +132,19 @@ class Downloads:
                     task.cancel.set()
                     task.ended.wait(2)
                 raise DownloadCancelled
+            if task.cancel.is_set():  # by the form; a stalled download notices later
+                raise DownloadCancelled
             if task.progress != told:
                 told = task.progress
                 on_progress(told)
         if task.path is not None:
             return task.path
         raise DownloadCancelled if task.error is None else OSError(task.error.message)
+
+    def clean(self) -> None:
+        """Remove leftovers of a server that was killed."""
+        if self._config.model_path is None:
+            models.remove_stale_parts()
 
     def stop(self) -> None:
         with self._lock:

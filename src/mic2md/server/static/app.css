@@ -157,6 +157,8 @@ a.tag:hover { text-decoration: underline; }
 .form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; align-items: start; }
 .form .w { grid-column: 1 / -1; }
 #stage { background: var(--red); color: var(--on); margin: calc(-1 * var(--pad-y)) calc(-1 * var(--pad-x)) 32px; padding: var(--pad-y) var(--pad-x); }
+#unsaved-note { margin-bottom: 24px; }
+#kept:not([hidden]) + #view #stage { margin-top: 0; }
 #stage .head { margin: 0; align-items: center; }
 #stage h1 { font-size: 24px; line-height: 1.2; letter-spacing: 0; }
 #stage p { overflow-wrap: anywhere; }
@@ -185,12 +187,14 @@ dialog::backdrop { background: #000a; }
   #app { display: block; }
   #side { position: static; height: auto; border: 0; border-bottom: 1.5px solid var(--rule); padding: 12px 16px; display: grid; grid-template-columns: auto 1fr auto; gap: 10px 12px; align-items: center; }
   .logo { padding: 0; }
+  .logo, #lang { min-width: max-content; }
   #side > .rec { order: 2; }
   #lang { order: 1; justify-self: end; align-self: center; }
-  #side nav { order: 3; grid-column: 1 / -1; display: flex; overflow-x: auto; }
+  #side nav { order: 3; grid-column: 1 / span 2; display: flex; overflow-x: auto; }
+  #work { order: 4; }
   #side nav a { flex: none; }
   #side nav a svg { display: none; }
-  #mode { order: 4; grid-column: 1 / -1; margin: 0; padding: 8px 12px; display: flex; flex-wrap: wrap; gap: 2px 10px; }
+  #mode { order: 5; grid-column: 1 / -1; margin: 0; padding: 8px 12px; display: flex; flex-wrap: wrap; gap: 2px 10px; }
 }
 .notes-first > :first-child { order: 2; }
 #notes { max-height: 40vh; overflow-y: auto; }

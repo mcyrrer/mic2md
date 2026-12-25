@@ -318,6 +318,10 @@ test("the overview and the menu follow a job, and tell when it has ended", async
   await see(page, ".line li:first-child", /Möte ett[^]*Bearbetar texten/);
   await see(page, "#work", "Bearbetar texten");
   await shot(page, "overview-job-light");
+  await cmd("job", { status: "waiting" });
+  await refocus(page);
+  await see(page, ".line li:first-child", "Väntar på bearbetning");
+  await see(page, "#work", "Väntar på bearbetning");
   await cmd("job", { status: "done" });
   await refocus(page);
   await see(page, "#toast", "Texten är bearbetad");
@@ -979,6 +983,46 @@ test("actions and decisions show without a summary, too", async (page) => {
   await see(page, ".panel", "senast 2027-01-08");
   await see(page, ".panel", "Releasen flyttas till den 14 januari");
   await shot(page, "actions-only");
+});
+
+test("text that isn't on the disk is told about on the overview and on the session page", async (page) => {
+  await cmd("set", { status: { unsaved: [SECRET] } });
+  await open(page);
+  await see(page, "#view [role=alert]", "disken var full");
+  assert.ok(!(await page.innerText("#view [role=alert]")).includes("Lönesamtal"));
+  await page.route(`**/api/sessions/${SECRET}`, async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...(await response.json()), unsaved: [{ at: 61, text: "Bara här.", uncertain: [] }] } });
+  });
+  await shot(page, "unsaved-overview");
+  await page.click("#view [role=alert] a");
+  await eventually(async () => assert.equal(await page.inputValue("#unsaved"), "[00:01:01] Bara här."));
+  await shot(page, "unsaved-session");
+  await page.unroute(`**/api/sessions/${SECRET}`);
+  await eventually(async () => assert.equal(await page.locator("#unsaved").count(), 0)); // it is saved now
+});
+
+test("narrow in English: the menu fits while recording, and the next recording takes the message away", async (page) => {
+  await page.setViewportSize({ width: 380, height: 800 });
+  await startRecording(page);
+  await page.click("#lang");
+  const box = (selector) => page.locator(selector).boundingBox();
+  await see(page, "#recbtn", "Recording…");
+  const [logo, language, button] = [await box(".logo"), await box("#lang"), await box("#recbtn")];
+  assert.ok(logo.x + logo.width <= language.x && language.x + language.width <= button.x);
+  await emit("line", { id: 1, at: 1, text: "Hej.", uncertain: [] });
+  await cmd("finish");
+  await see(page, "#toast", "saved");
+  await see(page, "#work", "Processing the text");
+  const [work, home] = [await box("#work"), await box("#menu-overview")];
+  assert.ok(Math.abs(work.y + work.height / 2 - home.y - home.height / 2) < 4); // one row
+  await shot(page, "narrow-menu-en");
+  await cmd("job", { status: "done" });
+  await page.click("#recbtn");
+  await page.click("#start");
+  await page.waitForSelector("#stage");
+  assert.equal(await page.locator("#toast button").count(), 0);
+  await page.click("#lang");
 });
 
 test("retry on the session page", async (page) => {

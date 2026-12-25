@@ -137,7 +137,7 @@ class CloudAndLlm(LlmStatus):
 
 
 def _status_router(
-    output_dir: Path, deps: Deps, llm_status: CloudAndLlm, is_recording: Callable[[], bool]
+    output_dir: Path, deps: Deps, llm_status: CloudAndLlm, recorder: recordings.RecordingManager
 ) -> APIRouter:
     router = APIRouter(prefix="/api")
 
@@ -154,7 +154,8 @@ def _status_router(
             llm_ok=ok,
             llm_code=problem.code,
             llm_message=problem.message,
-            recording=is_recording(),
+            recording=recorder.active,
+            unsaved=recorder.unsaved_sessions(),
         )
 
     @router.get("/settings")
@@ -238,7 +239,7 @@ def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
     recorder = recordings.RecordingManager(
         output_dir, llm_status.guard, job_manager, model_files, deps.recording, terms
     )
-    store = sessions.SessionStore(output_dir, job_manager.latest)
+    store = sessions.SessionStore(output_dir, job_manager.latest, recorder.unsaved_lines)
     lifecycle = app.state.lifecycle
 
     async def save() -> None:
@@ -248,11 +249,12 @@ def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
     lifecycle.on_stop(save, essential=True)
     app.state.search = SearchIndex(output_dir)  # refresh() it after deleting a session
     lifecycle.on_start(app.state.search.start)
+    lifecycle.on_start(model_files.clean)
     lifecycle.on_stop(lambda: _in_thread(app.state.search.stop))
     # Only for openapi.json: the middleware does the checking.
     documented = [Depends(HTTPBearer(auto_error=False, description="The key in the key file."))]
     for router in (
-        _status_router(output_dir, deps, llm_status, lambda: recorder.active),
+        _status_router(output_dir, deps, llm_status, recorder),
         sessions.create_router(store),
         inputs.create_router(
             recorder.devices, inputs.CalendarLookup(deps.find_meetings), lifecycle

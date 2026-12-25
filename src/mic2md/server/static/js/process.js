@@ -100,12 +100,21 @@ export async function followJob(ctx, job, onChange = () => {}) {
 export const jobMessage = ({ status, error }) =>
   status === "failed" && error ? `${t("process_failed")} ${llmText(error)}` : t(`process_${status}`);
 
-/** Start the failed steps again. Resolves to a Job, a message (string), or null for "no". */
+const ALL_STEPS = ["polish", "tags", "actions", "summary"];
+
+/** The steps a session needs: those that failed, or all if nothing has been done with its text, as
+ * after a crash or a recording without AI. */
+export function stepsFor(session) {
+  if (session.failed_steps.length || session.polished || isBusy(session.job)) return session.failed_steps;
+  return (session.original?.length ?? 0) > session.missing ? ALL_STEPS : [];
+}
+
+/** Start the steps it needs. Resolves to a Job, a message (string), or null for "no". */
 async function startSteps(session) {
   const status = currentStatus() ?? (await refreshStatus());
   if (!status) return t("status_unknown");
   const send = (allow_cloud) => post(sessionPath(session.id, "/process"),
-    { steps: session.failed_steps, allow_cloud, cloud_shown: status.cloud });
+    { steps: stepsFor(session), allow_cloud, cloud_shown: status.cloud });
   try {
     return await send(false).catch(async (error) => {
       if (error.code !== "cloud_consent_required") throw error;

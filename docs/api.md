@@ -72,7 +72,7 @@ Dates are ISO 8601. Times in a recording (`at`, `duration`) are whole seconds.
 ### `GET /api/status`
 
 `version`, `output_dir`, `backend`, `model`, `cloud` (whether text leaves this computer), `llm_ok`,
-`llm_code` and `llm_message` (what is wrong, and what to do, when it isn't ok; the codes are those of a job) and `recording`. The LLM check is reused for 10 seconds,
+`llm_code` and `llm_message` (what is wrong, and what to do, when it isn't ok; the codes are those of a job), `recording` and `unsaved` (ids of sessions with text that is not in the file, since the disk was full). The LLM check is reused for 10 seconds,
 and the call answers within about 1.5 seconds even if the check takes longer.
 
 ### `GET /api/sessions`
@@ -105,6 +105,8 @@ The id is the file name without `.md`. Everything in the list item, plus:
 | `user_tags` | The tags you chose yourself |
 | `revision` | Changes whenever the session file does. It doesn't cover the `.raw.md` file behind `original` |
 | `llm_model`, `summary_model`, `whisper_model` | `null` when unknown |
+| `missing` | Sentences that could not be transcribed |
+| `unsaved` | Lines that aren't in the file, `[{at, text, uncertain}]`, since the disk is full. The server writes them when it can |
 | `job` | The [job](#post-apisessionsidprocess) that runs on the session, or its last one if that failed or was cancelled. Else `null` |
 | `actions` | `[{n, text, done, owner, owner_confirmed, due, at}]`. `n` counts from 1. `owner` and `due` can be empty; `due` is a date like `2026-01-08`, unless somebody typed something else in the file |
 | `decisions` | `[{n, text, at}]` |
@@ -154,7 +156,7 @@ it first, then most used, then alphabetical with å, ä, ö last. `limit` is 8 b
 
 The speech recognition model for each language:
 `{"items": [{language, name, size_mb, downloaded, download: {done, total}|null, error: {code, message}|null}]}`.
-A recording downloads its model by itself. `download` (202) does it beforehand; follow it with
+A recording downloads its model by itself; cancelling that download cancels the start. `download` (202) does it beforehand; follow it with
 `GET /api/models`. The list is empty, and `download` answers 409, if the server was started with a
 model file of its own.
 
@@ -214,8 +216,9 @@ The recording in progress, or how the last one ended (until the next one starts 
 | `error` | `{code, message}` or `null`. `code`: `model`, `download`, `mic`, `transcription`, `disk`, `edited` (someone changed the file, and lines that were gone are saved again), `vad` or `internal`. Only the state `failed` means that the recording has ended because of it |
 
 The LLM steps are not a part of the recording: see the session's `job` and `failed_steps`. If the disk is
-full, lines that aren't in the file are written when there is room and the next recording starts, or the
-server stops; until then `process` answers 409 `disk` for that session.
+full, the server keeps the lines that aren't in the file and tries again every ten seconds, and when it
+stops. Until then they are in the session's `unsaved`, its id is in `unsaved` of `/api/status`, and
+`process` answers 409 `disk` for it.
 
 ### `GET /api/recordings/current/events`
 
@@ -228,7 +231,8 @@ much or another recording has started. A slow client gets only the latest `parti
 
 ### `POST /api/recordings/current/notes`
 
-`{"text": "…"}`, at most 2,000 characters. Answers 201 with `{at, text}`, where `at` is when the request
+`{"text": "…", "session_id": "…"}`, at most 2,000 characters. With `session_id` (optional) the note is only
+saved if that recording is still the current one, else 409 `not_recording`. Answers 201 with `{at, text}`, where `at` is when the request
 came. 409 `not_recording` also while the model loads.
 
 ### `POST /api/recordings/current/stop`
@@ -242,6 +246,8 @@ model loads or is downloaded, this cancels: the recording ends as `done` without
 session, in the order given; `failed_steps` lists the ones to run again. Answers 202 with a job:
 `{id, session_id, status, steps, error}`, where `status` is `waiting`,
 `running`, `done`, `failed` or `cancelled`. Jobs run one at a time, in order, and a session has at most one.
+One whose file another program is working on lets the others pass. The steps are listed in `failed:` in
+the file from the start, so they can be run after a crash; `failed_steps` leaves them out until the job has ended.
 
 `actions` lists decisions and actions; if it runs before `summary`, the summary leaves them out. When `tags`
 or `actions` fails, the rest go on.

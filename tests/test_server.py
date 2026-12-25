@@ -372,6 +372,7 @@ def test_status(client, out):
         "llm_code": "",
         "llm_message": "",
         "recording": False,
+        "unsaved": [],
     }
 
 

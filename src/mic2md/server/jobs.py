@@ -12,6 +12,7 @@ from pathlib import Path
 from fastapi import APIRouter
 
 from mic2md import pipeline
+from mic2md.locks import file_lock
 from mic2md.server.cloud import CloudGuard, Consent, Refused
 from mic2md.server.errors import ApiError, llm_problem
 from mic2md.server.schemas import (
@@ -23,10 +24,10 @@ from mic2md.server.schemas import (
     Step,
     StepName,
 )
-from mic2md.server.sessions import SessionStore
+from mic2md.server.sessions import ACTIVE, SessionStore
 
 KEEP_FINISHED = 200
-ACTIVE = ("waiting", "running")
+LOOK_AGAIN_S = 0.5  # for a file that another process works on
 log = logging.getLogger("mic2md.server")
 
 
@@ -35,6 +36,7 @@ class _Entry:
         self.job, self.path, self.consent = job, path, consent
         self.cancel = threading.Event()
         self.ended = threading.Event()
+        self.ready = False  # its steps are marked in the file, so it may run
 
 
 def waiting(steps: Sequence[StepName]) -> list[Step]:
@@ -57,13 +59,15 @@ class JobManager:
         self._terms, self._keep_original = terms, keep_original
         self._lock = threading.Lock()
         self._entries: dict[str, _Entry] = {}  # oldest first
+        self._news = threading.Event()  # another job
         self._working = False  # whether there is a thread for the queue
         self._stopping = False
 
     # Any thread
 
     def start(self, path: Path, steps: Sequence[StepName], consent: Consent) -> Job:
-        """Run the steps in the background, after the jobs that are waiting already."""
+        """Run the steps in the background, after the jobs that are waiting already. The file lists
+        them as failed until they are done, so they aren't forgotten if the program is killed."""
         session_id = path.name.removesuffix(".md")
         job = Job(
             id=secrets.token_hex(8),
@@ -81,10 +85,16 @@ class JobManager:
             finished = [i for i, e in self._entries.items() if e.ended.is_set()]
             for old in finished[: max(0, len(finished) - KEEP_FINISHED + 1)]:
                 del self._entries[old]
-            self._entries[job.id] = _Entry(job, path, consent)
-            if not self._working:
-                self._working = True
-                threading.Thread(target=self._work, name="mic2md-jobs", daemon=True).start()
+            entry = self._entries[job.id] = _Entry(job, path, consent)
+        try:
+            pipeline.mark_failed(path, steps)
+        finally:
+            with self._lock:
+                entry.ready = True
+                self._news.set()
+                if not self._working:
+                    self._working = True
+                    threading.Thread(target=self._work, name="mic2md-jobs", daemon=True).start()
         return first
 
     def _active(self) -> list[_Entry]:
@@ -160,12 +170,21 @@ class JobManager:
 
     def _work(self) -> None:
         while True:
+            self._news.clear()
             with self._lock:
-                entry = next((e for e in self._active() if self._claim(e)), None)
-                if entry is None:
+                waiting = [e for e in self._active() if e.job.status == "waiting"]
+                if not waiting:
                     self._working = False
                     return
-            self._run(entry)
+            # One whose file another process works on, for minutes maybe, lets the others pass.
+            entry = next((e for e in waiting if e.ready and not _is_busy(e.path)), None)
+            if entry is None:
+                self._news.wait(LOOK_AGAIN_S)
+                continue
+            with self._lock:
+                ours = self._claim(entry)  # not if it was cancelled just now
+            if ours:
+                self._run(entry)
 
     def _run(self, entry: _Entry) -> None:
         steps = [s.name for s in entry.job.steps]
@@ -182,6 +201,7 @@ class JobManager:
                 status, error = "done", None
         except pipeline.NoTranscript:
             error, mark = _problem("no_transcript", "There is no text to work on."), False
+            pipeline.mark_failed(entry.path, steps, failed=False)  # another try gives the same
         except pipeline.ConsentRequired:
             error = _problem(
                 "cloud_consent_required",
@@ -249,6 +269,15 @@ class JobManager:
                 entry.job.status, entry.job.error = status, error
         finally:
             entry.ended.set()
+
+
+def _is_busy(path: Path) -> bool:
+    """Whether another process runs LLM steps on the file."""
+    try:
+        with file_lock(path, "run", timeout=0):
+            return False
+    except TimeoutError:
+        return True
 
 
 def _problem(code: str, message: str) -> ErrorDetail:
