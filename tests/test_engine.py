@@ -743,6 +743,19 @@ def test_a_file_that_lost_lines_while_recording_is_reported(record):
     assert path.with_suffix(".raw.md").read_text() == "[00:00:00] one.\n"
 
 
+def test_everyone_is_told_at_once_that_it_was_stopped(record):
+    """Not when all that was waiting has been transcribed."""
+    engine = record(4 * SENTENCES, whisper=Whisper({1: lambda: engine.stop()}))
+    engine.start()
+    assert engine.wait(20)
+    kinds = [
+        e.state if isinstance(e, StateChanged) else "line"
+        for e in engine.events
+        if isinstance(e, StateChanged | Line)
+    ]
+    assert kinds == ["loading", "recording", "line", "finishing", *3 * ["line"], "done"]
+
+
 def test_nothing_said_after_stop_is_recorded(record):
     """Even though Whisper is still busy with what was said before."""
     working, go_on = threading.Event(), threading.Event()

@@ -121,7 +121,7 @@ Mitigations already in place for the cloud path:
 - Everything a CLI started is ended with it (its process group), also when the CLI itself has exited.
 
 What a model answers is untrusted, for every backend:
-- Size, time and line length are bounded (`llm._Limits`); an answer that was cut off isn't saved.
+- Size, line length and the time without any text are bounded (`llm._Limits`); an answer that was cut off isn't saved.
 - Terminal control characters are removed from it, and from calendar titles and names.
 - It can't contain the markers mic2md uses in its files (`writer.safe_markdown`).
 - Error messages hold no text of the session, no output of a CLI and no password from a URL.

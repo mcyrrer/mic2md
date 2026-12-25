@@ -851,3 +851,48 @@ def test_words_that_could_not_replace_a_gap_are_not_lost(tmp_path, monkeypatch):
         w.finalize(WHEN)
         assert w.path.read_text().count("[00:00:01] Words.") == 1
         assert w.unsaved == []
+
+
+def test_only_the_duration_is_changed_in_front_matter_someone_wrote(tmp_path):
+    front = (
+        "---\n# mine\nabout: >-\n  long\n  text\nnested:\n  duration: 1\n"
+        'tags:\n  - a\nmeeting: "Plan"\n{}---\n'
+    )
+    body = "\n# Transcript\n\n[00:00:01] First.\n\n[00:00:02] NOTE: a note\n"
+    for i, (old, eol) in enumerate((("", "\n"), ("duration: x\n", "\n"), ("", "\r\n"))):
+        w = _recorded(tmp_path / str(i))
+        w.path.write_bytes((front.format(old) + body).replace("\n", eol).encode())
+        w.finalize(WHEN + timedelta(seconds=9))
+        want = (front.format("duration: 00:00:09\n") + body).replace("\n", eol)
+        assert w.path.read_bytes().decode() == want
+
+
+def test_only_a_silent_microphone_is_not_worth_a_file(tmp_path):
+    from mic2md.writer import gap_line
+
+    def new(name, *gaps):
+        w = SessionWriter(tmp_path / name, WHEN, "en", "m")
+        for gap in gaps:
+            w.append(gap_line(gap, 3), at=1.0)
+        return w
+
+    silent, failed = "no sound from the microphone", "not transcribed"
+    assert new("a", silent, silent).discard_if_empty()
+    assert not new("b", silent, failed).discard_if_empty()
+    noted = new("c", silent)
+    noted.append_note("x")
+    assert not noted.discard_if_empty()
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["### {}", "> {}", "`{}`", "**{}**", "text {} text", "\\{}", "- *{}*"],
+)
+def test_a_gap_inside_formatting_is_not_added_again(line):
+    from mic2md.writer import keep_gaps
+
+    gap = "[00:01:05] (not transcribed, 4 s)"
+    polished = "# T\n\n" + line.format(gap)
+    assert keep_gaps(gap, polished) == polished
+    italic = "[00:01:05] *(not transcribed, 4 s)*"
+    assert keep_gaps(gap, italic) == italic

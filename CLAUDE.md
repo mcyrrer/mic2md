@@ -123,12 +123,13 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   is sent last, when the file is complete and the lock is free.
 - **Gap lines**: `[t] (not transcribed, N s)` and `[t] (no sound from the microphone, N s)`
   (`writer.gap_line`). Not speech: `drop_gaps` before tags, "is there any text" (`has_speech`) and
-  Whisper's context. `keep_gaps` puts back those a polish dropped.
+  Whisper's context. A file with nothing but a silent microphone isn't kept. `keep_gaps` puts back those a polish dropped.
 - **The file may be edited while recording**: `finalize` then keeps the front matter and body as they
-  are, and adds only `duration`, unsaved lines and lost notes. Lost lines (a stale save) go to `.raw.md`
+  are, and adds only `duration`, unsaved lines and lost notes, line by line (`_set_line`): never rewrite front matter someone edited. Lost lines (a stale save) go to `.raw.md`
   (`keep_raw`), or back into a file without text; `SessionWriter.recovered` → `Problem("edited")`. A sensitive mark never gets lost there.
 - **Ending signals** (`cli._saves_when_ended`): SIGTERM and SIGHUP stop and save the recording, or cancel
-  the LLM step; no further step starts (`_exit_if_ended`, exit code 128 + signal). `cli._CtrlCWatch`:
+  the LLM step; no further step starts (`_exit_if_ended`, exit code 128 + signal). `_whole_run` covers all
+  of a recording's run; nested uses only change what the signal does. A second SIGTERM ≥3 s later gives up. `cli._CtrlCWatch`:
   a Ctrl+C ≥3 s after the message about it ends the program while saving, from a thread, since Whisper
   may hang in C. Opening and closing a mic can hang too, so both have threads (`_wait_for`, 5 s).
 - **One recording per computer**: `flock` on `<config_dir>/recording.lock` (`AlreadyRecording`),
@@ -138,7 +139,7 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   reaped). Ctrl+C stops the step it hits.
 - **Model output is untrusted**: `llm.chat` strips control characters (`writer.strip_control`),
   `writer.safe_markdown` breaks up our own markers in `write_final`/`insert_summary`, and `llm._Limits`
-  bounds size and time for every backend. An answer that was cut off is an error, never saved.
+  bounds the size and the time without text for every backend. An answer that was cut off is an error, never saved.
 - **LLM errors** are one line of at most ~300 characters (`llm.short_reason`), and never hold a URL's
   password (`_shown`, `_http_reason`), a CLI's stdout (`_known_problem`) or text of the session.
 - **Locks** (`locks.file_lock`): `run` = one LLM run per file, `write` = read, change, write back.

@@ -653,21 +653,27 @@ def test_reading_waits_for_a_slow_receiver():
 
 
 @pytest.mark.parametrize("backend", ["claude", "ollama"])
-def test_a_trickle_does_not_go_on_for_ever(tmp_path, monkeypatch, backend):
+@pytest.mark.parametrize("text", ["x", ""])
+def test_only_time_without_text_counts(tmp_path, monkeypatch, backend, text):
+    """A slow model may take as long as it needs, but not send signs of life for ever."""
     import time
 
     def trickle():
-        while True:
+        for _ in range(60 if text else 10_000):
             time.sleep(0.02)
-            yield b'{"message": {"content": "x"}}\n'
+            yield json.dumps({"message": {"content": text}}).encode() + b"\n"
+        yield b'{"done": true}'
 
-    monkeypatch.setattr(llm, "OLLAMA_DEADLINE_S", 0.5)
+    monkeypatch.setattr(llm, "OLLAMA_DEADLINE_S", 0.6)
     _mock(monkeypatch, lambda r: httpx.Response(200, content=trickle()))
-    _fake_claude(
-        tmp_path, monkeypatch, STREAM + "import time\nwhile True: say('x'); time.sleep(0.02)"
-    )
-    reason = _reason(lambda: llm.polish("x", "en", model="m", backend=backend, timeout=0.5))
-    assert "wasn't done" in reason
+    count = 60 if text else 10_000
+    script = f"import time\nfor _ in range({count}): say({text!r}); time.sleep(0.02)\n"
+    _fake_claude(tmp_path, monkeypatch, STREAM + script + "end(is_error=False)")
+    ask = lambda: llm.polish("x", "en", model="m", backend=backend, timeout=0.6)  # noqa: E731
+    if text:
+        assert ask() == "x" * 60
+    else:
+        assert "sent no text" in _reason(ask)
 
 
 @pytest.mark.parametrize("fails", [False, True])

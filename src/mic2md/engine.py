@@ -490,6 +490,8 @@ class RecordingEngine:
                     self._fail("internal", f"{type(e).__name__}: {e}")
             finally:
                 self.stop()  # the clock, if it wasn't stopped yet
+                if self._open:
+                    self._set_state("finishing")
                 self._close_mic(self._mic)
             self._finish()
 
@@ -719,9 +721,10 @@ class RecordingEngine:
                 self._taken += 1
 
     def _feed(self) -> None:
-        """Run the frames through the segmenter, and save every sentence that ends in them."""
+        """Run the frames through the segmenter, and save every sentence that ends in them. After
+        stop() the rest waits until everyone knows that the recording is over."""
         seg, frames = self._seg, self._audio.frames
-        while frames:
+        while frames and not (self._stopping and self.state == "recording"):
             done = seg.feed(frames[0])
             frames.popleft()  # not before: speech detection may fail
             self._peak = max(self._peak, seg.level)
@@ -856,8 +859,6 @@ class RecordingEngine:
         broken = False
         while True:
             try:
-                if self.state != "finishing":
-                    self._set_state("finishing")
                 self._take_all()
                 if self._audio.pending is not None:
                     self._commit(*self._audio.pending)

@@ -669,6 +669,59 @@ cli.app()
 """
 
 
+def test_second_kill_gives_up_on_a_hanging_whisper(tmp_path):
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    (tmp_path / "m.bin").write_bytes(b"")
+    args = _fake_args(tmp_path, tmp_path / "out", "--no-fullscreen")
+    code = "import signal; signal.signal(signal.SIGTERM, signal.SIG_DFL)\n" + HANGING
+    with subprocess.Popen(
+        [sys.executable, "-c", code, *map(str, args)], stderr=subprocess.PIPE, text=True
+    ) as proc:
+        try:
+            while "HANGS" not in proc.stderr.readline():
+                pass
+            for _ in range(2):
+                proc.send_signal(signal.SIGTERM)
+                time.sleep(0.4)
+            assert proc.poll() is None
+            time.sleep(1.3)
+            proc.send_signal(signal.SIGTERM)
+            assert "Gave up" in proc.stderr.read() and proc.wait(20) == 143
+        finally:
+            proc.kill()
+
+
+@pytest.mark.parametrize("moment", ["before the model", "after the last step"])
+def test_no_gap_between_the_steps_where_a_kill_is_not_handled(
+    tmp_path, monkeypatch, end_signals, moment
+):
+    import os
+    import signal
+
+    from mic2md import cli
+
+    _fake_recording(tmp_path, monkeypatch)
+    calls = _fake_llm(monkeypatch, "# T")
+    name = "_say_missing" if moment == "before the model" else "_say_index"
+    real = getattr(cli, name)
+
+    def kill(*args):
+        os.kill(os.getpid(), signal.SIGTERM)
+        real(*args)
+
+    monkeypatch.setattr(cli, name, kill)
+    result = _invoke(*_fake_args(tmp_path, tmp_path / "out"))
+    assert result.exit_code == 143
+    f = _only_session(tmp_path / "out")
+    if moment == "before the model":
+        assert calls == [] and "We ship." in f.read_text()
+        assert "polish" in _meta(f)["failed"]
+
+
 def test_ctrl_c_after_the_message_gives_up_on_a_hanging_whisper(tmp_path):
     import signal
     import subprocess
