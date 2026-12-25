@@ -35,6 +35,12 @@ def _session(out, started, title="", kind=SessionType.meeting, raw="hello", poli
     return path
 
 
+@pytest.fixture(autouse=True)
+def cache(tmp_path_factory, monkeypatch):
+    """The search index, which the server builds when it starts."""
+    monkeypatch.setenv("MIC2MD_CACHE_DIR", str(tmp_path_factory.mktemp("cache")))
+
+
 @pytest.fixture
 def out(tmp_path):
     folder = tmp_path / "out"
@@ -110,7 +116,8 @@ def test_every_call_in_the_api_needs_a_key(anonymous, client, auth):
     """Also the ones that are added later."""
     paths = client.get("/api/openapi.json").json()["paths"]
     calls = [(method, path) for path, methods in paths.items() for method in methods]
-    assert ("post", "/api/recordings") in calls and len(calls) >= 15
+    assert {("post", "/api/recordings"), ("post", "/api/import"), ("get", "/api/search")} < {*calls}
+    assert len(calls) >= 25
     for method, path in calls:
         path = path.replace("{", "").replace("}", "")
         assert _code(anonymous.request(method, path)) == (401, "unauthorized"), path
@@ -118,6 +125,17 @@ def test_every_call_in_the_api_needs_a_key(anonymous, client, auth):
             anonymous.cookies.set("mic2md_session", auth.cookie)
             assert _code(anonymous.request(method, path)) == (403, "forbidden"), path
             anonymous.cookies.clear()
+
+
+def test_every_call_that_writes_has_a_size_limit(client):
+    paths = client.get("/api/openapi.json").json()["paths"]
+    calls = [(m, path) for path, methods in paths.items() for m in methods if m != "get"]
+    assert len(calls) >= 10
+    for method, path in calls:
+        size = (2 if path == "/api/import" else 1) * 1024 * 1024
+        path = path.replace("{", "").replace("}", "")
+        r = client.request(method, path, content=b" " * (size + 1))
+        assert _code(r) == (413, "too_large"), path
 
 
 @pytest.mark.parametrize(

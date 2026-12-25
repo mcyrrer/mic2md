@@ -43,8 +43,8 @@ Index updated: ~/Documents/mic2md/index.md
   say it, so a crash or a closed terminal can't cost you the recording. The original transcript
   is kept beside the polished document.
 - **It reads like someone took real notes.** Not a wall of transcript — a title, headings,
-  bullet points, and (with `summarize`) an executive summary, decisions, action items with
-  owners, and open questions.
+  bullet points, and (with `summarize`) an executive summary, a task list of action items with
+  owners, decisions, and open questions.
 - **It knows what meeting you're in.** On macOS, mic2md checks your calendar and stamps the
   meeting name and attendees into the file automatically — and feeds them to Whisper so names
   are spelled right while you talk.
@@ -61,9 +61,10 @@ Index updated: ~/Documents/mic2md/index.md
   Each sentence is committed as soon as you pause. Pass `--transcript`/`-t` to also print each
   finished sentence to the terminal as it's saved.
 - **Local web page and API.** `mic2md web` opens a page on `127.0.0.1` where you record a meeting with
-  live text and notes, and read every session: summary, text, original and notes. A recording goes on
-  if you close the page. Other programs on this computer can do the same with a key, see
-  [docs/api.md](docs/api.md).
+  live text and notes, and read every session: summary, actions, text, original and notes. A recording
+  goes on if you close the page. Other programs on this computer can do the same with a key. The API can
+  also search in all sessions, import texts, and export a session to Markdown, Word or a page to print;
+  see [docs/api.md](docs/api.md).
 - **Neural speech detection.** [Silero VAD](https://github.com/snakers4/silero-vad) decides
   when you're speaking, so fans, typing and room noise don't start or cut off sentences.
   `--vad energy` switches to a simple loudness threshold instead.
@@ -109,10 +110,15 @@ Index updated: ~/Documents/mic2md/index.md
   (`claude -p`) or GitHub Copilot CLI (`copilot -p`) with `--backend`.
 - **Meeting notes on demand.** `mic2md summarize` records a meeting, polishes it and then
   adds meeting notes in one go; `mic2md summarize FILE` does the same for an existing file.
-  The LLM is asked for an executive summary, a detailed summary, key decisions, an
-  action-item table (owner, deadline), open questions and risks, which go at the top of the
-  file. The meeting name and participants are passed along to help assign owners. Running it
-  again replaces the old summary, and `polish` keeps it.
+  The LLM is asked for an executive summary, a detailed summary, open questions and risks, which go
+  at the top of the file. Running it again replaces the old summary, and `polish` keeps it.
+- **Actions and decisions you can tick off.** `mic2md` and `summarize` also list the action items (owner,
+  deadline) and decisions, in a list of their own below the summary, as tasks that work in
+  Obsidian: `- [ ] Fix the login bug (owner: Erik Lund?; due: 2026-01-08; at: 00:09:20)`. The `?`
+  means that the LLM guessed the owner; remove it to confirm. Only a deadline that is certainly
+  one date becomes `due:`; "next week" stays in the text. Tick off, edit, add or remove lines as you
+  like: running it again keeps yours and only replaces suggestions you haven't touched. If the
+  list can't be made, the summary has sections for decisions and actions instead.
 - **Import from elsewhere.** `polish` and `summarize` also take a file from outside the
   output folder (e.g. notes or a transcript from another tool). It is imported first: you're
   asked for the date, language, type and (for meetings) meeting name and participants, it's
@@ -210,7 +216,7 @@ Without a command, `mic2md` records, polishes and summarizes. `p` and `s` are sh
 | `summarize [FILE]` (`s`) | Add meeting notes to the top of a session file; imports files from outside the output folder first. Without FILE: record a new meeting, polish it, then summarize it |
 | `notes` (`n`) | Paste a transcript (end with Ctrl+D, or pipe it in) and save it as a session without any LLM pass; asks for date, language, type and meeting |
 | `tag [FILE...] [--all]` | Add topic tags. Named files are always re-tagged; `--all` picks every session without LLM tags. Your own tags are kept |
-| `reindex` | Rebuild `index.md` and move sessions saved by older versions into `transcripts/meeting/YYYY-MM/` |
+| `reindex` | Rebuild `index.md`, move sessions saved by older versions into `transcripts/meeting/YYYY-MM/` and clear the search index |
 | `web` (`w`) | Record and read your sessions in a web page, with an [API](docs/api.md), on `127.0.0.1` (`--port/-p`, default 8765). Opens the browser signed in; `--no-open` prints the sign-in link instead. Run it again to sign in once more while it runs. Ctrl+C stops it, and saves a recording in progress first. Recordings use `-m`, `--model-path`, `--vad`, `--threshold`, `--silence-ms` and `--beam-size` from before the command. macOS asks whether your terminal may use the microphone and the calendar |
 | `models` | List Whisper models and which are downloaded |
 
@@ -263,7 +269,8 @@ Put your preferred defaults in your shell profile, for example
 | sv | `large` *(default)* | ~1.1 GB | KB-Whisper, best Swedish accuracy |
 
 Models are cached in `~/.cache/mic2md/models/` (or `$XDG_CACHE_HOME/mic2md/models/` if
-`XDG_CACHE_HOME` is set). You can change this with `MIC2MD_CACHE_DIR`.
+`XDG_CACHE_HOME` is set). You can change this with `MIC2MD_CACHE_DIR`. The search index of `mic2md web` is in
+`~/.cache/mic2md/search/` (or `$MIC2MD_CACHE_DIR/search/`). It holds the text of your sessions.
 
 ## Output file
 
@@ -301,7 +308,9 @@ this was added have no original.
 
 `mic2md summarize` adds `summary_model:` to the front matter and puts the meeting notes
 between `<!-- mic2md:summary -->` and `<!-- /mic2md:summary -->` right after it, followed by
-a `---` line and the transcript. Imported files also get `source:` with the original path.
+a `---` line, the actions and decisions between `<!-- mic2md:actions -->` and
+`<!-- /mic2md:actions -->`, another `---` and the transcript. The comment `mic2md:suggested` in that
+list remembers what the LLM suggested; without it, a new run treats every line as yours. Imported files also get `source:` with the original path.
 
 ## How it works
 
@@ -333,8 +342,10 @@ Ctrl+C ─▶ flush last words ─▶ LLM polish (streamed) ─▶ LLM tags ─�
 ## Limitations
 
 - Partial text can change as more audio comes in. Only committed lines are saved.
-- Very long sessions (well over an hour) might exceed the Ollama context window
-  (`num_ctx` 16k). The raw transcript is always saved regardless.
+- A long session (from 20 to 30 minutes with a local model) doesn't fit in the model at once. It is
+  polished in parts that are joined, and summarized from notes of each part. That takes more calls,
+  and a detail can get lost in the summary, but nothing is cut off. With 24 GB of memory or more the
+  parts are twice as long, which uses a few GB extra while the model works.
 - The LLM can occasionally rephrase more than you want. Compare with the original in
   `<name>.raw.md`.
 - The calendar lookup only works on macOS. Elsewhere it's skipped with a warning and you're

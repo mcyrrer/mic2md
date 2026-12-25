@@ -31,7 +31,9 @@ export default {
     const panel = h("div", { class: "panel", role: "tabpanel", id: "panel", tabindex: "0" });
     fill(ctx.el, head, edited, notice, tabs, panel);
 
-    const shown = () => tab ?? (session.has_summary ? "sammanfattning" : session.polished ? "putsad" : "original");
+    // Decisions and actions are in that tab, too.
+    const inSummary = (s) => s.has_summary || s.actions.length > 0 || s.decisions.length > 0;
+    const shown = () => tab ?? (inSummary(session) ? "sammanfattning" : session.polished ? "putsad" : "original");
 
     function draw() {
       const s = session;

@@ -122,7 +122,7 @@ def sample_sessions() -> list[dict[str, Any]]:
                     "done": False,
                     "owner": "Erik Lund",
                     "owner_confirmed": True,
-                    "due": "8 januari",
+                    "due": "2027-01-08",
                     "at": 560,
                 },
                 {
@@ -164,7 +164,7 @@ def sample_sessions() -> list[dict[str, Any]]:
             tags=["budget", "q1"],
             polished=False,
             has_summary=False,
-            failed_steps=["polish", "tags", "summary"],
+            failed_steps=["polish", "tags", "actions", "summary"],
             body_html="<p>[00:00:20] Okej budgeten för första kvartalet</p>\n",
             original=[
                 line(20, "Okej budgeten för första kvartalet, vi ligger lite över.", "kvartalet")
@@ -400,7 +400,7 @@ class Fake:
             ),
         )
         if rec["use_llm"] and text:
-            self.new_job(rec["session_id"], ["polish", "tags", "summary"])
+            self.new_job(rec["session_id"], ["polish", "tags", "actions", "summary"])
         self.set_state("done")
 
     def play(self) -> None:

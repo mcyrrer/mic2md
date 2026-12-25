@@ -24,10 +24,24 @@ from starlette.types import Receive, Scope, Send
 
 from mic2md import __version__, llm, meetings
 from mic2md.pipeline import LlmConfig
-from mic2md.server import auth, downloads, errors, inputs, jobs, recordings, sessions
+from mic2md.search import SearchIndex
+from mic2md.server import (
+    actions,
+    auth,
+    downloads,
+    errors,
+    export,
+    importing,
+    inputs,
+    jobs,
+    recordings,
+    search,
+    sessions,
+)
 from mic2md.server.auth import AccessMiddleware, Auth, is_api
 from mic2md.server.cloud import CloudGuard
 from mic2md.server.lifecycle import Lifecycle, Server
+from mic2md.server.limits import BodyLimitMiddleware
 from mic2md.server.recordings import RecordingDeps
 from mic2md.server.schemas import ErrorBody, ErrorDetail, Settings, Status
 from mic2md.transcriber import GLOSSARY_FILE, read_glossary
@@ -190,7 +204,7 @@ def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
 
     A new part of the API is a module with ``create_router(...)``, included below. Access is
     checked by the middleware, so a router can't forget it. ``app.state.lifecycle`` is for what
-    has to happen when the server stops, and for every ``StreamingResponse``."""
+    has to happen when the server starts or stops, and for every ``StreamingResponse``."""
     app = FastAPI(
         title="mic2md",
         version=__version__,
@@ -232,6 +246,9 @@ def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
         await asyncio.sleep(0.1)  # let the streams pass on how it ended
 
     lifecycle.on_stop(save, essential=True)
+    app.state.search = SearchIndex(output_dir)  # refresh() it after deleting a session
+    lifecycle.on_start(app.state.search.start)
+    lifecycle.on_stop(lambda: _in_thread(app.state.search.stop))
     # Only for openapi.json: the middleware does the checking.
     documented = [Depends(HTTPBearer(auto_error=False, description="The key in the key file."))]
     for router in (
@@ -243,11 +260,16 @@ def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
         recordings.create_router(recorder, lifecycle),
         jobs.create_router(store, job_manager, recorder.refuse_unfinished),
         downloads.create_router(model_files),
+        actions.create_router(store),
+        search.create_router(store, app.state.search),
+        importing.create_router(store),
+        export.create_router(store),
         auth.create_code_router(deps.auth),
     ):
         app.include_router(router, dependencies=documented)
     app.include_router(auth.create_router(deps.auth, port))
     app.router.default = _static(deps.static_dir)
+    app.add_middleware(BodyLimitMiddleware)
     app.add_middleware(AccessMiddleware, auth=deps.auth, port=port)
     return app
 

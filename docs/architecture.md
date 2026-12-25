@@ -71,7 +71,11 @@ stdin and read stderr.
   `run()` or `start()`, `stop()`, `add_note()` and a callback for events (state, partial, line, note,
   level, busy, error). `stop()` can be called from any thread at any time; the sentence in progress is
   always finished, and nothing said after it is kept. `recording_lock()` allows one recording per computer.
-- **`pipeline.py`** — The LLM steps (`polish`, `tags`, `summary`) on a session file, for the CLI and
+- **`longtext.py`** — Estimates tokens, cuts a transcript between lines and joins the polished parts.
+  `llm.Calls` uses it when a text and its answer don't fit in the model's window.
+- **`actions.py`**, **`deadlines.py`** — The task list of actions and decisions in the session file: reading,
+  editing, merging new suggestions with your changes, and the LLM call for them.
+- **`pipeline.py`** — The LLM steps (`polish`, `tags`, `actions`, `summary`) on a session file, for the CLI and
   the web server. `process_session` checks that the model is there, reads the file, checks consent, runs the steps in order, saves each
   result at once and rebuilds the index. Progress goes to a callback as `Event`; the outcome is a
   `Result`. Knows nothing about terminals. `cancel` (a `threading.Event`) stops it from another
@@ -107,7 +111,11 @@ stdin and read stderr.
   `downloads.py` fetches speech recognition models. A recording ends when its file is complete; its LLM
   steps are then an ordinary job, so the next meeting can start at once. State is only kept in
   memory: Markdown files stay the source of truth. Imported only by that command.
-- **`settings.py`** — The user's config folder and the API key in it.
+- **`search.py`** — Full-text search in the sessions (SQLite FTS5). The database is a cache outside
+  the output folder, compared with the files before every search, so a new recording or a finished step
+  is found at once. A thread builds it in small batches from when the server starts; searches answer
+  from what is there.
+- **`settings.py`** — The user's config folder and the API key in it, and where the search index is.
 
 ## Key Use Cases
 
@@ -121,7 +129,7 @@ stdin and read stderr.
    again (once more, 3 seconds after the message about it, gives up on them, for a Whisper that hangs). Then runs one polish pass and
    (if not `--no-llm`) one tagging pass, writes the final file, and rebuilds the
    index. With no subcommand this is actually implemented as `summarize` under the
-   hood (record → polish → summarize → tag in one pass).
+   hood (record → polish → tag → list actions → summarize in one pass).
 2. **Polish** (`mic2md polish FILE` / `p`) — Re-runs just the LLM cleanup pass on an
    existing session file's raw transcript (or imports an external file first). Used to
    retry a failed/skipped polish, or to re-polish with a different backend/model.

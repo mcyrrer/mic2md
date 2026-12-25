@@ -85,7 +85,7 @@ test("a failed run can be retried", async (page) => {
   await row.locator("button").click();
   await see(page, `[data-id="${BUDGET}"]`, "Bearbetar texten");
   const [call] = await calls("POST", `/api/sessions/${BUDGET}/process`);
-  assert.deepEqual(call.body, { steps: ["polish", "tags", "summary"], allow_cloud: false, cloud_shown: false });
+  assert.deepEqual(call.body, { steps: ["polish", "tags", "actions", "summary"], allow_cloud: false, cloud_shown: false });
   await eventually(async () => assert.equal(await cmd("jobs"), 1));
   await cmd("job", { status: "done" });
   await eventually(async () => assert.ok(!(await row.innerText()).includes("misslyckades")));
@@ -966,6 +966,20 @@ test("sessions without actions, summary or original", async (page) => {
   await open(page, "#mote-2020-01-01T10-00-00");
   await see(page, "h1", "Inspelningen finns inte");
 }, { noise: ["404"] });
+
+test("actions and decisions show without a summary, too", async (page) => {
+  await page.route(`**/api/sessions/${RELEASE}`, async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...(await response.json()), has_summary: false, summary: null, summary_html: null } });
+  });
+  await open(page, `#mote-${RELEASE}`);
+  await see(page, "[aria-selected=true]", "Sammanfattning"); // not hidden behind a tab
+  await see(page, ".panel", "Ingen sammanfattning än");
+  await see(page, ".panel", "Rätta inloggningsfelet");
+  await see(page, ".panel", "senast 2027-01-08");
+  await see(page, ".panel", "Releasen flyttas till den 14 januari");
+  await shot(page, "actions-only");
+});
 
 test("retry on the session page", async (page) => {
   await cmd("set", { status: { cloud: true, backend: "claude" } });

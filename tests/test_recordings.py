@@ -39,7 +39,7 @@ from mic2md.writer import (
 KEY = "0123456789abcdef" * 4
 BEARER = {"Authorization": f"Bearer {KEY}"}
 CURRENT = "/api/recordings/current"
-STEPS = ["polish", "tags", "summary"]
+STEPS = ["polish", "tags", "actions", "summary"]
 
 
 def until(condition, seconds=10):
@@ -230,6 +230,98 @@ def test_record_annotate_stop_and_process(client, studio, out):
     assert "KB-Whisper" in studio.vocabulary and "Q4 plan" in studio.vocabulary
     assert "Q4 plan" in (out / "index.md").read_text()
     assert client.get("/api/status").json()["recording"] is False
+
+
+def found(client, words):
+    answer = client.get("/api/search", params={"q": words}).json()
+    assert answer["indexing"] is None
+    return [(i["session"]["id"], {h["field"] for h in i["hits"]}) for i in answer["items"]]
+
+
+def test_actions_and_search_after_a_recording(client, ollama, out):
+    client.begin()
+    client.studio.say("Anna will call Bo about the greenhouse.")
+    client.lines(1)
+    session_id = client.state()["session_id"]
+    assert found(client, "greenhouse") == [(session_id, {"original"})]  # already while recording
+    client.finish()
+    session = client.processed(session_id)
+    (action,) = session["actions"]
+    assert action["text"] == "Call Bo" and action["owner"] == "Anna"
+    assert not action["owner_confirmed"] and session["open_actions"] == 1
+    assert client.get("/api/actions").json()["counts"]["open"] == 1
+    assert client.get("/api/sessions").json()["items"][0]["open_actions"] == 1
+    # In the order polish, tags, actions, summary; the last one knows that there is a list.
+    names = ["You are an editor", "You pick tags", "You read the transcript"]
+    assert [s[: len(n)] for s, n in zip(ollama.systems, names, strict=False)] == names
+    assert len(ollama.systems) == 4 and "listed separately" in ollama.systems[3]
+    assert found(client, "polished text") == [(session_id, {"body"})]
+    assert found(client, "call bo")[0][1] >= {"actions"}
+
+
+def test_failed_actions_can_be_run_again(client, ollama, monkeypatch):
+    """The other steps go on without them."""
+    answer = FakeOllama.answer
+    bad = lambda s: ["Private words."] if s.startswith("You read the t") else answer(s)  # noqa: E731
+    monkeypatch.setattr(ollama, "answer", bad)
+    session = client.processed(client.record("Some words.")["session_id"])
+    assert session["failed_steps"] == ["actions"] and session["has_summary"]
+    assert [s["status"] for s in session["job"]["steps"]] == ["done", "done", "failed", "done"]
+    assert session["job"]["error"]["code"] == "llm_bad_answer"
+    assert "Private" not in str(session["job"])
+    monkeypatch.setattr(ollama, "answer", answer)
+    body = {"steps": session["failed_steps"], "cloud_shown": False}
+    client.post(f"/api/sessions/{session['id']}/process", json=body)
+    session = client.processed(session["id"])
+    assert session["failed_steps"] == [] and len(session["actions"]) == 1
+
+
+def import_long(client, ollama):
+    """The id of a session with a text that the model gets in parts."""
+    ollama.context = 8192
+    lines = [f"[00:{i // 60:02}:{i % 60:02}] We talk about item {i}." for i in range(450)]
+    r = client.post("/api/import", json={"text": "\n".join(lines)})
+    assert r.status_code == 201
+    return r.json()["id"]
+
+
+def test_a_long_text_shows_how_far_it_is(client, ollama, monkeypatch):
+    go, answer = threading.Event(), FakeOllama.answer
+
+    def slow(system):
+        if len(ollama.prompts) == 2:
+            go.wait(10)
+        return answer(system)
+
+    monkeypatch.setattr(ollama, "answer", slow)
+    session_id = import_long(client, ollama)
+    path = f"/api/sessions/{session_id}/process"
+    job = client.post(path, json={"steps": ["polish"], "cloud_shown": False}).json()
+    until(lambda: len(ollama.prompts) == 2)
+    (step,) = client.get(f"/api/jobs/{job['id']}").json()["steps"]
+    first = step["chars"]
+    assert step["status"] == "running" and first >= len("".join(answer("You are an editor")))
+    go.set()
+    job = client.job(job["id"])
+    assert job["status"] == "done" and job["steps"][0]["chars"] > first
+    assert len(ollama.prompts) >= 2
+
+
+def test_a_model_that_becomes_a_cloud_model_between_two_parts(client, ollama, monkeypatch, out):
+    answer = FakeOllama.answer
+
+    def move(system):
+        ollama.remote_host = "https://ollama.com"
+        return answer(system)
+
+    monkeypatch.setattr(ollama, "answer", move)
+    session_id = import_long(client, ollama)
+    before = saved(out).text.split("---")[2]
+    client.post(f"/api/sessions/{session_id}/process", json={"steps": STEPS, "cloud_shown": False})
+    session = client.processed(session_id)
+    assert len(ollama.prompts) == 1 and session["failed_steps"] == STEPS
+    assert session["job"]["error"]["code"] == "cloud_moved"
+    assert saved(out).text.split("---")[2] == before
 
 
 def test_without_llm_nothing_is_sent(client, studio, ollama, out):
@@ -574,7 +666,12 @@ def test_failed_llm_and_retry(client, studio, ollama, out, caplog):
     assert done["state"] == "done"
     path = f"/api/sessions/{done['session_id']}"
     session = client.processed(done["session_id"])
-    assert [s["status"] for s in session["job"]["steps"]] == ["failed", "skipped", "skipped"]
+    assert [s["status"] for s in session["job"]["steps"]] == [
+        "failed",
+        "skipped",
+        "skipped",
+        "skipped",
+    ]
     problem = session["job"]["error"]
     assert session["failed_steps"] == STEPS
     assert problem["code"] == "llm_failed" and "Ollama returned HTTP 500" in problem["message"]
@@ -630,7 +727,7 @@ def test_wrong_notes_and_steps_are_refused(client):
     client.begin()
     for text in ("", " \n ", "x" * 2001, None):
         assert error(client.post(f"{CURRENT}/notes", json={"text": text})) == (422, "invalid")
-    for steps in ([], ["actions"], ["polish"] * 5, "polish"):
+    for steps in ([], ["index"], ["polish"] * 5, "polish"):
         r = client.post("/api/sessions/x/process", json={"steps": steps, "cloud_shown": False})
         assert error(r) == (422, "invalid")
 
@@ -850,8 +947,8 @@ def test_model_that_became_a_cloud_model_gets_nothing(client, studio, ollama, se
     done = client.finish()
     job = client.processed(done["session_id"])["job"]
     assert ollama.prompts == [] and done["state"] == "done"
-    assert [s["status"] for s in job["steps"]] == ["failed", "skipped", "skipped"]
-    assert saved(out).meta["failed"] == "polish, tags, summary"
+    assert [s["status"] for s in job["steps"]] == ["failed", "skipped", "skipped", "skipped"]
+    assert saved(out).meta["failed"] == "polish, tags, actions, summary"
     assert job["error"]["code"] == "cloud_moved"
 
 
@@ -866,7 +963,7 @@ def test_model_that_becomes_a_cloud_model_between_two_steps(client, ollama, monk
     monkeypatch.setattr(ollama, "answer", move)
     session = client.processed(client.record("Not for others.")["session_id"])
     assert len(ollama.prompts) == 1 and session["polished"]
-    assert session["failed_steps"] == ["tags", "summary"]
+    assert session["failed_steps"] == ["tags", "actions", "summary"]
     assert session["job"]["error"]["code"] == "cloud_moved"
 
 
@@ -921,7 +1018,7 @@ def test_shutdown_while_recording_saves_the_last_words(client, studio, ollama, o
     found = saved(out)
     text = parse_document(found.text)[1]
     assert "First sentence." in text and "And the last words." in text
-    assert found.meta["duration"] and found.meta["failed"] == "polish, tags, summary"
+    assert found.meta["duration"] and found.meta["failed"] == "polish, tags, actions, summary"
     assert ollama.prompts == []
     assert studio.said[-1].startswith("Saved as 20")
 
@@ -942,7 +1039,7 @@ def test_shutdown_while_processing(client, studio, ollama, out, retry):
     client.thread.join(8)
     assert not client.thread.is_alive()
     assert "Some words." in saved(out).text
-    assert saved(out).meta["failed"] == "polish, tags, summary"
+    assert saved(out).meta["failed"] == "polish, tags, actions, summary"
 
 
 def test_shutdown_ends_the_llm_program(serve, studio, out, tmp_path, monkeypatch):
@@ -965,7 +1062,7 @@ def test_shutdown_ends_the_llm_program(serve, studio, out, tmp_path, monkeypatch
     assert not client.thread.is_alive()
     with pytest.raises(ProcessLookupError):
         os.kill(int(pid_file.read_text()), 0)
-    assert saved(out).meta["failed"] == "polish, tags, summary"
+    assert saved(out).meta["failed"] == "polish, tags, actions, summary"
 
 
 def test_shutdown_while_loading_does_not_wait_for_the_model(client, studio):
@@ -1095,7 +1192,7 @@ def test_lines_from_a_full_disk_are_saved_by_the_next_start(client, disk, out):
     (path,) = (p for p in (out / "transcripts").rglob("*.md") if p.stem == session_id)
     text = path.read_text()
     assert text.count("It is on the disk.") == text.count("It is not.") == 1
-    assert "duration:" in text and "failed: polish, tags, summary" in text
+    assert "duration:" in text and "failed: polish, tags, actions, summary" in text
 
 
 @pytest.mark.parametrize("room", [True, False])

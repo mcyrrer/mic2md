@@ -204,11 +204,12 @@ running the server.
 
 ### 13. Full-text search (M)
 
-- [ ] SQLite FTS5 index over title, summary, notes, polished text and original, kept in the cache
+- [x] SQLite FTS5 index over title, summary, notes, polished text and original, kept in the cache
   folder and rebuilt when missing or damaged.
-- [ ] Notices files changed outside the app.
-- [ ] `GET /api/search` with filters for type, tag, person and date. Hits link to the place.
-- [ ] Sensitive sessions are found, but listed with the neutral title.
+- [x] Notices files changed outside the app.
+- [ ] `GET /api/search` with filters for type, tag, person and date. Hits link to the place. (The API
+  is done; the search page remains.)
+- [x] Sensitive sessions are found, but listed with the neutral title.
 
 **Done when:** deleting the index only costs a rebuild, and Swedish letters match correctly.
 
@@ -216,17 +217,18 @@ running the server.
 
 Today they are free text in the summary. The status you set must live in the Markdown file.
 
-- [ ] An LLM call that returns decisions and actions as JSON (text, owner, deadline, time), with
+- [x] An LLM call that returns decisions and actions as JSON (text, owner, deadline, time), with
   validation. A bad answer only warns.
-- [ ] Stored in the session as an Obsidian-friendly task list between `mic2md:actions` markers.
-- [ ] Owners suggested by the LLM are marked as unconfirmed.
-- [ ] A re-run keeps what you ticked off, confirmed or edited.
-- [ ] `GET` and `PATCH /api/actions`.
+- [x] Stored in the session as an Obsidian-friendly task list between `mic2md:actions` markers.
+- [x] Owners suggested by the LLM are marked as unconfirmed.
+- [x] A re-run keeps what you ticked off, confirmed or edited.
+- [x] `GET /api/actions` and `PATCH /api/sessions/{id}/actions/{n}`. Ticking in the web UI is item 15.
 
 **Done when:** an action ticked in Obsidian shows as done in the app, and the reverse.
 
 ### 15. UI: actions view and timeline (M)
 
+- [x] Read-only lists beside the summary on the session page, also without a summary.
 - [ ] All open actions, owners to confirm, done and decisions, across sessions.
 - [ ] Open actions on the overview.
 - [ ] The timeline on the session page, with decisions, actions and notes as stations. Older
@@ -239,6 +241,9 @@ Today they are free text in the summary. The status you set must live in the Mar
 - [ ] Paste text or choose a file, with the same questions as `mic2md notes`, tags included.
 - [ ] Export to Markdown, Word and PDF, and copy to the clipboard.
 - [ ] Choose what to include. Notes and original are off by default.
+
+The API for all three is done (`POST /api/import`, `GET /api/sessions/{id}/export`). The dialogs, the
+print view for PDF and copying to the clipboard remain.
 
 **Done when:** an exported Word file opens with headings and tables intact.
 

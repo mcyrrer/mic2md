@@ -155,7 +155,8 @@ class FakeOllama:
     def __init__(self):
         self.mode = "ok"  # or "fail", or "hang": the answer never ends
         self.remote_host = ""  # set: the model is a cloud model under another name
-        self.prompts = []
+        self.prompts, self.systems = [], []
+        self.context = 16_384  # tokens; a longer text comes in parts
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -177,7 +178,11 @@ class FakeOllama:
 
             def do_POST(self):
                 sent = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.path == "/api/show":
+                    size = {"general.architecture": "x", "x.context_length": fake.context}
+                    return self._json(200, {"model_info": size})
                 system, prompt = (m["content"] for m in sent["messages"])
+                fake.systems.append(system)
                 fake.prompts.append(prompt)
                 if fake.mode == "fail":
                     return self._json(500, {"error": f"secret detail: {prompt}"})
@@ -202,6 +207,8 @@ class FakeOllama:
     def answer(system):
         if system.startswith("You pick tags"):
             return ["budget, ", "planning"]
+        if system.startswith("You read the transcript"):
+            return ['{"actions": [{"text": "Call Bo", "owner": "Anna"}], ', '"decisions": []}']
         if system.startswith("You are an editor"):
             return ["# Polished\n\n", "The polished ", "text."]
         return ["## Summary\n\n", "- The summary."]

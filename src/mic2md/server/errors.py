@@ -61,6 +61,14 @@ _LLM: tuple[tuple[str, str, str | None], ...] = (
     (r"The model sent no text for \d+ minutes\.", "llm_timeout", None),
     (r"The model's answer got too long.*|The model stopped before the end.*", "llm_too_long",
      "The model's answer got too long."),
+    (r"(?:(?:claude|copilot) -p failed: )?The text is too long (?:for|to summarize with) .*",
+     "llm_text_too_long", "The text is too long for the model."),
+    (r"The instructions, glossary and notes leave no room for the text\.", "llm_no_room", None),
+    (r"The model returned no usable tags\.|The model's answer wasn't a list of .*"
+     r"|None of the decisions and actions in .*|(?:Ollama|\w+ -p) returned an empty response\.",
+     "llm_bad_answer", "The model's answer could not be used."),
+    (r"The session is sensitive, .*", "cloud_consent_required",
+     "The session is sensitive, and its text would be sent to a cloud service."),
     (r"The file was (changed|moved).*", "file_changed", None),
     (r"\[Errno 28\].*|No space left.*", "disk", "The disk is full."),
     (

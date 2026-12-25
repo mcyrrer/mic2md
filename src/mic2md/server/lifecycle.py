@@ -26,9 +26,21 @@ class Lifecycle:
     def __init__(self) -> None:
         self.stopping = False
         self.impatient = False
+        self._start_hooks: list[Callable[[], None]] = []
         self._hooks: list[Hook] = []
         self._essential: list[Hook] = []
         self._streams_end = asyncio.Event()
+
+    def on_start(self, hook: Callable[[], None]) -> None:
+        """Run ``hook`` when the server starts, e.g. to start a thread. It must be quick."""
+        self._start_hooks.append(hook)
+
+    def start(self) -> None:
+        for hook in self._start_hooks:
+            try:
+                hook()
+            except Exception:  # the server works without it
+                log.exception("Starting: a step failed")
 
     def on_stop(self, hook: Hook, *, essential: bool = False) -> None:
         """Run ``hook`` when the server stops. It runs in the event loop, so slow work belongs in a
@@ -107,6 +119,11 @@ class Server(uvicorn.Server):
         # uvicorn raises every signal again at the end; a second KeyboardInterrupt would come in
         # the middle of handling the first and print a traceback.
         del self._captured_signals[1:]
+
+    async def startup(self, sockets=None) -> None:
+        await super().startup(sockets)
+        if self.started:
+            self.lifecycle.start()
 
     async def shutdown(self, sockets=None) -> None:
         await self.lifecycle.stop(impatient=lambda: self.force_exit)

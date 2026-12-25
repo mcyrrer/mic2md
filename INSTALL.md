@@ -166,6 +166,6 @@ Transcription runs on the CPU unless you build `pywhispercpp` with CUDA yourself
 
 ```bash
 uv tool uninstall mic2md
-rm -rf ~/.cache/mic2md          # downloaded Whisper models
+rm -rf ~/.cache/mic2md          # downloaded Whisper models and the search index
 # Your transcripts in ~/Documents/mic2md are left untouched.
 ```

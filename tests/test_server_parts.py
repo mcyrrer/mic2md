@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from mic2md import cli, engine, index, llm
+from mic2md import actions, cli, engine, index, llm
 from mic2md.pipeline import LlmConfig
 from mic2md.server import inputs, recordings
 from mic2md.server.cloud import CloudGuard, Refused
@@ -171,6 +171,12 @@ def test_public_text():
         ("The model sent no text for 60 minutes.", "llm_timeout", "60 minutes"),
         ("Ollama returned HTTP 500: words", "llm_failed", "HTTP 500."),
         ("Ollama request failed: words", "llm_failed", "The LLM failed"),
+        ("The text is too long for the model.", "llm_text_too_long", "too long"),
+        ("claude -p failed: The text is too long for the model", "llm_text_too_long", "too long"),
+        ("The text is too long to summarize with this model.", "llm_text_too_long", "too long"),
+        ("The model returned no usable tags.", "llm_bad_answer", "could not be used"),
+        ("claude -p returned an empty response.", "llm_bad_answer", "could not be used"),
+        ("The session is sensitive, and words", "cloud_consent_required", "sensitive"),
         ("something new with words", "llm_failed", "The LLM failed"),
         ("[Errno 28] No space left on device: '/words'", "disk", "full"),
     ],
@@ -179,6 +185,21 @@ def test_llm_problems_have_a_code_and_never_the_text(message, code, kept):
     problem = llm_problem(message)
     assert problem.code == code and kept in problem.message
     assert "words" not in problem.message and "pw" not in problem.message
+
+
+def test_messages_of_the_steps_for_long_texts_and_actions_are_known():
+    """Raised for real, so that a new wording there is noticed here."""
+    with pytest.raises(llm.LLMError) as e:
+        actions.parse_answer("words")
+    assert llm_problem(str(e.value)).code == "llm_bad_answer"
+    with pytest.raises(llm.LLMError) as e:
+        actions.parse_answer('{"actions": [{"text": ""}], "decisions": []}')
+    assert llm_problem(str(e.value)).code == "llm_bad_answer"
+    assert llm_problem(str(llm.TooLong())).code == "llm_text_too_long"
+    calls = llm.Calls("m", "http://localhost:1", None, 1, llm.CLAUDE, None, None)
+    with pytest.raises(llm.LLMError) as e:
+        calls.part_size([{"role": "user", "content": "word " * 200_000}], "word " * 99_000, 0)
+    assert llm_problem(str(e.value)).code == "llm_no_room"
 
 
 @pytest.mark.parametrize("terminal", [True, False])

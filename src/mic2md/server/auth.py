@@ -21,12 +21,14 @@ from mic2md.server.schemas import LoginCode
 
 COOKIE = "mic2md_session"
 WRITE_HEADER = "x-mic2md"
+CSP = "Content-Security-Policy"
+OWN_CSP = "mic2md.csp"  # in the scope: a stricter policy for this one answer
 BY_COOKIE = "mic2md.by_cookie"  # in the scope of an allowed request under /api
 CODE_TTL_S = 60.0
 PRINTED_CODE_TTL_S = 300.0  # for a link that a person copies
 _READ_METHODS = {"GET", "HEAD", "OPTIONS"}
 _HEADERS = {
-    "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; "
+    CSP: "default-src 'none'; script-src 'self'; style-src 'self'; "
     "font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; "
     "form-action 'self'; frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff",
@@ -152,6 +154,7 @@ class AccessMiddleware:
                 headers = MutableHeaders(scope=message)
                 for name, value in _HEADERS.items():
                     headers[name] = value
+                headers[CSP] = scope.get(OWN_CSP, _HEADERS[CSP])
                 # Static files are checked with the server, so an upgrade shows at once.
                 headers["Cache-Control"] = "no-store" if no_store else "no-cache"
             await send(message)

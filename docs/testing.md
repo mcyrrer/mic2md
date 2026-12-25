@@ -30,6 +30,10 @@ No microphone, downloaded Whisper model, or running Ollama instance is required.
   that fails or comes back.
 - **`test_pipeline.py`** — the whole LLM chain on real files with only `llm.chat` faked: failures,
   consent, cancelling, and files that are edited or deleted while the model works.
+- **`test_longtext.py`** — texts longer than the model's window, against a fake Ollama that cuts off what
+  doesn't fit like the real one, old and new versions.
+- **`test_actions.py`**, **`test_server_actions.py`** — the list of actions: random edits as in Obsidian
+  between re-runs, damaged blocks, hostile text, deadlines, and the API.
 - **`test_locks.py`** — file locks between threads and between two real processes.
 - **`test_writer.py`** — `SessionWriter` incremental append/finalize, `parse_document`,
   summary-block insertion/extraction, tag formatting/parsing — all against real temp files
@@ -52,6 +56,12 @@ No microphone, downloaded Whisper model, or running Ollama instance is required.
   events, consent, failures, the job queue, a full disk, model downloads from a local server, and signals to a
   real process. **`test_server_parts.py`** — the event feed,
   consent and error texts on their own.
+- **`test_search.py`** — the search index and `GET /api/search`: Swedish letters, hostile queries, hits,
+  files changed by others, damaged, locked and unusable databases, building in the background, and
+  what is left of deleted sessions. A fixture stops the threads.
+- **`test_import_export.py`** — import, size limits and the three export formats. Word files are read back
+  with python-docx, and their relationships and numbering are checked in the XML. Both files have
+  time limits for hostile text of 2 MB; most of the time goes there.
 - **`test_server.py`**, **`test_server_process.py`**, **`test_settings.py`** — the web server through FastAPI's `TestClient`
   (access rules, hostile files and Markdown), the key file, and one test that starts the real command
   and talks to it over a socket.

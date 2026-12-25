@@ -48,6 +48,7 @@ from mic2md.writer import (
     split_front_matter,
     user_tags,
 )
+from mic2md.yaml_values import read_values
 
 # The UI goes to stderr so stdout can be piped (e.g. `mic2md | pbcopy`).
 console = Console(stderr=True)
@@ -516,6 +517,7 @@ class LineStreamer:
 STEP_TASKS = {
     "polish": ("polishing", "keeping raw transcript"),
     "tags": ("tagging", "no tags added"),
+    "actions": ("collecting decisions and actions", "no list added"),
     "summary": ("summarizing", "file left unchanged"),
 }
 
@@ -542,7 +544,7 @@ class StepPrinter:
             return
         task, fallback = STEP_TASKS[event.step]
         title = f"{task.capitalize()} with {self.label}"
-        quiet = event.step == "tags"
+        quiet = event.step in ("tags", "actions")  # nothing to read while it works
         if event.kind == "started":
             self._start(task, title, quiet)
         elif event.kind == "token":
@@ -583,6 +585,9 @@ class StepPrinter:
             _say(f"[yellow]⚠ {task.capitalize()} cancelled, {fallback}.[/]")
         elif event.step == "tags":
             _say(f"[dim]Tags:[/] {escape(event.text)}", highlight=False)
+        elif event.step == "actions":
+            found, _, decided = event.text.partition(", ")
+            _say(f"[dim]Actions:[/] {found} [dim]· Decisions:[/] {decided}", highlight=False)
         elif _screen is not None:
             _screen.end_step(progress, title, quiet)
         else:
@@ -1305,7 +1310,9 @@ def _record(
             keep_original=opts.keep_raw,
         )
         if result and result.failed and not tag:
-            pipeline.mark_failed(writer.path, ["tags", "summary"])  # the caller's, now skipped
+            pipeline.mark_failed(
+                writer.path, ["tags", "actions", "summary"]
+            )  # the caller's, now skipped
     if result and result.done:
         _say_index(result.index, result.index_error)
     else:
@@ -1481,7 +1488,15 @@ def _import_text(
     """Save a text from elsewhere as a session. Front matter it already has is kept and gives the
     defaults; the options (``--type``, ``--lang``, ``--sensitive``, ``--tags``) come first."""
     meta, body = split_front_matter(text)
-    default_when = _parse_when(meta.get("date", "")) or default_when
+    meta = read_values(meta)
+    if date := meta.get("date"):
+        if from_text := _parse_when(date):
+            default_when = from_text
+        else:
+            console.print(
+                "[yellow]⚠ Can't read the date in the front matter;[/] "
+                f"using {default_when:%Y-%m-%d %H:%M}."
+            )
     default_lang = lang.value if lang else meta.get("language", "en")
     if default_lang not in Lang.__members__:
         default_lang = "en"
@@ -1631,7 +1646,7 @@ def summarize(
     sensitive: SensitiveOpt = False,
     allow_cloud: AllowCloudOpt = False,
 ) -> None:
-    """Add a summary (for meetings: decisions and action items) to the top of a session file.
+    """Add a summary, and a list of actions and decisions, to the top of a session file.
 
     Without FILE it records a meeting first (like plain `mic2md`), polishes it and then
     summarizes it. Recording options such as -m, -d or --no-calendar go before the command:
@@ -1640,7 +1655,8 @@ def summarize(
     The summary follows the session's type (front matter `type:`): meeting notes for meetings,
     key ideas and next steps for thoughts. --type picks the type of a new recording or import.
 
-    Running it again replaces the previous summary. A file from outside the output folder is
+    Running it again replaces the previous summary. In the list of actions, what you ticked off,
+    edited or added stays. A file from outside the output folder is
     copied into transcripts/<type>/YYYY-MM/ first, with front matter you are asked for; the
     original is left untouched.
     """
@@ -1689,7 +1705,7 @@ def _summarize(
     allow_cloud: bool = False,
     tags: str = "",
 ) -> str:
-    """The body of `summarize`; returns the summary that was inserted."""
+    """The body of `summarize`; returns the summary, and the decisions and actions after it."""
     imported = False
     if file is not None:
         _refuse_original(file)
@@ -1727,7 +1743,7 @@ def _summarize(
             file,
             output_dir,
             cfg,
-            ["summary", "tags"],
+            ["tags", "actions", "summary"],
             terms=terms,
             language=lang.value if lang else None,
             allow_cloud=allowed,
@@ -1739,7 +1755,7 @@ def _summarize(
         raise typer.Exit(1)
     _say_index(result.index, result.index_error)
     _say(f"[green]✔ Updated[/] {file}", soft_wrap=True)
-    return result.summary
+    return "\n\n".join(part for part in (result.summary, result.actions) if part)
 
 
 @app.command()
@@ -1886,7 +1902,11 @@ def reindex(
         ),
     ] = DEFAULT_OUTPUT_DIR,
 ) -> None:
-    """Rebuild index.md, moving sessions saved by older versions into transcripts/meeting/."""
+    """Rebuild index.md, moving sessions saved by older versions into transcripts/meeting/.
+
+    Also deletes the search index of `mic2md web`; the next search builds a new one."""
+    from mic2md import search
+
     output_dir = _inherit(ctx, "output_dir", output_dir).expanduser()
     if not output_dir.is_dir():
         console.print(f"[red]No such folder:[/] {output_dir}")
@@ -1894,6 +1914,12 @@ def reindex(
     for path in index.migrate_flat(output_dir):
         console.print(f"[dim]Moved to {path}[/]", highlight=False, soft_wrap=True)
     console.print(f"[green]✔ Updated[/] {index.update(output_dir)}", soft_wrap=True)
+    try:
+        if search.clear(output_dir):
+            console.print("[green]✔ Cleared[/] the search index")
+    except OSError as e:
+        reason = escape(e.strerror or str(e))
+        console.print(f"[yellow]⚠ Could not clear the search index:[/] {reason}", soft_wrap=True)
 
 
 def _web_config(ctx: typer.Context, keep_raw: bool) -> RecordingConfig:

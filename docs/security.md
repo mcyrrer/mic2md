@@ -40,7 +40,7 @@ anything else sees it (`auth.AccessMiddleware`):
   says when the microphone goes on and off, and every page has a dot first in its title meanwhile.
 - **Cloud**: the server decides, not the page (`server/cloud.py`). A request says what the user was
   shown, and is refused if that is no longer true; a sensitive session also needs `allow_cloud`. It
-  is checked again just before each step sends its text: if the backend, model or address is another one
+  is checked again just before each step, and each part of a long text, is sent: if the backend, model or address is another one
   than the user accepted, or Ollama doesn't say where the model runs, nothing is sent. `allow_cloud`
   doesn't cover a cloud that shows up after a start when the text was to stay here. What remains is the
   moment between the check and the call: an Ollama that starts to pass the model on just then isn't
@@ -51,6 +51,15 @@ anything else sees it (`auth.AccessMiddleware`):
   output of a model (`errors.public_text`). Details of a failed `claude` or `copilot` are only shown by
   the commands in the terminal. If the disk was full when the server stops, the lines that are not in
   the file are printed, but only to a terminal; otherwise only how many they are.
+- **Size**: a request body is counted while it arrives and refused above 1 MB (2 MB for an import), after
+  the key has been checked and before anything reads it.
+- **Exports** (`GET …/export`) go through the same checks as all of `/api`. The page to print has a policy
+  of its own that allows nothing but its style sheet, by hash. A Word file is built from the parsed
+  Markdown, not from HTML: the only things in it that point elsewhere are `http`, `https` and `mailto`
+  links, which load nothing until someone clicks. An exported file is an ordinary file in your
+  downloads folder, also from a sensitive session; only its name is neutral.
+- **Imports** can't add front matter through a title, name or file name, and can't remove the mark
+  `sensitive` that the text already has.
 - **Leaks**: no access log (addresses hold codes and search text), no FastAPI telemetry, `no-store`
   on API answers, and errors never repeat what was sent.
 
@@ -67,6 +76,27 @@ Limits:
 - Another program can use up the connections: ones that send nothing are never closed. The server
   raises its limit to 4096 open files, then lets new connections wait, and works again when others
   close. The log gets one line a minute.
+
+## The search index
+
+`GET /api/search` keeps the text of every session, sensitive ones included, in an SQLite database in
+`~/.cache/mic2md/search/` (`$MIC2MD_CACHE_DIR/search`, `$XDG_CACHE_HOME/mic2md/search`). It is a copy of
+what the session files say, as plain text, so protect the disk and backups the same way.
+
+- The folder is 0700 and the files 0600; looser modes are set back. A folder that is a link or belongs to
+  someone else isn't used. Never inside the output folder, which may be synced or shared.
+- If the database can't be used, the index is kept in memory while the server runs.
+- Text of a deleted or changed session is overwritten in the database at the next search, at the
+  server's next start, or when the app itself deletes the session. SQLite can then still have a few
+  single words of it, without context. So after a deletion, or when a session is marked sensitive, the
+  server also makes a new database without them, some seconds later; for 2000 sessions that takes about 3
+  seconds. If the server is stopped before that, or another program uses the database, it is done later.
+  A session that is only edited can leave a few of its old words until the next time that happens.
+- After deleting files by hand when the server isn't running, run `mic2md reindex`: it deletes the
+  database. A deleted file's blocks can stay on the disk, as with any file.
+- What you search for isn't saved or logged.
+- Hits never show text from a sensitive session.
+- Remove the folder to get rid of indexes for output folders you no longer have.
 
 ## Data sensitivity
 

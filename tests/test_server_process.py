@@ -27,6 +27,12 @@ from mic2md.server.lifecycle import Lifecycle
 KEY = "0123456789abcdef" * 4
 
 
+@pytest.fixture(autouse=True)
+def cache(tmp_path_factory, monkeypatch):
+    """The search index, which the server builds when it starts."""
+    monkeypatch.setenv("MIC2MD_CACHE_DIR", str(tmp_path_factory.mktemp("cache")))
+
+
 @contextlib.contextmanager
 def _serve(tmp_path, key=KEY, prepare=lambda app: None):
     """A server in a thread, on a free port."""
@@ -288,6 +294,39 @@ def test_ctrl_c_with_an_open_stream_is_quick_and_quiet(tmp_path, signals, hook_s
         process.kill()
     assert time.monotonic() - began < 2.5
     assert (stdout, stderr, process.returncode) == (out, "", 0)
+
+
+def test_ctrl_c_during_the_search_index_build(tmp_path):
+    folder = tmp_path / "transcripts" / "meeting" / "2026-01"
+    folder.mkdir(parents=True)
+    text = "[00:00:01] budget och annat\n" * 3000
+    for n in range(600):
+        (folder / f"2026-01-01T10-{n // 60:02d}-{n % 60:02d}.md").write_text(text)
+    process = subprocess.Popen(
+        [sys.executable, "-c", _STREAMING, KEY, "0"],
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        port = int(process.stdout.readline())
+        with httpx.Client(headers={"Authorization": f"Bearer {KEY}"}, trust_env=False) as client:
+            until = time.monotonic() + 20
+            done = 0
+            while not done and time.monotonic() < until:
+                time.sleep(0.05)
+                r = client.get(f"http://127.0.0.1:{port}/api/search?q=budget", timeout=20)
+                indexing = r.json()["indexing"]
+                done = indexing["done"] if indexing else 600
+        began = time.monotonic()
+        process.send_signal(signal.SIGINT)
+        stdout, stderr = process.communicate(timeout=10)
+    finally:
+        process.kill()
+    assert time.monotonic() - began < 2.5
+    assert (stdout, stderr, process.returncode) == ("saved\nstopped\n", "", 0)
+    assert 0 < done < 600  # else it wasn't during the build
 
 
 # --- many connections ---

@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
 from mic2md.writer import DEFAULT_TYPE, MAX_NOTE_CHARS, MAX_TAGS, SessionType
 
 StepName = Literal["polish", "tags", "actions", "summary"]
+Name = Annotated[str, Field(max_length=200)]
 
 
 class ErrorDetail(BaseModel):
@@ -195,7 +196,6 @@ class Request(BaseModel):
 
 
 Language = Literal["en", "sv"]
-Name = Annotated[str, StringConstraints(max_length=200)]
 
 
 class NewRecording(Request):
@@ -218,7 +218,7 @@ class NewNote(Request):
 
 
 class NewJob(Request):
-    steps: Annotated[list[Literal["polish", "tags", "summary"]], Field(min_length=1, max_length=4)]
+    steps: Annotated[list[StepName], Field(min_length=1, max_length=4)]
     allow_cloud: StrictBool = False
     cloud_shown: StrictBool
 
@@ -260,3 +260,87 @@ class Calendar(BaseModel):
 
 class Settings(BaseModel):
     ui_language: Literal["sv", "en"] | None
+
+
+class SearchHit(BaseModel):
+    at: int | None
+    field: Literal["title", "participants", "summary", "actions", "notes", "body", "original"]
+    before: str
+    match: str
+    after: str
+
+
+class SearchItem(BaseModel):
+    session: SessionItem
+    hits: list[SearchHit]
+
+
+class Indexing(BaseModel):
+    done: int
+    total: int
+
+
+class SearchResult(BaseModel):
+    total: int
+    items: list[SearchItem]
+    # Set while the index is being built: sessions are still missing from the answer.
+    indexing: Indexing | None
+
+
+class ImportRequest(BaseModel):
+    """Everything but the text may be left out or empty."""
+
+    # The size of the body is limited to less. With a limit here, too, pydantic refuses text that
+    # isn't valid Unicode (half a surrogate pair), which can't be saved.
+    text: Annotated[str, Field(max_length=4_000_000)]
+    title: Annotated[str, Field(max_length=200)] = ""
+    started: Annotated[str, Field(max_length=40)] = ""
+    language: Annotated[str, Field(max_length=10)] = ""
+    type: SessionType | Literal[""] = ""
+    participants: Annotated[list[Name], Field(max_length=200)] = []
+    tags: Annotated[list[Name], Field(max_length=50)] = []
+    sensitive: bool = False
+    source_name: Annotated[str, Field(max_length=1000)] = ""
+
+
+class ActionChange(Request):
+    """What to change; ``null`` or left out means no change."""
+
+    revision: Annotated[str, Field(max_length=100)]
+    done: StrictBool | None = None
+    text: Annotated[str, Field(max_length=500)] | None = None
+    owner: Annotated[str, Field(max_length=100)] | None = None
+    owner_confirmed: StrictBool | None = None
+    due: Annotated[str, Field(max_length=100)] | None = None
+
+
+class ActionChanged(BaseModel):
+    revision: str
+    action: Action
+
+
+class ActionCounts(BaseModel):
+    open: int
+    done: int
+    unconfirmed: int
+    decisions: int
+
+
+class ActionItem(BaseModel):
+    session: SessionItem
+    revision: str
+    action: Action
+
+
+class ActionList(BaseModel):
+    counts: ActionCounts
+    items: list[ActionItem]
+
+
+class DecisionItem(BaseModel):
+    session: SessionItem
+    decision: Decision
+
+
+class DecisionList(BaseModel):
+    items: list[DecisionItem]

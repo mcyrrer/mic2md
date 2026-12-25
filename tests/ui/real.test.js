@@ -102,6 +102,7 @@ test("from the form to the session page", async (page, server) => {
   await see(page, "#view h1", "Budget Q4");
   await eventually(() => assert.match(page.url(), /#mote-\d{4}/));
   await see(page, "#panel", "The summary.");
+  await see(page, "#panel", /Call Bo[^]*Anna \(not confirmed\)/);
   await page.click("#tab-original");
   await see(page, "#panel", "And the last words.");
   await page.click("#tab-anteckningar");
@@ -262,7 +263,7 @@ test("Ctrl+C in the terminal saves the recording first", async (page, server) =>
   assert.deepEqual(more, []);
   assert.match(text, /A whole sentence\.[^]*Half a sentence/);
   assert.match(text, /^duration: /m);
-  assert.match(text, /^failed: polish, tags, summary$/m);
+  assert.match(text, /^failed: polish, tags, actions, summary$/m);
   assert.ok(server.stderr.includes("Saving the recording"), server.stderr);
   assert.ok(server.stderr.includes(`Saved as ${name.replace(".md", "")}`), server.stderr);
   assert.ok(!server.stderr.includes("Traceback"), server.stderr);

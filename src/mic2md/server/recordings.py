@@ -22,6 +22,7 @@ from mic2md.server.downloads import FAILED as DOWNLOAD_FAILED
 from mic2md.server.downloads import Downloads
 from mic2md.server.errors import ApiError, public_text
 from mic2md.server.feed import Feed, parse_id
+from mic2md.server.importing import one_line, people
 from mic2md.server.jobs import JobManager
 from mic2md.server.lifecycle import Lifecycle
 from mic2md.server.schemas import (
@@ -42,7 +43,7 @@ from mic2md.server.schemas import (
 )
 from mic2md.writer import SessionType, SessionWriter, merge_tags
 
-LLM_STEPS = ("polish", "tags", "summary")
+LLM_STEPS = ("polish", "tags", "actions", "summary")
 ORDER: tuple[RecordingState, ...] = get_args(RecordingState)
 ACTIVE = {"loading", "recording", "finishing"}
 # Fixed texts: the engine's own can hold paths.
@@ -229,8 +230,7 @@ class RecordingManager:
         raise ApiError(422, "invalid", "device: There is no such microphone any more.")
 
     def _prepare(self, body: NewRecording, device: int | None) -> tuple[Recording, RecordingConfig]:
-        title = " ".join(body.title.split())
-        names = [n for name in body.participants if (n := " ".join(name.split()))]
+        title, names = one_line(body.title), people(body.participants)
         tags = merge_tags(body.tags, [])
         meeting = body.type is SessionType.meeting
         config = replace(

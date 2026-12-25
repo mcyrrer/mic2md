@@ -43,13 +43,19 @@ def session_type(meta: dict[str, str]) -> SessionType:
 
 
 def atomic_write(
-    path: Path, content: str | bytes, *, sync: bool = False, mode: int | None = None
+    path: Path,
+    content: str | bytes,
+    *,
+    sync: bool = False,
+    mode: int | None = None,
+    new: bool = False,
 ) -> None:
     """Replace ``path`` in one step, through a temp file beside it that a failure removes.
 
     A new file is only readable by the user (0600) unless ``mode`` says otherwise; an existing one
     keeps its mode. ``sync`` waits until the content is on the disk, for text that something else
-    is about to replace.
+    is about to replace. With ``new`` a file that already has the name is left alone:
+    FileExistsError.
     """
     data = content.encode("utf-8") if isinstance(content, str) else content
     with contextlib.suppress(FileNotFoundError):
@@ -65,7 +71,10 @@ def atomic_write(
         if mode is not None:
             with contextlib.suppress(OSError):  # then it stays 0600
                 tmp.chmod(mode)
-        tmp.replace(path)
+        if new:
+            _move_to_new(tmp, path)
+        else:
+            tmp.replace(path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -79,10 +88,27 @@ def atomic_write(
                 os.close(folder)
 
 
+def _move_to_new(tmp: Path, path: Path) -> None:
+    """Rename, but never over another file, also not one that got the name just now."""
+    try:
+        os.link(tmp, path)
+    except FileExistsError:
+        raise
+    except OSError:  # a file system without hard links: take the name with an empty file
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        try:
+            tmp.replace(path)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+    else:
+        tmp.unlink()
+
+
 # Control characters but for \n and \t: they can hide text, and move or reprogram a terminal.
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 # Invisible characters (Unicode's category Cf), such as a byte order mark or a zero-width space.
-_INVISIBLE = re.compile(
+INVISIBLE = re.compile(
     "[\u00ad\u0600-\u0605\u061c\u06dd\u070f\u08e2\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff"
     "\ufff9-\ufffb\U000110bd\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0001-\U000e007f]"
 )
@@ -105,7 +131,7 @@ _SENSITIVE = re.compile(r"[\s\-\"'{?]*sensitive\b[\s\"']*(.*)\Z", re.I | re.S)
 
 def _sensitive_value(line: str) -> str | None:
     """What a line (or key) that starts with the word sensitive says after it; else None."""
-    m = _SENSITIVE.match(_INVISIBLE.sub("", line))
+    m = _SENSITIVE.match(INVISIBLE.sub("", line))
     return m[1].strip().lstrip(":\uff1a=").strip().strip("\"'") if m else None
 
 
@@ -138,6 +164,15 @@ SUMMARY_CLOSE = "<!-- /mic2md:summary -->"
 _SUMMARY_OPEN = re.compile(r"<!-- (?:mic2md|voice2text):summary -->")
 _SUMMARY_CLOSE = re.compile(r"<!-- /(?:mic2md|voice2text):summary -->")
 _SUMMARY_TAIL = re.compile(r"\s*(?:---\s*)?")
+ACTIONS_OPEN = "<!-- mic2md:actions -->"
+ACTIONS_CLOSE = "<!-- /mic2md:actions -->"
+_ACTIONS_MARK = re.compile(r"<!--[ \t]*(/?)mic2md:actions[ \t]*-->")
+# A line that belongs to the actions block, for a block that has lost one of its markers.
+_ACTIONS_LINE = re.compile(
+    r"\s*\Z|(?: {2,}|\t)\S|\s*(?:[-*+]|\d{1,9}[.)])\s|<!-- mic2md:suggested\b"
+    r"|#{1,6}\s+(?:actions?|decisions?|åtgärder|beslut)\s*\Z",
+    re.I,
+)
 # Only as write_final and SessionWriter write it: "# Transcript plan" may be the LLM's own title.
 _TRANSCRIPT_HEADING = re.compile(r"\A\s*# Transcript (?:\d{4}-\d\d-\d\d(?: \d\d:\d\d)?)?[ \t]*\n")
 NOTES_OPEN = "<!-- mic2md:notes -->"
@@ -285,7 +320,7 @@ def _read_head(lines: Iterable[str]) -> tuple[list[str], int | None, bool]:
     opened: int | None = None
     for line in lines:
         head.append(line)
-        visible = _INVISIBLE.sub("", line)
+        visible = INVISIBLE.sub("", line)
         if _FENCE.fullmatch(visible):
             if opened is not None:
                 return head, opened, True
@@ -304,7 +339,7 @@ def split_front_matter(text: str) -> tuple[dict[str, str], str]:
     head, opened, closed = _read_head(io.StringIO(text, newline="\n"))
     if opened is None:
         # Something like " ---", "----" or "--- x".
-        dashes = head and _INVISIBLE.sub("", head[-1]).lstrip().startswith("---")
+        dashes = head and INVISIBLE.sub("", head[-1]).lstrip().startswith("---")
         return ({"sensitive": "true"} if dashes else {}), text
     if closed:
         meta = _parse_block("".join(head[opened + 1 : -1]))
@@ -328,7 +363,7 @@ def _parse_block(block: str) -> dict[str, str] | None:
     last = ""
     for line in lines:
         key, sep, value = (part.strip() for part in line.partition(":"))
-        key = _INVISIBLE.sub("", key).strip()
+        key = INVISIBLE.sub("", key).strip()
         if (mark := _sensitive_value(line)) is not None:
             # With duplicates, one that says yes wins.
             if not is_sensitive(meta):
@@ -356,7 +391,7 @@ def _set_line(head: str, key: str, value: str) -> str:
     """Front matter, with its dashes, with another value for ``key``. The rest of it stays as
     someone wrote it, also what this program can't read."""
     lines = head.splitlines(keepends=True)
-    end = max(i for i, line in enumerate(lines) if _FENCE.fullmatch(_INVISIBLE.sub("", line)))
+    end = max(i for i, line in enumerate(lines) if _FENCE.fullmatch(INVISIBLE.sub("", line)))
     new = f"{key}: {value}" + ("\r\n" if "\r\n" in head else "\n")
     old = [i for i, line in enumerate(lines[:end]) if re.match(rf"{key}[ \t]*:", line)]
     if old:
@@ -418,6 +453,87 @@ def _find_notes(text: str) -> tuple[int, str, int] | None:
     return len(text[:start].rstrip()), contents, _SPACE.match(text, end).end()
 
 
+def find_actions(text: str) -> list[tuple[int, int, int, int]]:
+    """Every actions block: where it starts, its contents start and end, and where it ends, with the
+    ``---`` that follows. Normally there is one.
+
+    If an edit removed one of the markers, the block is the lines around the other one that look
+    like its contents."""
+    found: list[tuple[int, int, int, int]] = []
+    opened: re.Match | None = None
+
+    def add(start: int, inner: int, inner_end: int, end: int) -> None:
+        found.append((start, inner, inner_end, _SUMMARY_TAIL.match(text, end).end()))
+
+    def close_early(limit: int) -> None:
+        end = opened.end()
+        while end < limit:
+            line_end = text.find("\n", end, limit) + 1 or limit
+            if end > opened.end() and not _ACTIONS_LINE.match(text[end:line_end]):
+                break
+            end = line_end
+        add(opened.start(), opened.end(), end, end)
+
+    for m in _ACTIONS_MARK.finditer(text):
+        if not m[1]:
+            if opened:
+                close_early(m.start())
+            opened = m
+        elif opened:
+            add(opened.start(), opened.end(), m.start(), m.end())
+            opened = None
+        else:
+            start, limit = m.start(), found[-1][3] if found else 0
+            while start > limit:
+                line = max(text.rfind("\n", limit, start - 1) + 1, limit)
+                if not _ACTIONS_LINE.match(text[line:start]):
+                    break
+                start = line
+            add(start, start, m.start(), m.end())
+    if opened:
+        close_early(len(text))
+    return found
+
+
+def _drop_actions(body: str) -> str:
+    parts, at = [], 0
+    for start, _, _, end in find_actions(body):
+        parts.append(body[at:start])
+        at = end
+    return "".join([*parts, body[at:]])
+
+
+def extract_actions(text: str) -> str | None:
+    """The contents of the actions block, as they are; None without one."""
+    body = split_front_matter(text)[1]
+    found = [body[start:end].strip("\n") for _, start, end, _ in find_actions(body)]
+    return "\n\n".join(found) if found else None
+
+
+def without_actions(text: str) -> str:
+    """The whole file but for the actions block, to see whether anything else in it changed."""
+    body = split_front_matter(text)[1]
+    return text[: len(text) - len(body)] + _drop_actions(body)
+
+
+def _actions_block(contents: str) -> str:
+    return f"{ACTIONS_OPEN}\n{contents}\n{ACTIONS_CLOSE}\n\n---\n\n"
+
+
+def insert_actions(path: Path, meta: dict[str, str], text: str, contents: str) -> None:
+    """Put the actions block where it was, else after the summary; keep the rest verbatim.
+    Without ``contents`` the block is removed."""
+    body = split_front_matter(text)[1].lstrip()
+    if found := find_actions(body):
+        start = found[0][0]
+    else:
+        summary = _find_summary(body)
+        start = summary[2] if summary else 0
+    block = _actions_block(contents) if contents else ""
+    content = body[:start] + block + _drop_actions(body[start:]).lstrip("\n")
+    atomic_write(path, render_front_matter(meta) + "\n" + content)
+
+
 def _find_raw_section(text: str, start: int = 0) -> tuple[int, str, int] | None:
     if not (block := _find_block(text, _RAW_SECTION_OPEN, _RAW_SECTION_CLOSE, start)):
         return None
@@ -436,7 +552,7 @@ def _drop_raw_notes(text: str) -> str:
 
 def extract_notes(text: str) -> list[str]:
     """Typed notes as ``[HH:MM:SS] text`` lines, from a notes block or raw ``NOTE:`` lines."""
-    text = split_front_matter(text)[1]
+    text = _drop_actions(split_front_matter(text)[1])
     if found := _find_notes(text):
         return [
             f"[{t}] {note}" if t else note
@@ -447,9 +563,9 @@ def extract_notes(text: str) -> list[str]:
 
 
 def _strip_blocks(text: str) -> tuple[dict[str, str], str]:
-    """(front matter, body without the summary block and typed notes)."""
+    """(front matter, body without the summary and actions blocks and typed notes)."""
     meta, body = split_front_matter(text)
-    body = _drop_summary(body)
+    body = _drop_actions(_drop_summary(body))
     if notes := _find_notes(body):
         body = body[: notes[0]] + "\n" + body[notes[2] :]
     return meta, _drop_raw_notes(body)
@@ -459,7 +575,7 @@ def parse_document(text: str) -> tuple[dict[str, str], str]:
     """Split a session file into (front matter, transcript).
 
     The transcript is the raw text when the file still has it, otherwise the polished body.
-    A summary block added by ``summarize`` and typed notes are never part of it.
+    The summary and actions blocks added by ``summarize`` and typed notes are never part of it.
     """
     meta, body = _strip_blocks(text)
     if raw := _find_raw_section(body):
@@ -843,9 +959,19 @@ def import_document(output_dir: Path, started: datetime, meta: dict[str, str], b
     If a session (or the original left by a deleted one) already uses that second, the next
     free second is taken so the file name keeps the session pattern (and shows up in the index).
     """
+    content = render_front_matter(meta) + "\n" + body.strip() + "\n"
     path = free_session_path(output_dir, started, _file_title(meta), session_type(meta))
+    new_folder = not path.parent.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write(path, render_front_matter(meta) + "\n" + body.strip() + "\n")
+    try:
+        atomic_write(path, content, sync=True, new=True)
+    except FileExistsError:  # a recording or another import took the name just now
+        return import_document(output_dir, started, meta, body)
+    except BaseException:
+        if new_folder:
+            with contextlib.suppress(OSError):  # e.g. not empty after all
+                path.parent.rmdir()
+        raise
     return path
 
 
@@ -874,10 +1000,14 @@ def write_final(
     polished: str | None,
     summary: str | None = None,
     notes: list[str] | None = None,
+    actions: str | None = None,
 ) -> None:
+    """``actions`` is the contents of the actions block, which is only carried over."""
     content = render_front_matter(meta) + "\n"
     if summary:
         content += f"{SUMMARY_OPEN}\n{safe_markdown(summary).strip()}\n{SUMMARY_CLOSE}\n\n---\n\n"
+    if actions:
+        content += _actions_block(actions)
     if polished:
         content += safe_markdown(polished).strip() + "\n"
     else:

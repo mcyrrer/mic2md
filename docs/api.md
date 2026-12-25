@@ -2,7 +2,8 @@
 
 `mic2md web` serves a JSON API and the web UI on `http://127.0.0.1:8765` (`--port` changes the
 port). Only programs on this computer can reach it. The exact schemas are in
-`/api/openapi.json`; this page covers what exists today: reading, recording and running the LLM steps.
+`/api/openapi.json`; this page covers what exists today: reading, searching, recording, running the
+LLM steps, importing, exporting and changing actions.
 
 ## Access
 
@@ -56,9 +57,12 @@ Refused with 403, also with a valid key:
 | `not_recording` | 409 | There is nothing to stop or to add a note to |
 | `cloud_changed` | 409 | `cloud_shown` is not what is true now. Read `GET /api/status` again |
 | `cloud_consent_required` | 409 | The session is sensitive and its text would leave the computer, or that can't be checked |
-| `conflict` | 409 | The session is being recorded or processed, or the server is stopping |
+| `conflict` | 409 | The session is being recorded, processed or written, changed since you read it, or isn't UTF-8; or the server is stopping |
 | `method_not_allowed` | 405 | The address exists but doesn't support the method |
-| `invalid` | 422 | A parameter is wrong; the message says which |
+| `too_large` | 413 | The body is over 1 MB, or 2 MB for an import |
+| `invalid` | 422 | A parameter or field is wrong; the message says which |
+| `invalid_date` | 422 | An import: the date in the text's front matter can't be read, and `started` is empty |
+| `busy` | 503 | Three searches are already running, or another program keeps the search index. Try again in a moment |
 | `internal` | 500 | E.g. a session file that can't be read |
 
 ## Calls
@@ -82,7 +86,7 @@ Newest first: `{"total": 2, "items": [...]}`. `total` counts everything that mat
 | `limit`, `offset` | Default 50 and 0; `limit` is at most 500 |
 
 Each item: `id`, `title`, `type`, `started`, `duration`, `language`, `participants`, `tags`,
-`sensitive`, `polished`, `has_summary`, `failed_steps`, `open_actions` (always 0 so far) and `duplicate` (another file has the same id, so
+`sensitive`, `polished`, `has_summary`, `failed_steps`, `open_actions` (how many aren't done) and `duplicate` (another file has the same id, so
 neither can be opened until one is renamed).
 
 **Sensitive sessions** have an empty `title`, no `tags` and no `participants` in the list, and can't be
@@ -102,10 +106,39 @@ The id is the file name without `.md`. Everything in the list item, plus:
 | `revision` | Changes whenever the session file does. It doesn't cover the `.raw.md` file behind `original` |
 | `llm_model`, `summary_model`, `whisper_model` | `null` when unknown |
 | `job` | The [job](#post-apisessionsidprocess) that runs on the session, or its last one if that failed or was cancelled. Else `null` |
-| `actions`, `decisions` | Always empty so far |
+| `actions` | `[{n, text, done, owner, owner_confirmed, due, at}]`. `n` counts from 1. `owner` and `due` can be empty; `due` is a date like `2026-01-08`, unless somebody typed something else in the file |
+| `decisions` | `[{n, text, at}]` |
 
 The HTML contains no raw HTML or images from the file, and only `http`, `https`, `mailto` and
-`#fragment` links. Aligned table cells have the class `ta-left`, `ta-center` or `ta-right`.
+`#fragment` links. Aligned table cells have the class `ta-left`, `ta-center` or `ta-right`. A text that is
+too long or complex to format (over a million characters, or e.g. many thousands of brackets) comes as a
+sentence that says so, in the session's language, and the text as it is in a `<pre>`.
+
+### `GET /api/actions`
+
+Actions of every session, newest session first:
+`{"counts": {"open", "done", "unconfirmed", "decisions"}, "items": [{"session", "revision", "action"}]}`.
+`status` is `all` (default), `open`, `done` or `unconfirmed` (open, with an owner that only the LLM has
+suggested). `counts` is always for everything. `session` is an item as in `GET /api/sessions`.
+
+Actions of **sensitive sessions** have an empty `text` and `owner` here; `GET /api/sessions/{id}` has them.
+
+### `GET /api/decisions`
+
+`{"items": [{"session", "decision": {n, text, at}}]}`, with the same rule for sensitive sessions.
+
+### `PATCH /api/sessions/{id}/actions/{n}`
+
+Changes one line of the session file, as if you had edited it in Obsidian:
+
+```json
+{"revision": "…", "done": true, "text": "…", "owner": "Anna", "owner_confirmed": true, "due": "2026-01-08"}
+```
+
+Only `revision` is required; what you leave out stays as it is. An `owner` you give is confirmed unless
+you say otherwise. `due` is a date or empty. The answer is `{"revision", "action"}`. If the file has
+changed since you read that `revision`, the answer is 409 `conflict` and nothing is changed: read the
+session again, since `n` may now be another action.
 
 ### `GET /api/tags`
 
@@ -148,11 +181,11 @@ A new one can start as soon as the last one is `done`: the LLM steps wait in a q
 | `device` | An `id` from `/api/devices`; `null` (default) is the system's default |
 | `tags` | At most 8 |
 | `sensitive` | Default false |
-| `use_llm` | Default true: polish, tags and summary when the recording ends. False keeps the raw text |
+| `use_llm` | Default true: polish, tags, actions and summary when the recording ends. False keeps the raw text |
 | `allow_cloud` | Default false. True lets the text of a sensitive session go to the cloud service in use now |
 
 Unknown fields are refused. The consent holds for the backend, model and address in use at the start,
-and is checked before every step. If they have changed, or the text would leave the computer after all,
+and is checked before every step, and every part of a long text. If they have changed, or the text would leave the computer after all,
 nothing is sent and the steps are listed as failed. `allow_cloud` says nothing about a cloud that shows
 up after the start, if the text was to stay on the computer.
 
@@ -205,13 +238,18 @@ model loads or is downloaded, this cancels: the recording ends as `done` without
 
 ### `POST /api/sessions/{id}/process`
 
-`{"steps": ["polish", "tags", "summary"], "cloud_shown": false, "allow_cloud": false}` runs LLM steps on a
+`{"steps": ["polish", "tags", "actions", "summary"], "cloud_shown": false, "allow_cloud": false}` runs LLM steps on a
 session, in the order given; `failed_steps` lists the ones to run again. Answers 202 with a job:
 `{id, session_id, status, steps, error}`, where `status` is `waiting`,
 `running`, `done`, `failed` or `cancelled`. Jobs run one at a time, in order, and a session has at most one.
 
-Each step is `{name, status, chars}`; its `status` can also be `skipped`. `error` is `{code, message}`:
-`llm_unreachable`, `llm_model_missing`, `llm_cli_missing`, `llm_timeout`, `llm_too_long`, `llm_failed`,
+`actions` lists decisions and actions; if it runs before `summary`, the summary leaves them out. When `tags`
+or `actions` fails, the rest go on.
+
+Each step is `{name, status, chars}`; its `status` can also be `skipped`. `chars` is what the model has
+written so far, in all parts of a long text. `error` is `{code, message}`:
+`llm_unreachable`, `llm_model_missing`, `llm_cli_missing`, `llm_timeout`, `llm_too_long` (the
+answer), `llm_text_too_long`, `llm_no_room` (because of the glossary and notes), `llm_bad_answer`, `llm_failed`,
 `cloud_consent_required`, `cloud_unknown`, `cloud_moved` (another service than when it was started),
 `file_changed`, `no_transcript`, `disk` or `internal`.
 
@@ -223,6 +261,79 @@ stops. The steps after a recording are also a job: find it in `job` of the sessi
 ### `GET /api/settings`
 
 `{"ui_language": null}` so far.
+
+### `GET /api/search`
+
+`{"total": 1, "items": [{"session": {…}, "hits": [{"at": 560, "field": "body", "before": "The ",
+"match": "budget", "after": " is due"}]}], "indexing": null}`. Most relevant first; of about equally relevant ones, the newest.
+
+| Parameter | |
+|---|---|
+| `q` | At most 200 characters. Every word must be in the session, not necessarily together. A word of three letters or more also matches the beginning of a longer one; the last word from two letters. Other parts of a word aren't found: `möte` finds `mötesrum` but not `budgetmöte`. No operators: quotes, `*`, `-` and the like are ordinary signs. Without a letter or digit nothing is found |
+| `type`, `tag` | As for the list |
+| `person` | A part of a participant's name |
+| `from`, `to` | Dates (`2026-09-23`), both inclusive |
+| `limit`, `offset` | Default 20 and 0; `limit` is at most 100 |
+
+Upper and lower case are the same. Accents are not: `horn` doesn't find `hörn`.
+
+`session` is the same as in the list. `hits` are the best places, at most 5:
+
+| Field | |
+|---|---|
+| `field` | `title`, `participants`, `summary`, `actions` (text and owner of actions, and decisions), `notes`, `body` (the polished text) or `original`. What the original says is left out if the polished text has the words in the same section |
+| `at` | The nearest time before it: the line's own in `actions`, `notes` and `original`, that of the section in `body`. `null` when there is none |
+| `before`, `match`, `after` | Plain text, not HTML or Markdown: at most about 60, 100 and 100 characters. `…` shows that a line goes on |
+
+**Sensitive sessions** are found by their text and title, but with the empty fields of the list and
+without `hits`. They are not found by tag or person.
+
+The server indexes the sessions in the background when it starts, newest first; 2000 hours of speech take
+about 15 seconds. A search doesn't wait for that. Until it is done, `indexing` is `{"done": 50, "total":
+2000}` and the answer only covers the sessions that are done, so ask again. Otherwise `indexing` is
+`null`, and changes in the files are always included. The index is a cache outside the output folder; see [security](security.md#the-search-index).
+
+### `POST /api/import`
+
+Saves a text from elsewhere as a session, as it is, and answers 201 with it, as `GET
+/api/sessions/{id}` does. No LLM is involved.
+
+```bash
+jq -n --rawfile text notes.md '{text: $text, title: "Budget", tags: ["q4"], source_name: "notes.md"}' |
+  curl -sS -H @<(printf 'Authorization: Bearer %s' "$(cat ~/.config/mic2md/api-key)") \
+    --json @- http://127.0.0.1:8765/api/import
+```
+
+| Field | |
+|---|---|
+| `text` | Required. Plain text or Markdown |
+| `title`, `participants` | At most 200 characters, and 200 names |
+| `started` | ISO 8601; without a time zone it is local time |
+| `language` | `en` or `sv` |
+| `type` | `meeting` or `thoughts` |
+| `tags` | Your own tags, at most 8 |
+| `sensitive` | `true` marks the session as sensitive |
+| `source_name` | A file name, saved as `source: imported (notes.md)`. A path is cut to its last part |
+
+Everything but `text` may be left out or empty. Then front matter at the top of the text decides, as with
+`mic2md notes`, else now, `en` and `meeting`. Values may be in quotes, as YAML allows, and a comment may
+follow the date, language and type. A date that can't be read is an error (`invalid_date`). Front matter can also mark the text as sensitive;
+`"sensitive": false` doesn't change that. Its tags are kept after yours. The body is at most 2 MB.
+
+### `GET /api/sessions/{id}/export`
+
+The session as a file: title, date, participants, summary, actions, decisions and polished text (or the raw text, if it was
+never polished).
+
+| Parameter | |
+|---|---|
+| `format` | `md` (default), `docx` for Word, or `html`: a page to print or save as PDF, shown in the browser |
+| `notes` | `1` includes your typed notes |
+| `original` | `1` includes the original transcript, if there is one |
+
+Headings are in the session's language. Front matter such as tags and model names is never included. The
+file is named after the date and title. **Sensitive sessions** are exported whole, but the file name
+and the page's title are "Private session".
 
 ### `POST /api/login-code`
 

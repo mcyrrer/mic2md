@@ -16,6 +16,7 @@ dependencies = [
     "fastapi>=0.168",
     "uvicorn>=0.30",
     "markdown-it-py>=3",
+    "python-docx>=1.2",
 ]
 
 [project.urls]

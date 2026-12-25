@@ -16,10 +16,13 @@ from typing import Annotated, Literal, get_args
 
 from fastapi import APIRouter, Query
 
-from mic2md import index
+from mic2md import actions, index
+from mic2md.content import decode, original_text
 from mic2md.server import markdown
 from mic2md.server.errors import ApiError
 from mic2md.server.schemas import (
+    Action,
+    Decision,
     ErrorBody,
     Job,
     Line,
@@ -40,9 +43,7 @@ from mic2md.writer import (
     is_sensitive,
     normalize_tag,
     normalize_tags,
-    own_transcript,
     parse_tags,
-    raw_path,
     readable_body,
     session_type,
     split_front_matter,
@@ -55,11 +56,6 @@ _STAMPED = re.compile(rf"\A\[{_TIME}\] ?(.*)\Z", re.S)
 _MISSING = re.compile(r"^(?:\[[0-9:]+\] )?\(not transcribed, [0-9]+ s\)$", re.M)
 _DURATION = re.compile(rf"\A{_TIME}\Z")
 log = logging.getLogger("mic2md.server")
-
-
-def _decode(data: bytes) -> str:
-    """Like ``Path.read_text``, but bytes that aren't UTF-8 are shown as � instead of failing."""
-    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _seconds(hours: str, minutes: str, seconds: str) -> int:
@@ -82,6 +78,27 @@ def _line(text: str) -> Line:
 def _note(text: str) -> Note:
     at, words = _stamped(text)
     return Note(at=at, text=words)
+
+
+def action_of(n: int, item: actions.Item) -> Action:
+    return Action(
+        n=n,
+        text=item.text,
+        done=item.done,
+        owner=item.owner,
+        owner_confirmed=item.confirmed,
+        due=item.deadline,
+        at=item.at,
+    )
+
+
+def read_actions(text: str) -> tuple[list[Action], list[Decision]]:
+    """The decisions and actions in a session file, numbered from 1."""
+    found, decided = actions.read(text)
+    return (
+        [action_of(n, f.item) for n, f in enumerate(found, 1)],
+        [Decision(n=n, text=f.item.text, at=f.item.at) for n, f in enumerate(decided, 1)],
+    )
 
 
 def _split(value: str) -> list[str]:
@@ -113,7 +130,7 @@ def _describe(path: Path, text: str) -> tuple[datetime, SessionItem] | None:
         polished=bool(meta.get("llm_model")),
         has_summary=bool(extract_summary(text)),
         failed_steps=[s for s in _split(meta.get("failed", "")) if s in get_args(StepName)],
-        open_actions=0,  # item 14
+        open_actions=sum(not f.item.done for f in actions.read(text)[0]),
     )
     return started.replace(tzinfo=None), item
 
@@ -147,6 +164,8 @@ class SessionStore:
             try:
                 with os.scandir(folders.pop()) as entries:
                     for entry in entries:
+                        if not index.is_text(entry.name):
+                            continue
                         if entry.is_dir(follow_symlinks=False):
                             folders.append(entry.path)
                         elif (
@@ -172,7 +191,7 @@ class SessionStore:
             return cached
         path = Path(entry.path)
         try:
-            found = _describe(path, _decode(path.read_bytes()))
+            found = _describe(path, decode(path.read_bytes()))
         except FileNotFoundError:
             return None
         except OSError:
@@ -187,25 +206,30 @@ class SessionStore:
             found = found[0], neutral
         return _Cached(version, found)
 
-    def items(self) -> list[SessionItem]:
-        """Every session, newest first; sensitive ones without title, tags and participants."""
+    def by_path(self) -> dict[str, SessionItem]:
+        """Every session by its file, newest first; sensitive ones without title, tags and
+        participants."""
         with self._lock:
             read = {e.path: c for e in self._files() if (c := self._read(e)) is not None}
             self._cache = read
-        found = [c.found for c in read.values() if c.found is not None]
+        found = [(*c.found, path) for path, c in read.items() if c.found is not None]
         found.sort(key=lambda f: (f[0], f[1].id), reverse=True)
-        ids = Counter(item.id for _, item in found)
-        return [
-            item.model_copy(update={"duplicate": True}) if ids[item.id] > 1 else item
-            for _, item in found
-        ]
+        ids = Counter(item.id for _, item, _ in found)
+        return {
+            path: item.model_copy(update={"duplicate": True}) if ids[item.id] > 1 else item
+            for _, item, path in found
+        }
+
+    def items(self) -> list[SessionItem]:
+        """The sessions of :meth:`by_path`."""
+        return list(self.by_path().values())
 
     def tag_counts(self) -> list[tuple[str, int]]:
         """As ``index.tag_counts``, but from the cache."""
         return index.count_tags(item.tags for item in self.items())
 
-    def read(self, session_id: str) -> tuple[Path, bytes]:
-        """The session's file; :class:`ApiError` if there is none, two, or it can't be read."""
+    def find(self, session_id: str) -> Path:
+        """The session's file; :class:`ApiError` if there is none, or two."""
         found = index.find_sessions(self.output_dir, session_id)
         if not found:
             raise ApiError(404, "not_found", "There is no such session.")
@@ -216,7 +240,12 @@ class SessionStore:
                 "Two files in the transcripts folder have this name. Compare them, then delete one "
                 "or rename it, e.g. to one second later. Rename its .raw.md file the same way.",
             )
-        path = found[0]
+        return found[0]
+
+    def read(self, session_id: str) -> tuple[Path, bytes]:
+        """The file and what is in it; :class:`ApiError` as for :meth:`find`, or if it can't be
+        read."""
+        path = self.find(session_id)
         try:
             return path, path.read_bytes()
         except FileNotFoundError:
@@ -225,19 +254,21 @@ class SessionStore:
             raise ApiError(500, "internal", "The session file could not be read.") from None
 
     def is_sensitive(self, data: bytes) -> bool:
-        return is_sensitive(split_front_matter(_decode(data))[0])
+        return is_sensitive(split_front_matter(decode(data))[0])
 
     def get(self, session_id: str) -> Session:
         """The whole session; :class:`ApiError` as for :meth:`read`."""
         path, data = self.read(session_id)
-        text = _decode(data)
+        text = decode(data)
         described = _describe(path, text)
         if described is None:
             raise ApiError(404, "not_found", "There is no such session.")
         meta, _ = split_front_matter(text)
+        language = meta.get("language", "")
         summary = extract_summary(text) or None
         body = readable_body(text)
-        original = self._original(path, text)
+        original = original_text(self.output_dir, path, text)
+        found_actions, decisions = read_actions(text)
         job = self.find_job(session_id)
         if job is not None and job.status not in ("waiting", "running"):
             # Why something is missing; if nothing is, someone has run the steps since.
@@ -247,41 +278,21 @@ class SessionStore:
             user_tags=normalize_tags(user_tags(meta)),
             revision=hashlib.sha256(data).hexdigest(),
             summary=summary,
-            summary_html=markdown.render(summary) if summary else None,
-            body_html=markdown.render(body),
+            summary_html=markdown.render(summary, language) if summary else None,
+            body_html=markdown.render(body, language),
             body_markdown=body,
             original=None
             if original is None
             else [_line(line) for line in original.splitlines() if line.strip()],
             notes=[_note(n) for n in extract_notes(text)],
-            actions=[],
-            decisions=[],
+            actions=found_actions,
+            decisions=decisions,
             llm_model=meta.get("llm_model") or None,
             summary_model=meta.get("summary_model") or None,
             whisper_model=meta.get("whisper_model") or None,
             missing=len(_MISSING.findall(original or "")),
             job=job,
         )
-
-    def _original(self, path: Path, text: str) -> str | None:
-        """What was said, chosen as in ``writer.polish_source``: the session's own text if it was
-        never polished, else the kept ``.raw.md`` or the raw section of an old file."""
-        own, is_original = own_transcript(text)
-        if own and not split_front_matter(text)[0].get("llm_model"):
-            return own
-        raw = raw_path(path)
-        root = (self.output_dir / TRANSCRIPTS_DIR).resolve()
-        try:
-            # is_file: opening a pipe would wait forever.
-            if (
-                raw.is_file()
-                and raw.resolve().is_relative_to(root)
-                and (kept := _decode(raw.read_bytes()).strip())
-            ):
-                return kept
-        except OSError:
-            pass
-        return own if is_original else None
 
 
 def create_router(store: SessionStore) -> APIRouter:

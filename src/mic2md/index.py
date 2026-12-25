@@ -6,7 +6,7 @@ import re
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 from mic2md import REPO_URL
@@ -53,6 +53,14 @@ def _started(meta: dict[str, str], path: Path) -> datetime:
         return datetime.strptime(_SESSION_NAME.match(path.name).group(1), "%Y-%m-%dT%H-%M-%S")
 
 
+def session_date(meta: dict[str, str], path: Path) -> date | None:
+    """The day of the session, where it was recorded."""
+    try:
+        return _started(meta, path).date()
+    except (AttributeError, ValueError):  # neither the front matter nor the name has one
+        return None
+
+
 def _needs_tags(meta: dict[str, str]) -> bool:
     """Whether `tag --all` should tag the session: the LLM hasn't been asked for tags yet.
 
@@ -65,11 +73,22 @@ def _needs_tags(meta: dict[str, str]) -> bool:
     return not meta.get("tags_model") and len(own) < MAX_TAGS and set(shown) <= set(own)
 
 
+def is_text(name: str) -> bool:
+    """Whether a file name is valid UTF-8. Others can't be written in ``index.md``, JSON or SQLite,
+    so they are skipped everywhere."""
+    try:
+        name.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _is_session(path: Path, transcripts: Path) -> bool:
     """A file in the session format that really is under ``transcripts/``, not a link out of it
     or to a kept original."""
     return bool(
         _SESSION_NAME.match(path.name)
+        and is_text(str(path.relative_to(transcripts)))
         and path.is_file()
         and path.resolve().is_relative_to(transcripts.resolve())
         and not is_raw_path(path)
