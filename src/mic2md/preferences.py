@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import math
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -32,7 +31,7 @@ UI_LANGUAGES = ("sv", "en")
 Source = Literal["flag", "variable", "file", "default"]
 # In argv after `--model`, so it must not look like an option.
 _MODEL_NAME = re.compile(r"\A\w[\w.:/@+\-\[\]]{0,199}\Z", re.ASCII)
-_UNPRINTABLE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_UNPRINTABLE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 
 
 class SettingsError(RuntimeError):
@@ -64,7 +63,7 @@ def _flag(value: object) -> bool:
 
 
 def _threshold(value: object) -> float:
-    if type(value) not in (int, float) or not math.isfinite(value) or not 0 < value <= 1:
+    if type(value) not in (int, float) or not 0 < value <= 1:
         raise ValueError("use a number above 0, at most 1")
     return float(value)
 
@@ -73,7 +72,7 @@ def _line(value: object) -> str:
     if not isinstance(value, str) or not value.strip() or len(value) > 500:
         raise ValueError("use a text of 1 to 500 characters")
     if _UNPRINTABLE.search(value):
-        raise ValueError("use a single line of text")
+        raise ValueError("use a single line of ordinary text")
     return value.strip()
 
 
@@ -103,6 +102,10 @@ def _folder(value: object) -> str:
     value = _line(value)
     if not value.startswith(("/", "~")):
         raise ValueError("use a whole path, from / or ~")
+    try:
+        Path(value).expanduser()
+    except RuntimeError:
+        raise ValueError("there is no such user") from None
     return value
 
 
@@ -171,6 +174,13 @@ class Saved:
 
     values: Mapping[str, object] = field(default_factory=dict)
     problems: tuple[Problem, ...] = ()
+    unknown: tuple[str, ...] = ()  # names in the file that mean nothing here
+
+    def notes(self) -> list[Problem]:
+        """What is right in itself but does nothing."""
+        if self.values.get("vad") == "silero" and "threshold" in self.values:
+            return [Problem("vad", "not used, since a threshold means energy.")]
+        return []
 
     def effective(self, fixed: Mapping[str, Fixed]) -> dict[str, tuple[object, Source]]:
         """What applies, and where it comes from."""
@@ -239,7 +249,8 @@ def load() -> Saved:
             values[name] = setting.parse(value)
         except ValueError as e:
             problems.append(Problem(name, f"ignored; {e}."))
-    return Saved(values, tuple(problems))
+    unknown = tuple(_UNPRINTABLE.sub("?", name)[:50] for name in found if name not in SETTINGS)
+    return Saved(values, tuple(problems), unknown)
 
 
 def change(changes: Mapping[str, object]) -> bool:

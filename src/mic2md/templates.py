@@ -62,12 +62,13 @@ def save(kind: SessionType, text: str) -> None:
     config_dir()
     path = path_for(kind)
     path.parent.mkdir(mode=0o700, exist_ok=True)
+    path = path.resolve()  # a link, e.g. to a dotfiles folder, stays a link
     with file_lock(path, timeout=10.0):
         atomic_write(path, text + "\n", sync=True)
 
 
 def reset(kind: SessionType) -> None:
-    """Back to the built-in instructions."""
+    """Back to the built-in instructions. Of a link, only the link goes."""
     path = path_for(kind)
-    with file_lock(path, timeout=10.0):
+    with file_lock(path.resolve(), timeout=10.0):
         path.unlink(missing_ok=True)

@@ -376,7 +376,7 @@ in that order. [The README](../README.md#saved-settings) lists them. Besides the
 | `sources` | Per setting: `flag`, `variable`, `file` or `default` |
 | `locked` | Those that can't be changed here: decided by a `flag` or `variable` when the server was started, or `key`: `ollama_url` for a browser |
 | `choices` | The allowed values, for settings that have a list |
-| `problems` | `[{key, message}]`: what in the file is ignored. An empty `key` is the whole file |
+| `problems` | `[{key, message}]`: what in the file is ignored, or does nothing (`vad` with a `threshold`). An empty `key` is the whole file |
 
 `null` means the default, e.g. the standard model for that language or backend; `status.model` has the
 name in use. `ollama_url` is shown without user name, password and query, and `/…` stands for a path.

@@ -82,7 +82,9 @@ def _answer(live: LiveSettings, by_cookie: bool) -> Settings:
         sources={s.name: now[s.name][1] for s in API_SETTINGS},
         locked=locked,
         choices={s.name: list(s.choices) for s in API_SETTINGS if s.choices},
-        problems=[SettingProblem(key=p.key, message=p.message) for p in saved.problems],
+        problems=[
+            SettingProblem(key=p.key, message=p.message) for p in (*saved.problems, *saved.notes())
+        ],
     )
 
 

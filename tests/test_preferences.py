@@ -618,3 +618,72 @@ def test_recording_and_tagging_ask_too(record, polish, tmp_path):
     result = CliRunner().invoke(cli.app, ["tag", "--all", "-o", str(tmp_path / "default")])
     assert result.exit_code == 1 and result.output.count("Nothing is sent to") == 1
     assert record().llm[0] == "claude"
+
+
+# --- what the review found ---
+
+
+def test_saved_type_does_not_change_an_imported_file(config, tmp_path, monkeypatch):
+    monkeypatch.setattr(llm, "check", lambda *a, **k: None)
+    monkeypatch.setattr(llm, "chat", lambda *a, **k: "")
+    preferences.change({"type": "thoughts"})
+
+    def folders(front, *args):
+        file, out = tmp_path / "ext.md", tmp_path / f"o{len(list(tmp_path.iterdir()))}"
+        out.mkdir()
+        file.write_text(f"---\ndate: 2026-01-01T10:00:00\n{front}---\n\nhello\n")
+        for command in (["polish", str(file)], ["summarize", str(file)], ["notes"]):
+            text = file.read_text() if command == ["notes"] else None
+            CliRunner().invoke(cli.app, [*command, "-o", str(out), *args], input=text)
+        files = [p for p in out.rglob("20*.md") if not p.name.endswith(".raw.md")]
+        found = [p.parent.parent.name for p in files]
+        assert len(found) == 3
+        return set(found)
+
+    assert folders("type: meeting\n") == {"meeting"}
+    assert folders("") == {"thoughts"}
+    assert folders("type: meeting\n", "--type", "thoughts") == {"thoughts"}
+
+
+def test_odd_values_are_ignored_and_reported(config):
+    _write(
+        config,
+        '{"threshold": 1' + "0" * 400 + ', "device": "\\ud800", "output_dir": "~no-such-user/x"}',
+    )
+    saved = preferences.load()
+    assert not saved.values
+    assert [p.key for p in saved.problems] == ["device", "threshold", "output_dir"]
+    result = CliRunner().invoke(cli.app, ["settings"])
+    assert result.exit_code == 0 and "no such user" in result.output
+    for name, value in (("threshold", "1" + "0" * 400), ("output_dir", "~no-such-user/x")):
+        result = CliRunner().invoke(cli.app, ["settings", "set", name, value])
+        assert result.exit_code == 2 and "Not saved" in result.output
+
+
+def test_settings_that_do_nothing_are_named(config):
+    _write(config, {"backnd": "claude", "vad": "silero", "threshold": 0.02})
+    output = " ".join(CliRunner().invoke(cli.app, ["settings"]).output.split())
+    assert "backnd: there is no such setting" in output
+    assert "vad: not used, since a threshold means energy" in output
+    assert "⚠" not in CliRunner().invoke(cli.app, ["models"]).output  # only there
+    result = CliRunner().invoke(cli.app, ["settings", "set", "vad", "silero"])
+    assert "vad: not used" in result.output
+    CliRunner().invoke(cli.app, ["settings", "unset", "threshold"])
+    assert "vad: not used" not in CliRunner().invoke(cli.app, ["settings"]).output
+
+
+def test_links_stay_links(config, tmp_path):
+    """E.g. to a dotfiles folder. The key file may not be one: a link there is refused."""
+    dotfiles = tmp_path / "dotfiles"
+    dotfiles.mkdir()
+    (config / "templates").mkdir(parents=True)
+    links = [config / "settings.json", config / "templates/meeting.md"]
+    for link, text in zip(links, ("{}", "old"), strict=True):
+        (dotfiles / link.name).write_text(text)
+        link.symlink_to(dotfiles / link.name)
+    preferences.change({"beam_size": 2})
+    templates.save(SessionType.meeting, "new")
+    assert all(link.is_symlink() for link in links)
+    assert (dotfiles / "meeting.md").read_text() == "new\n"
+    templates.reset(SessionType.meeting)
+    assert not links[1].is_symlink() and (dotfiles / "meeting.md").exists()

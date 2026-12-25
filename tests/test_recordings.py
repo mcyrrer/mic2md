@@ -25,7 +25,7 @@ from mic2md.locks import file_lock
 from mic2md.meetings import CalendarError, Meeting
 from mic2md.pipeline import LlmConfig, process_session
 from mic2md.server import app as server
-from mic2md.server import jobs, recordings
+from mic2md.server import jobs, readiness, recordings
 from mic2md.server.auth import Auth
 from mic2md.server.preferences import LiveSettings
 from mic2md.server.recordings import RecordingManager
@@ -213,6 +213,23 @@ def test_recording_keeps_to_the_settings_of_its_start(serve, studio, out):
     assert (studio.config.beam_size, studio.config.keep_raw) == (3, True)
     assert studio.mic.device is None
     client.finish()
+
+
+def test_status_looks_for_microphones_again_but_not_while_recording(serve, studio, monkeypatch):
+    monkeypatch.setattr(readiness.Microphones.__init__, "__defaults__", (0.0, 5.0))  # no memory
+    client = serve()
+
+    def missing():
+        problems = client.get("/api/status").json()["problems"]
+        return "microphone_missing" in [p["code"] for p in problems]
+
+    assert not missing() and studio.refreshed == [True]
+    client.begin()
+    before = len(studio.refreshed)
+    studio.devices = []
+    assert not missing() and len(studio.refreshed) == before  # the engine uses the sound system
+    client.finish()
+    assert missing()
 
 
 def test_job_keeps_the_original_as_the_settings_say_now(serve, studio, out):

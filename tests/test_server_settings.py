@@ -457,3 +457,63 @@ def test_openapi_has_the_calls(client):
     assert "output_dir" not in json.dumps(
         client.get("/api/openapi.json").json()["components"]["schemas"]["Settings"]
     )
+
+
+# --- what the review found ---
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("PUT", "/api/templates/meeting", '{"text": "a \\ud800 b"}'),
+        ("PUT", "/api/glossary", '{"text": "\\ud800"}'),
+        ("PATCH", "/api/settings", '{"device": "\\ud800"}'),
+        ("PATCH", "/api/settings", '{"threshold": 1' + "0" * 400 + "}"),
+        ("PATCH", "/api/settings", '{"threshold": 1' + "0" * 5000 + "}"),
+        ("PATCH", "/api/settings", '{"threshold": NaN}'),
+    ],
+)
+def test_odd_values(client, method, path, body):
+    r = client.request(method, path, content=body, headers={"content-type": "application/json"})
+    assert _error(r) in [(422, "invalid"), (400, "invalid")]  # 400: Python can't read the JSON
+
+
+def test_glossary_is_not_the_index(client, out):
+    (out / "index.md").write_text("index")
+    (out / "glossary.txt").symlink_to(out / "index.md")
+    assert _error(client.put("/api/glossary", json={"text": "x"})) == (409, "unusable_file")
+    assert (out / "index.md").read_text() == "index"
+
+
+def test_setting_without_effect_is_a_problem_but_not_in_the_status(client):
+    client.patch("/api/settings", json={"vad": "silero", "threshold": 0.02})
+    assert [p["key"] for p in client.get("/api/settings").json()["problems"]] == ["vad"]
+    assert "settings_invalid" not in _problems(client)
+
+
+def test_late_answer_about_another_llm_is_not_used():
+    """The check of the old LLM ends after the new one was chosen."""
+    release, now = threading.Event(), ["old"]
+    old_ended = threading.Event()
+
+    def check(subject):
+        if subject == "old":
+            release.wait(10)
+            threading.Timer(0.1, old_ended.set).start()
+            raise llm.LLMError("old is gone")
+
+    status = server.LlmStatus(check, wait=0.05, subject=lambda: now[0])
+    assert status.get()[0] is False  # no answer yet
+    now[0] = "new"
+    assert status.get()[0] is True
+    release.set()
+    assert old_ended.wait(5) and status.get()[0] is True
+
+
+def test_microphones_are_looked_for_every_30_seconds(monkeypatch):
+    clock, calls = [1000.0], []
+    monkeypatch.setattr(readiness.time, "monotonic", lambda: clock[0])
+    found = readiness.Microphones(lambda: calls.append(1) or [(0, "Mic", True)], wait=5)
+    for later, count in ((0, 1), (29, 1), (2, 2), (1, 2)):
+        clock[0] += later
+        assert found.problem(None) is None and len(calls) == count

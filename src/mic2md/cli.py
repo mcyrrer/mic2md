@@ -1540,7 +1540,7 @@ def polish(
     imported = not file.is_relative_to(output_dir)
     if imported:
         kind = _inherit(ctx, "session_type", session_type)
-        file = _import_external(file, output_dir, lang, kind, sensitive, tags)
+        file = _import_external(ctx, file, output_dir, lang, kind, sensitive, tags)
         _update_index(output_dir)
     else:
         _refuse_sensitive_flag(sensitive)
@@ -1575,6 +1575,7 @@ def polish(
 
 
 def _import_external(
+    ctx: typer.Context,
     file: Path,
     output_dir: Path,
     lang: Lang | None,
@@ -1593,13 +1594,14 @@ def _import_external(
     )
     modified = datetime.fromtimestamp(file.stat().st_mtime).astimezone()
     path = _import_text(
-        text, output_dir, modified, lang, kind, sensitive, tags, source=str(file.resolve())
+        ctx, text, output_dir, modified, lang, kind, sensitive, tags, source=str(file.resolve())
     )
     console.print(f"[green]✔ Imported to[/] {path}", soft_wrap=True)
     return path
 
 
 def _import_text(
+    ctx: typer.Context,
     text: str,
     output_dir: Path,
     default_when: datetime,
@@ -1614,6 +1616,7 @@ def _import_text(
     defaults; the options (``--type``, ``--lang``, ``--sensitive``, ``--tags``) come first."""
     meta, body = split_front_matter(text)
     meta = read_values(meta)
+    kind = _own_type_first(ctx, kind, meta)
     if date := meta.get("date"):
         if from_text := _parse_when(date):
             default_when = from_text
@@ -1634,6 +1637,14 @@ def _import_text(
         front["user_tags"] = format_tags(own)
         front["tags"] = format_tags(merge_tags(own, parse_tags(meta.get("tags", ""))))
     return import_document(output_dir, when, front, body)
+
+
+def _own_type_first(
+    ctx: typer.Context, kind: SessionType | None, meta: dict[str, str]
+) -> SessionType | None:
+    """The type for an import: a saved setting is only for a text that doesn't say itself."""
+    chosen = "type" in _fixed_settings(ctx)
+    return None if not chosen and meta.get("type") in SessionType.__members__ else kind
 
 
 def _interactive() -> bool:
@@ -1852,7 +1863,7 @@ def _summarize(
             tags,
         )
     elif imported := not file.is_relative_to(output_dir):
-        file = _import_external(file, output_dir, lang, kind, sensitive, tags)
+        file = _import_external(ctx, file, output_dir, lang, kind, sensitive, tags)
         _update_index(output_dir)
     else:
         _refuse_sensitive_flag(sensitive)
@@ -1923,6 +1934,7 @@ def notes(
         console.print("[red]Nothing pasted; no file saved.[/]")
         raise typer.Exit(1)
     path = _import_text(
+        ctx,
         body,
         output_dir,
         datetime.now().astimezone(),
@@ -2231,6 +2243,14 @@ def show_settings(ctx: typer.Context) -> None:
         dim = "dim" if source == "default" else ""
         table.add_row(name, escape(shown), sources[source], style=dim)
     console.print(table)
+    for name in _saved(root).unknown:
+        console.print(f"[yellow]⚠[/] {escape(name)}: there is no such setting", soft_wrap=True)
+    _say_unused(_saved(root))
+
+
+def _say_unused(saved: preferences.Saved) -> None:
+    for note in saved.notes():
+        console.print(f"[yellow]⚠[/] {note.key}: {note.message}", soft_wrap=True)
 
 
 def _change_setting(name: str, text: str | None) -> None:
@@ -2241,6 +2261,7 @@ def _change_setting(name: str, text: str | None) -> None:
         console.print(f"[red]Not saved.[/] {escape(str(e))}", soft_wrap=True)
         raise typer.Exit(2 if isinstance(e, ValueError) else 1) from None
     console.print("[green]✔ Saved[/]" if changed else "[dim]It was so already.[/]")
+    _say_unused(preferences.load())
     # What you choose here you needn't be asked about; what something else chose, you are.
     given = {"backend": llm.OLLAMA, "llm_model_ollama": "", "ollama_url": llm.DEFAULT_URL}
     if value is None or name not in given:

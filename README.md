@@ -273,7 +273,7 @@ by editing the file, the first command that would use it asks you. The web page 
 | Setting | Same as | Values |
 |---|---|---|
 | `language` | `--lang` | `en`, `sv`. For recordings |
-| `type` | `--type` | `meeting`, `thoughts` |
+| `type` | `--type` | `meeting`, `thoughts`. An imported file that names its type keeps it |
 | `whisper_model_en`, `whisper_model_sv` | `--model-size` | See Models |
 | `device` | `--device` | A name is safer than an ID, which can change |
 | `vad`, `threshold` | `--vad`, `--threshold` | A `threshold` implies `energy`, unless you give `--vad` |
