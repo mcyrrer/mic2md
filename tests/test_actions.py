@@ -315,6 +315,44 @@ def test_damaged_blocks_are_read_and_repaired(tmp_path, block):
     assert readable_body(again) == BODY.strip() and extract_summary(again) == "S"
 
 
+def test_an_own_heading_in_a_block_without_its_end():
+    block = merge(None, FIRST).replace(
+        "## Decisions", "Some prose.\n\n## Ideas\n\n- one\n\n## Decisions"
+    )
+    whole = wrap(block)
+    for text in (
+        whole.replace(f"{ACTIONS_CLOSE}\n", ""),
+        whole.replace(f"{ACTIONS_CLOSE}\n\n---\n\n", ""),
+        whole.replace(f"{ACTIONS_CLOSE}\n", "").replace("<!-- mic2md:suggested", "<!-- x"),
+    ):
+        assert [len(found) for found in read(text)] == [3, 1]
+        assert readable_body(text) == "# T\n\nB."
+    # Never past another marker.
+    notes = "<!-- mic2md:notes -->\n## Notes\n\n- a\n<!-- /mic2md:notes -->\n"
+    text = f"---\nlanguage: en\n---\n\n{ACTIONS_OPEN}\n- [ ] a\n\nText.\n\n{notes}\n# T\n\n{block}"
+    assert readable_body(text).startswith("Text.") and extract_notes(text) == ["a"]
+
+
+def test_indentation_is_an_edit():
+    block = merge(None, [LOGIN, BOOK])
+    nested = block.replace("- [ ] Fix", "- [ ] Login work\n  - [ ] Fix")
+    for suggested in ([LOGIN, BOOK], [BOOK], []):
+        assert f"- [ ] Login work\n  {LOGIN.line()}" in merge(nested, suggested)
+    under = block.replace(f"{LOGIN.line()}\n", f"{LOGIN.line()}\n  - [ ] first this\n")
+    assert f"{LOGIN.line()}\n  - [ ] first this\n" in merge(under, [BOOK])
+
+
+def test_undone_loses_the_date_it_was_done():
+    ((item,), _) = items("- [x] a 📅 2026-01-08 ✅ 2026-01-07")
+    assert actions.edit(item, done=False).line() == "- [ ] a 📅 2026-01-08"
+    assert actions.edit(item, due="").line() == "- [x] a ✅ 2026-01-07"
+
+
+def test_an_actions_line_is_not_a_note():
+    text = wrap("- [ ] a\n\n[00:00:05] NOTE: about a")
+    assert extract_notes(text) == []
+
+
 def test_ledger_that_is_broken_makes_every_line_yours():
     block = merge(None, FIRST)
     for damaged in (actions.readable(block), block.replace("suggested a", "suggested ?")):
@@ -364,13 +402,38 @@ def test_answers_that_cannot(answer):
 
 
 def test_values_are_checked():
+    said = "[00:00:05] x next week or on\nFriday(?)"
     entry = {"text": "Send it", "owner": "Bo?", "due": "next week", "time": "00:00:09"}
-    (item,) = parse_answer(json.dumps({"actions": [entry]}), date(2026, 9, 23), "[00:00:05] x")
+    (item,) = parse_answer(json.dumps({"actions": [entry]}), date(2026, 9, 23), said)
     assert item == act("Send it (next week)", "Bo")  # no invented time, no guessed date
     entry |= {"due": "on Friday", "time": "00:00:05"}
-    (item,) = parse_answer(json.dumps({"actions": [entry]}), date(2026, 9, 23), "[00:00:05] x")
+    (item,) = parse_answer(json.dumps({"actions": [entry]}), date(2026, 9, 23), said)
     assert (item.due, item.at) == ("2026-09-25", 5)
     assert parse_answer('{"actions": [], "decisions": []}') == []
+
+
+@pytest.mark.parametrize(
+    "due, source, expected",
+    [
+        ("2026-10-08", "by 8 October", act("a")),  # worked out by the model
+        ("2026-10-08", "by 2026-10-08", act("a", due="2026-10-08")),
+        ("8 October", "BY 8\u00a0 october.", act("a", due="2026-10-08")),
+        ("by Friday", "on Friday", act("a (by Friday)")),  # other words: they stay words
+        ("Friday", "no day", act("a")),
+        ("8 October", "18 October", act("a")),
+        ("before Friday", "before Friday", act("a (before Friday)")),
+    ],
+)
+def test_a_deadline_must_be_in_the_text(due, source, expected):
+    answer = json.dumps({"actions": [{"text": "a", "due": due}]})
+    assert parse_answer(answer, date(2026, 9, 23), source) == [expected]
+
+
+def test_half_a_character_in_an_answer_costs_only_itself():
+    answer = r'{"actions": [{"text": "a\ud800b", "owner": "Bo\udc00"}, {"text": "c"}]}'
+    found = parse_answer(answer)
+    assert found == [act("ab", "Bo"), act("c")]
+    merge(None, found).encode("utf-8")
 
 
 @pytest.mark.parametrize(
@@ -380,7 +443,7 @@ def test_values_are_checked():
         ("på fredag", "2026-09-25"),
         ("senast på fredag kl 15", "2026-09-25"),
         ("by Tuesday", "2026-09-29"),
-        ("före torsdag", "2026-09-24"),
+        ("till torsdag", "2026-09-24"),
         ("i morgon", "2026-09-24"),
         ("the day after tomorrow", "2026-09-25"),
         ("om två veckor", "2026-10-07"),
@@ -401,6 +464,9 @@ def test_values_are_checked():
         ("2026-09-01", None),
         ("1 september", None),
         ("before the holidays", None),
+        ("before Friday", None),
+        ("innan fredag", None),
+        ("före den 8 januari", None),
         ("", None),
     ],
 )
@@ -443,7 +509,7 @@ def model(monkeypatch):
         def __init__(self):
             self.sent = []
             self.answers = {
-                "polish": "# Shipping\n\nErik fixes it. (00:00:01)\n\nWe ship. (00:00:04)",
+                "polish": "# Shipping\n\nErik fixes it by Friday. (00:00:01)\n\nWe ship.",
                 "tags": '["x"]',
                 "actions": ANSWER,
                 "summary": "## Sum",
@@ -485,7 +551,7 @@ def test_whole_chain(tmp_path, session, model):
     assert text.index("mic2md:summary") < text.index("mic2md:actions") < text.index("# Shipping")
     assert split_front_matter(text)[0]["actions_model"] == "m"
     sent = {step: (system, user) for step, system, user in model.sent}
-    assert "ask Bo" in sent["actions"][1] and "Erik fixes it." in sent["actions"][1]
+    assert "ask Bo" in sent["actions"][1] and "Erik fixes it by Friday." in sent["actions"][1]
     assert "Key decisions" not in sent["summary"][0]
     assert llm.ACTIONS_LISTED_RULE in sent["summary"][0]
     assert all("[ ]" not in user for _, user in sent.values())
@@ -553,3 +619,61 @@ def test_long_texts_are_read_in_parts(monkeypatch):
     found = actions.suggest(text, "sv", notes=["[00:00:01] min not"])
     assert len(asked) > 2 and sum("min not" in a for a in asked) == 1
     assert found[0] == act("Boka lokalen till festen", "Bo") and len(found) == len(asked) + 1
+
+
+def _parts_of(text):
+    """(summary with its markers, actions block with its markers, the rest)"""
+    a, b = text.index("<!-- mic2md:summary"), text.index("<!-- /mic2md:summary -->") + 24
+    c, d = text.index(ACTIONS_OPEN), text.index(ACTIONS_CLOSE) + len(ACTIONS_CLOSE)
+    return text[a:b], text[c:d], text[:a], text[d:]
+
+
+@pytest.mark.parametrize("steps", [["polish"], ["actions"], ["summary"], STEPS])
+@pytest.mark.parametrize("closed", [True, False])
+def test_a_list_moved_into_the_summary_survives(tmp_path, session, model, steps, closed):
+    _run(session, tmp_path)
+    text = session.read_text().replace("- [ ] Fix", "- [x] Fix")
+    summary, block, front, rest = _parts_of(text)
+    inside = summary.replace(
+        "<!-- /", f"{block if closed else block[: -len(ACTIONS_CLOSE)]}\n<!-- /"
+    )
+    session.write_text(front + inside + rest)
+    assert _run(session, tmp_path, steps).done == steps
+    text = session.read_text()
+    assert text.count(ACTIONS_OPEN) == text.count(ACTIONS_CLOSE) == 1
+    assert text.count("- [x] Fix the login bug") == text.count("- Ship in January") == 1
+    assert text.count("mic2md:suggested") == 1 and "- [ ]" not in text
+    assert extract_summary(text) == "## Sum" and readable_body(text).startswith("# Shipping")
+    assert text.index("/mic2md:summary") < text.index(ACTIONS_OPEN) < text.index("# Shipping")
+
+
+@pytest.mark.parametrize("steps", [["polish"], ["summary"], ["actions", "summary"]])
+def test_task_lines_moved_into_the_summary_survive(tmp_path, session, model, steps):
+    _run(session, tmp_path)
+    text = session.read_text()
+    line = next(x for x in text.splitlines() if x.startswith("- [ ] Fix"))
+    done = line.replace("[ ]", "[x]")
+    moved = text.replace(f"{line}\n", "").replace(
+        "## Sum\n", f"## Sum\n\n{done}\n  - how\n\nEnd.\n"
+    )
+    session.write_text(moved)
+    assert _run(session, tmp_path, steps).done == steps
+    text = session.read_text()
+    assert f"{done}\n  - how\n" in extract_actions(text) and text.count("Fix the login bug") == 1
+    assert "[x]" not in extract_summary(text)
+    if steps != ["polish"]:
+        assert extract_summary(text) == "## Sum"
+    # Without a block there is one now.
+    session.write_text(
+        moved.replace(extract_actions(moved), "").replace(f"{ACTIONS_OPEN}\n\n{ACTIONS_CLOSE}", "")
+    )
+    assert _run(session, tmp_path, ["summary"]).done == ["summary"]
+    assert extract_actions(session.read_text()) == f"## Actions\n\n{done}\n  - how"
+
+
+def test_the_models_own_checkboxes_are_not_the_users(tmp_path, session, model):
+    model.answers["summary"] = "## Next\n\n- [ ] Call Bo\n"
+    for _ in range(2):
+        _run(session, tmp_path, ["summary"])
+        assert extract_actions(session.read_text()) is None
+        assert extract_summary(session.read_text()) == "## Next\n\n- Call Bo"

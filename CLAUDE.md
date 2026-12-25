@@ -197,10 +197,12 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   the only store: Obsidian and `PATCH /api/sessions/{id}/actions/{n}` edit the same lines. The comment
   `mic2md:suggested` holds hashes of what the LLM wrote. A line that still matches is the LLM's and
   `merge()` may replace it; any other line is the user's and is never changed, dropped or doubled, and
-  what the user edited or removed isn't suggested again. `writer.find_actions` also finds a block that
-  has lost a marker. `parse_document` strips it, so it never reaches a model. Text from outside goes
-  through `clean_text`/`clean_owner`. The model gives deadlines as they were said; only
-  `deadlines.resolve` makes dates. A summary of a session that has been through this step
+  what the user edited (also by indenting) or removed isn't suggested again. `writer.find_actions` also
+  finds a block that has lost a marker. A block or task lines that the user moved into the summary go
+  back to the block before the summary is replaced (`writer._rescue_actions`), so `insert_summary` makes
+  the model's own checkboxes plain list items. `parse_document` strips the block, so it never reaches a
+  model. Text from outside goes through `clean_text`/`clean_owner`. The model gives deadlines as they
+  were said: words that aren't in what it read are dropped, and only `deadlines.resolve` makes dates. A summary of a session that has been through this step
   (`actions_model:`) gets a prompt without decisions and actions (`llm.summary_prompt`).
 - **Typed notes**: `n` while recording opens an editor (`RecordingScreen.handle_keys`, keys from
   `keys.KeyReader`, which uses cbreak so Ctrl+C still works) and saves with
@@ -236,7 +238,8 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   everything under `/api` needs the key. Raise `errors.ApiError(status, code, message)`; never put
   request input or paths in a message. Turn an id into a path only with `index.find_session`.
   HTML comes only from `server.markdown.render`. List items of sensitive sessions have no title,
-  tags or participants, and their actions and decisions no text or owner. Every `StreamingResponse` goes through `app.state.lifecycle.stream(...)`, or
+  tags or participants, and their actions and decisions no text or owner, and no deadline that
+  isn't a date. Decide that from the bytes you read, not from an item listed earlier. Every `StreamingResponse` goes through `app.state.lifecycle.stream(...)`, or
   Ctrl+C hangs; work before stopping goes in `lifecycle.on_stop(...)`. Never send the key to a
   server that hasn't proved that it knows it (`running.login_code`). FastAPI's docs pages (CDN), telemetry and uvicorn's access log stay off. A new part of the
   API is a module with `create_router(...)`, included in `create_app`.
@@ -328,8 +331,8 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   if the text needs it, the model has it (`/api/show`) and the computer has ~24 GB of memory. It drops
   what doesn't fit without a word, so we send `truncate: false, shift: false`, and check the token
   counts of its last message for versions that don't know those. `TooLong` makes the step start again
-  with shorter parts, at most twice. One failed part fails the step. `before_part` asks for consent
-  again before each further part. A new step must go through `Calls` too.
+  with shorter parts, at most twice. One failed part fails the step. `Calls.chat` calls `before_part`
+  (consent, `before_send`) before every call of a step but its first, also after starting over. A new step must go through `Calls` too.
 - **Fullscreen view** (default; `--no-fullscreen`, or stderr not a TTY, gives the inline
   status line): `cli.Screen` (KeyReader + `Live(screen=True)`) on the alternate screen.
   `_record` puts it on the caller's `ExitStack`, so it stays up from recording through

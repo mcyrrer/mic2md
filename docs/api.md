@@ -116,7 +116,7 @@ Actions of every session, newest session first:
 `status` is `all` (default), `open`, `done` or `unconfirmed` (open, with an owner that only the LLM has
 suggested). `counts` is always for everything. `session` is an item as in `GET /api/sessions`.
 
-Actions of **sensitive sessions** have an empty `text` and `owner` here; `GET /api/sessions/{id}` has them.
+Actions of **sensitive sessions** have an empty `text` and `owner` here, and an empty `due` if it isn't a date; `GET /api/sessions/{id}` has them.
 
 ### `GET /api/decisions`
 

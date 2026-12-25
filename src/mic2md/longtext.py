@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Iterable, Iterator
+from collections import Counter
+from collections.abc import Iterable, Iterator, Sequence
 
 from mic2md.writer import drop_gaps
 
@@ -109,13 +110,34 @@ def last_heading(document: str) -> str:
 
 # A paragraph shorter than this can be said twice ("Yes, exactly.").
 _MIN_REPEATED = 40
+_BLANK = re.compile(r"\n\s*\n")
+_WORD = re.compile(r"[^\W\d_]+")
 
 
-def join(parts: Iterable[str]) -> str:
+def _begins_with(source: str, words: list[str]) -> bool:
+    """Whether about these words were said at the start of the raw text ``source``."""
+    count = len(words)
+    start = _WORD.findall(source[: 40 * count + 400].casefold())[: 2 * count + 20]
+    return (Counter(words) & Counter(start)).total() >= 0.7 * count
+
+
+def _repeated(blocks: list[str], document: str, source: str) -> int:
+    """How many of the first blocks of a part only repeat the very end of the document."""
+    first = [" ".join(b.split()) for b in blocks]
+    ended = [" ".join(b.split()) for b in _BLANK.split(document[-4000:])]
+    for count in range(min(len(first), len(ended)), 0, -1):
+        run = " ".join(first[:count])
+        if len(run) >= _MIN_REPEATED and first[:count] == ended[-count:]:
+            return 0 if _begins_with(source, _WORD.findall(run.casefold())) else count
+    return 0
+
+
+def join(parts: Iterable[str], sources: Sequence[str] = ()) -> str:
     """One document of the polished parts: one title, no heading twice in a row, and without
-    paragraphs that a part repeats from the end of the one before it."""
+    what a part repeats from the very end of the one before it. ``sources`` are the raw texts of
+    the parts: what was really said again there stays."""
     document = ""
-    for part in parts:
+    for number, part in enumerate(parts):
         if not document:
             document = part.strip()
             continue
@@ -124,10 +146,9 @@ def join(parts: Iterable[str]) -> str:
         for line in part.strip().splitlines():
             fenced ^= line.lstrip().startswith("```")
             lines.append("#" + line if line.startswith("# ") and not fenced else line)
-        blocks = re.split(r"\n\s*\n", "\n".join(lines))
-        ended = [" ".join(b.split()) for b in re.split(r"\n\s*\n", document[-4000:])]
-        while blocks and len(b := " ".join(blocks[0].split())) >= _MIN_REPEATED and b in ended:
-            del blocks[0]
+        blocks = _BLANK.split("\n".join(lines))
+        source = sources[number] if number < len(sources) else ""
+        del blocks[: _repeated(blocks, document, source)]
         if blocks and blocks[0].startswith("## "):
             heading, _, rest = blocks[0].partition("\n")
             if _heading_text(heading) == last_heading(document).casefold():
