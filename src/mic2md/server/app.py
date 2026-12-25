@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import mimetypes
@@ -21,11 +22,15 @@ from starlette.exceptions import HTTPException
 from starlette.staticfiles import StaticFiles
 from starlette.types import Receive, Scope, Send
 
-from mic2md import __version__, llm
-from mic2md.server import auth, errors, sessions
+from mic2md import __version__, llm, meetings
+from mic2md.pipeline import LlmConfig
+from mic2md.server import auth, errors, inputs, jobs, recordings, sessions
 from mic2md.server.auth import AccessMiddleware, Auth, is_api
+from mic2md.server.cloud import CloudGuard
 from mic2md.server.lifecycle import Lifecycle, Server
-from mic2md.server.schemas import ErrorBody, Status
+from mic2md.server.recordings import RecordingDeps
+from mic2md.server.schemas import ErrorBody, Settings, Status
+from mic2md.transcriber import GLOSSARY_FILE, read_glossary
 
 STATIC_DIR = Path(__file__).with_name("static")
 # With nosniff, a script with the wrong type doesn't run; don't depend on the system's table.
@@ -43,7 +48,12 @@ class Deps:
     llm_url: str = llm.DEFAULT_URL
     static_dir: Path = STATIC_DIR
     check_llm: Callable[..., None] = llm.check
-    is_recording: Callable[[], bool] = field(default=lambda: False)
+    recording: RecordingDeps = field(default_factory=RecordingDeps)
+    find_meetings: Callable[[], list[meetings.Meeting]] = meetings.current_meetings
+    glossary: Path | None = None  # None: glossary.txt in the output folder
+
+    def llm_config(self) -> LlmConfig:
+        return LlmConfig(self.backend, self.model, self.llm_url)
 
 
 class LlmStatus:
@@ -63,12 +73,17 @@ class LlmStatus:
             self._check()
             result = (True, "")
         except llm.LLMError as e:
-            result = (False, str(e))
+            result = (False, errors.public_text(str(e)))
         except Exception as e:  # e.g. something other than Ollama answers on that port
             result = (False, f"The LLM check failed ({type(e).__name__}).")
         with self._lock:
             self._result, self._at, self._running = result, time.monotonic(), None
         done.set()
+
+    def forget(self) -> None:
+        """Check again at the next ``get``."""
+        with self._lock:
+            self._at = float("-inf")
 
     def get(self) -> tuple[bool, str]:
         with self._lock:
@@ -83,11 +98,30 @@ class LlmStatus:
             return self._result or (False, "Still checking whether the LLM is available.")
 
 
-def _status_router(output_dir: Path, deps: Deps) -> APIRouter:
+class CloudAndLlm(LlmStatus):
+    """Also whether the text leaves this computer, as the one place where the user reads it."""
+
+    def __init__(self, deps: Deps) -> None:
+        super().__init__(self._look)
+        self._deps = deps
+        self.guard = CloudGuard(deps.llm_config, check_llm=deps.check_llm, on_changed=self.forget)
+        self._passed_on = False  # by an Ollama on this computer
+
+    def _look(self) -> None:
+        cfg = self._deps.llm_config()
+        self._passed_on = self.guard.leaves(cfg, timeout=1.0) is True
+        self._deps.check_llm(cfg.url, cfg.model, timeout=1.0, backend=cfg.backend)
+
+    @property
+    def cloud(self) -> bool:
+        cfg = self._deps.llm_config()
+        return llm.leaves_machine(cfg.backend, cfg.model, cfg.url) or self._passed_on
+
+
+def _status_router(
+    output_dir: Path, deps: Deps, llm_status: CloudAndLlm, is_recording: Callable[[], bool]
+) -> APIRouter:
     router = APIRouter(prefix="/api")
-    llm_status = LlmStatus(
-        lambda: deps.check_llm(deps.llm_url, deps.model, timeout=1.0, backend=deps.backend)
-    )
 
     @router.get("/status")
     def status() -> Status:
@@ -98,11 +132,16 @@ def _status_router(output_dir: Path, deps: Deps) -> APIRouter:
             output_dir=str(output_dir),
             backend=deps.backend,
             model=deps.model,
-            cloud=llm.leaves_machine(deps.backend, deps.model, deps.llm_url),
+            cloud=llm_status.cloud,
             llm_ok=ok,
             llm_message=message,
-            recording=deps.is_recording(),
+            recording=is_recording(),
         )
+
+    @router.get("/settings")
+    def settings() -> Settings:
+        """What the web UI needs at the start. Nothing can be set yet."""
+        return Settings(ui_language=None)
 
     return router
 
@@ -122,6 +161,23 @@ def _static(static_dir: Path) -> Callable:
         await files(scope, receive, send)
 
     return serve
+
+
+async def _in_thread(work: Callable[[], None]) -> None:
+    """Wait for ``work`` in a thread of its own: the usual ones can all be busy."""
+    loop = asyncio.get_running_loop()
+    done = asyncio.Event()
+
+    def run() -> None:
+        try:
+            work()
+        except Exception as e:
+            logging.getLogger("mic2md.server").error("Stopping failed (%s)", type(e).__name__)
+        finally:
+            loop.call_soon_threadsafe(done.set)
+
+    threading.Thread(target=run, name="mic2md-stop", daemon=True).start()
+    await done.wait()
 
 
 def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
@@ -145,12 +201,41 @@ def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
     )
     app.state.lifecycle = Lifecycle()
     errors.install(app)
-    store = sessions.SessionStore(output_dir)
+    llm_status = CloudAndLlm(deps)
+
+    def terms() -> list[str]:
+        try:
+            return read_glossary(deps.glossary or output_dir / GLOSSARY_FILE)
+        except (OSError, UnicodeDecodeError):  # usually there is none
+            return []
+
+    job_manager = jobs.JobManager(
+        output_dir,
+        llm_status.guard,
+        terms=terms,
+        keep_original=deps.recording.config.keep_raw,
+    )
+    recorder = recordings.RecordingManager(
+        output_dir, llm_status.guard, job_manager, deps.recording, terms
+    )
+    store = sessions.SessionStore(output_dir, job_manager.latest)
+    lifecycle = app.state.lifecycle
+
+    async def save() -> None:
+        await _in_thread(lambda: recorder.shutdown(lambda: lifecycle.impatient))
+        await asyncio.sleep(0.1)  # let the streams pass on how it ended
+
+    lifecycle.on_stop(save, essential=True)
     # Only for openapi.json: the middleware does the checking.
     documented = [Depends(HTTPBearer(auto_error=False, description="The key in the key file."))]
     for router in (
-        _status_router(output_dir, deps),
+        _status_router(output_dir, deps, llm_status, lambda: recorder.active),
         sessions.create_router(store),
+        inputs.create_router(
+            recorder.devices, inputs.CalendarLookup(deps.find_meetings), lifecycle
+        ),
+        recordings.create_router(recorder, lifecycle),
+        jobs.create_router(store, job_manager, recorder.is_current),
         auth.create_code_router(deps.auth),
     ):
         app.include_router(router, dependencies=documented)

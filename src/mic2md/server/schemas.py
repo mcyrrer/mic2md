@@ -4,11 +4,11 @@ Times in a recording are whole seconds, dates are ISO 8601."""
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
 
-from mic2md.writer import SessionType
+from mic2md.writer import DEFAULT_TYPE, MAX_NOTE_CHARS, MAX_TAGS, SessionType
 
 StepName = Literal["polish", "tags", "actions", "summary"]
 
@@ -124,3 +124,111 @@ class TagCount(BaseModel):
 
 class TagList(BaseModel):
     items: list[TagCount]
+
+
+# Recording
+
+
+class RecordedLine(BaseModel):
+    id: int
+    at: int | None
+    text: str
+    uncertain: list[str]
+
+
+RecordingState = Literal[
+    "idle", "loading", "recording", "finishing", "processing", "done", "failed"
+]
+
+
+class Recording(BaseModel):
+    state: RecordingState = "idle"
+    session_id: str | None = None
+    title: str = ""
+    type: SessionType = DEFAULT_TYPE
+    language: str = ""
+    participants: list[str] = []
+    tags: list[str] = []
+    sensitive: bool = False
+    elapsed: int = 0
+    lines: list[RecordedLine] = []
+    notes: list[Note] = []
+    partial: str = ""
+    steps: list[Step] = []
+    error: ErrorDetail | None = None
+
+
+class StateEvent(BaseModel):
+    state: RecordingState
+    session_id: str | None
+    elapsed: int
+    error: ErrorDetail | None
+
+
+class PartialEvent(BaseModel):
+    text: str
+
+
+class LevelEvent(BaseModel):
+    level: float
+    speaking: bool
+
+
+class Request(BaseModel):
+    """A misspelled field is refused: ``sensitve: true`` must not pass unnoticed."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+Name = Annotated[str, StringConstraints(max_length=200)]
+
+
+class NewRecording(Request):
+    title: Name = ""
+    participants: Annotated[list[Name], Field(max_length=200)] = []
+    type: SessionType = DEFAULT_TYPE
+    language: Literal["en", "sv"] = "en"
+    device: Annotated[str, StringConstraints(max_length=500)] | None = None
+    tags: Annotated[list[Name], Field(max_length=MAX_TAGS)] = []
+    sensitive: StrictBool = False
+    allow_cloud: StrictBool = False
+    use_llm: StrictBool = True
+    cloud_shown: StrictBool
+
+
+class NewNote(Request):
+    text: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_NOTE_CHARS)
+    ]
+
+
+class NewJob(Request):
+    steps: Annotated[list[Literal["polish", "tags", "summary"]], Field(min_length=1, max_length=4)]
+    allow_cloud: StrictBool = False
+    cloud_shown: StrictBool
+
+
+class Device(BaseModel):
+    id: str
+    name: str
+    default: bool
+
+
+class DeviceList(BaseModel):
+    items: list[Device]
+
+
+class CalendarEvent(BaseModel):
+    title: str
+    participants: list[str]
+    start: str | None
+    end: str | None
+
+
+class Calendar(BaseModel):
+    items: list[CalendarEvent]
+    error: str | None
+
+
+class Settings(BaseModel):
+    ui_language: Literal["sv", "en"] | None

@@ -23,7 +23,7 @@ from mic2md import engine as engine_module
 from mic2md.audio import MicStream, list_input_devices
 from mic2md.engine import AlreadyRecording, RecordingConfig, RecordingEngine
 from mic2md.pipeline import LlmConfig
-from mic2md.transcriber import read_glossary, word_key
+from mic2md.transcriber import GLOSSARY_FILE, read_glossary, word_key
 from mic2md.ui import LiveView, LlmProgress, highlight_uncertain
 from mic2md.writer import (
     DEFAULT_TYPE,
@@ -133,7 +133,6 @@ AllowCloudOpt = Annotated[
         help="Let this run send sensitive sessions to a cloud LLM without asking.",
     ),
 ]
-GLOSSARY_FILE = "glossary.txt"
 GlossaryOpt = Annotated[
     Path | None,
     typer.Option(
@@ -1680,6 +1679,36 @@ def reindex(
     console.print(f"[green]✔ Updated[/] {index.update(output_dir)}", soft_wrap=True)
 
 
+def _web_config(ctx: typer.Context, keep_raw: bool) -> RecordingConfig:
+    """What recordings from the web page have in common: options given before ``web`` (or their
+    variables) that the form doesn't ask for."""
+    opts = (ctx.obj or {}).get(RECORD_KEY) or RecordOptions()
+    path = opts.model_path.expanduser() if opts.model_path else None
+    return RecordingConfig(
+        model_size=opts.model_size,
+        model_path=path,
+        model_name=path.stem if path else "",
+        beam_size=opts.beam_size,
+        vad=opts.vad.value,
+        threshold=opts.threshold,
+        silence_ms=opts.silence_ms,
+        keep_raw=keep_raw,
+    )
+
+
+def _tell(message: str) -> None:
+    with suppress(OSError):  # the terminal window may have been closed
+        console.print(message, highlight=False, markup=False, soft_wrap=True)
+
+
+def _rescue(lines: list[str]) -> None:
+    """Show the text that the server couldn't write to the disk. Not in a log file."""
+    if console.is_terminal:
+        _tell("These lines are not in the file:")
+        for line in lines:
+            _tell(line)
+
+
 @app.command("web")
 def web(
     ctx: typer.Context,
@@ -1706,8 +1735,12 @@ def web(
     ollama_url: Annotated[
         str, typer.Option("--ollama-url", envvar="OLLAMA_HOST", help="Ollama server URL.")
     ] = llm.DEFAULT_URL,
+    glossary: GlossaryOpt = None,
+    keep_raw: KeepRawOpt = True,
 ) -> None:
-    """Serve your sessions as a web page and an API on 127.0.0.1 (Ctrl+C stops it).
+    """Record and read your sessions in a web page, with an API, on 127.0.0.1.
+
+    Ctrl+C stops the server; a recording in progress is saved first.
 
     The browser is signed in with a link that works once. Other programs use the key in the file
     that is printed at the start; see docs/api.md. If mic2md already runs on the port, this only
@@ -1726,6 +1759,8 @@ def web(
     llm_model = _inherit(ctx, "llm_model", llm_model) or llm.default_model(backend.value)
     ollama_url = _inherit(ctx, "ollama_url", ollama_url)
     output_dir = _inherit(ctx, "output_dir", output_dir).expanduser()
+    glossary = _inherit(ctx, "glossary", glossary)
+    keep_raw = _inherit(ctx, "keep_raw", keep_raw)
     if not output_dir.is_dir():
         console.print(f"[red]No such folder:[/] {output_dir}")
         raise typer.Exit(1)
@@ -1761,6 +1796,9 @@ def web(
     with sock:
         port = sock.getsockname()[1]
         deps = server.Deps(auth, backend.value, llm_model, ollama_url)
+        deps.glossary = glossary.expanduser() if glossary else None
+        deps.recording.config = _web_config(ctx, keep_raw)
+        deps.recording.say, deps.recording.rescue = _tell, _rescue
         web_app = server.create_app(output_dir, port=port, deps=deps)
         url = f"http://127.0.0.1:{port}"
         where = escape(str(output_dir))

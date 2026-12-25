@@ -52,9 +52,10 @@ export default {
     function drawNotice() {
       const busy = retry?.busy || session.job?.status === "running";
       const failed = session.failed_steps.length > 0;
-      fill(notice, (failed || busy || retry?.message) && h("div", { class: "note split" },
+      const why = session.job?.status === "failed" ? jobMessage(session.job) : "";
+      fill(notice, (failed || busy || retry?.message || why) && h("div", { class: "note split" },
         h("div", null, failed && h("p", { class: "warn" }, failedText(session.failed_steps)),
-          h("p", { role: "status" }, busy ? t("process_running") : retry?.message)),
+          h("p", { role: "status" }, busy ? t("process_running") : retry?.message || why)),
         failed && !busy && h("button", { type: "button", id: "retry", class: "pri", onclick: again }, t("retry"))));
     }
 

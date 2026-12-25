@@ -21,6 +21,7 @@ uv run mic2md --no-llm -m base.en     # quick run: small model, no Ollama
 uv run pytest                         # unit tests (no mic, model or Ollama needed)
 uv run ruff check . && uv run ruff format .
 node tests/ui/ui.test.js              # web UI in Chromium against a fake API (needs Playwright)
+node tests/ui/real.test.js            # the same UI against the real server, with fake mic, Whisper, Ollama
 python tests/ui/fake_server.py --demo # click around in the web UI with a simulated recording
 uv tool install --reinstall .         # install/update the global `mic2md` command
 ```
@@ -59,6 +60,12 @@ src/mic2md/
     lifecycle.py  Lifecycle: hooks and streams when the server stops; Server (uvicorn subclass)
     running.py    login_code(): sign in at a server that already runs on the port
     sessions.py   SessionStore (list with cache, one session) and its router
+    recordings.py RecordingManager (one recording: engine, then LLM steps) and its router
+    feed.py       Feed: events from the recording thread to SSE listeners, with ids and replay
+    jobs.py       JobManager: LLM steps on a session in a thread, and its router
+    cloud.py      CloudGuard: agree() when the user asks, verify() just before sending
+    inputs.py     microphones and calendar for the form
+    lifecycle.py  hooks when the server stops, and the end of streams
     schemas.py, errors.py, markdown.py; static/ is the UI
   server/static/  The web UI: index.html, app.css, fonts/ and ES modules in js/. No build step or
                   libraries. `app.js` has the routes, `shell.js` the menu and polling, `notes.js`
@@ -197,6 +204,19 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   Ctrl+C hangs; work before stopping goes in `lifecycle.on_stop(...)`. Never send the key to a
   server that hasn't proved that it knows it (`running.login_code`). FastAPI's docs pages (CDN), telemetry and uvicorn's access log stay off. A new part of the
   API is a module with `create_router(...)`, included in `create_app`.
+- **Recording in the server**: `RecordingManager` changes its state and publishes the event under one
+  `feed.lock`, so that a snapshot and the events after it fit together; nothing slow may run under it.
+  `state` only goes forward. The engine's `done`/`failed` isn't shown: `_follow` sets the last
+  state when the LLM steps are over. `partial`, `level` and step progress go through `publish_latest`.
+  Error texts to the browser or the log are fixed ones or go through `errors.public_text`.
+  PortAudio is restarted to find new devices (`list_input_devices(refresh=True)`) only when nothing
+  records, under `_sound`.
+- **Stopping the server**: `lifecycle.on_stop(hook, essential=True)` is waited for however often Ctrl+C
+  is pressed; saving a recording and ending the LLM steps is such a hook. SIGTERM and SIGHUP do the same.
+  Every `StreamingResponse` goes through `lifecycle.stream`.
+- **Cloud in the server**: `CloudGuard.agree` compares `cloud_shown` with the truth and returns a `Consent`
+  for one backend, model and address. `JobManager` calls `verify` before every run; it raises `Refused` when
+  the destination changed or can't be checked. Run LLM steps in the server only through `JobManager`.
 - **Cloud consent**: `pipeline.check_consent` decides, inside `process_session`; the commands
   ask `cli._may_send` first, so that you can say yes. For a sensitive session whose text would leave the computer (`llm.leaves_machine`: claude, copilot,
   Ollama on another host or an Ollama `*cloud` model; else `llm.is_remote_model` asks the server

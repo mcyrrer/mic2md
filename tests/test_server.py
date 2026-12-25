@@ -96,12 +96,28 @@ def _code(response):
 @pytest.mark.parametrize(
     "path",
     ["/api/status", "/api/sessions", "/api/sessions/x", "/api/tags", "/api/openapi.json"]
+    + ["/api/devices", "/api/calendar/current", "/api/settings", "/api/jobs/x"]
+    + ["/api/recordings/current", "/api/recordings/current/events"]
     + ["/api", "/api/", "/api/unknown", "/api/../api/sessions", "/%61pi/sessions"],
 )
 def test_api_needs_a_key(anonymous, path):
     r = anonymous.get(path)
     assert _code(r) == (401, "unauthorized")
     assert r.headers["www-authenticate"] == "Bearer"
+
+
+def test_every_call_in_the_api_needs_a_key(anonymous, client, auth):
+    """Also the ones that are added later."""
+    paths = client.get("/api/openapi.json").json()["paths"]
+    calls = [(method, path) for path, methods in paths.items() for method in methods]
+    assert ("post", "/api/recordings") in calls and len(calls) >= 15
+    for method, path in calls:
+        path = path.replace("{", "").replace("}", "")
+        assert _code(anonymous.request(method, path)) == (401, "unauthorized"), path
+        if method != "get":  # with the cookie alone, as another page could
+            anonymous.cookies.set("mic2md_session", auth.cookie)
+            assert _code(anonymous.request(method, path)) == (403, "forbidden"), path
+            anonymous.cookies.clear()
 
 
 @pytest.mark.parametrize(
@@ -865,13 +881,17 @@ def test_cli_opens_the_browser_and_takes_llm_options(out, tmp_path, monkeypatch)
         server, "create_app", lambda *a, **k: seen.append(k["deps"]) or create(*a, **k)
     )
     monkeypatch.setattr(server, "make_server", lambda app: Fake())
-    result = CliRunner().invoke(cli.app, ["-b", "claude", "web", "-o", str(out), "-p", "0"])
+    before = ["-b", "claude", "-m", "base.en", "--silence-ms", "500"]
+    args = [*before, "web", "-o", str(out), "-p", "0", "--no-keep-raw"]
+    result = CliRunner().invoke(cli.app, args)
     assert result.exit_code == 0, result.output
     assert re.fullmatch(r"http://127\.0\.0\.1:\d+/login\?code=\S{43,}", opened[0])
     code = opened[0].split("=")[1]
     assert code not in result.output  # only the browser gets it
     assert seen[0].auth.redeem(code)
     assert (seen[0].backend, seen[0].model) == ("claude", "sonnet")
+    config = seen[0].recording.config
+    assert (config.model_size, config.silence_ms, config.keep_raw) == ("base.en", 500, False)
 
 
 def _raw_request(port, head):

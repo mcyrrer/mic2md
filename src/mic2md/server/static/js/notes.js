@@ -65,7 +65,8 @@ export async function sendAll(stop) {
 
 /** Told about every known state. A draft whose recording is over goes to the box. */
 export function follow(rec, live) {
-  const same = recording?.id === rec.session_id;
+  // The id comes when the microphone opens; until then the recording has none.
+  const same = recording?.id === rec.session_id || (live && recording?.live && recording.id === null);
   const at = Math.floor(rec.elapsed ?? 0);
   if (recording?.live && draft.trim() && (!live || !same)) {
     keep({ id: recording.id, at: same ? at : recording.elapsed, text: draft.trim(), message: "" });

@@ -101,8 +101,10 @@ stdin and read stderr.
 
 - **`server/`** — `mic2md web`: a FastAPI app on `127.0.0.1` with a JSON API for the sessions and the
   static web UI. `auth.py` checks every request in one middleware, `sessions.py` reads the files (the
-  list is cached per file by time and size), `markdown.py` makes harmless HTML. Holds no state of its
-  own that matters: Markdown files stay the source of truth. Imported only by that command.
+  list is cached per file by time and size), `markdown.py` makes harmless HTML. `recordings.py` owns the
+  one recording: the engine's events go through `feed.py` to any number of browsers, and `jobs.py` runs
+  the LLM steps in threads after `cloud.py` has checked where the text goes. State is only kept in
+  memory: Markdown files stay the source of truth. Imported only by that command.
 - **`settings.py`** — The user's config folder and the API key in it.
 
 ## Key Use Cases
@@ -141,7 +143,8 @@ stdin and read stderr.
    free session-name slot; the original file is never modified or deleted.
 7. **Models** (`mic2md models`) — Lists the Whisper model registry and cache status;
    pure read, no recording/LLM involved.
-8. **Web** (`mic2md web` / `w`) — Serves the UI and the API until Ctrl+C. Reads only.
+8. **Web** (`mic2md web` / `w`) — Serves the UI and the API until Ctrl+C: reads
+   sessions, records, and runs LLM steps. Ctrl+C during a recording saves it first.
 
 ## Domain Rules & Invariants
 

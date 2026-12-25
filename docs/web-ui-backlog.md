@@ -143,15 +143,19 @@ tests, and the API is documented in `docs/api.md` and
 
 ### 8. API: recording and live text (L)
 
-- [ ] `POST /api/recordings` with title, participants, type, language, mic, tags and sensitive.
+- [x] `POST /api/recordings` with title, participants, type, language, mic, tags and sensitive.
   A second start gives 409.
-- [ ] `GET /api/recordings/current`, `.../events` (SSE), `POST .../notes`, `POST .../stop`.
-- [ ] `GET /api/calendar/current` and `GET /api/devices` for the form.
-- [ ] After stop, the pipeline runs as a job whose state survives a page reload.
-- [ ] Stopping the server during a recording saves the text first.
+- [x] `GET /api/recordings/current`, `.../events` (SSE), `POST .../notes`, `POST .../stop`.
+- [x] `GET /api/calendar/current` and `GET /api/devices` for the form.
+- [x] After stop, the pipeline runs as a job whose state survives a page reload.
+- [x] Stopping the server during a recording saves the text first.
 
 **Done when:** a script can start, follow, annotate and stop a recording, and a client that
 reconnects gets the lines it missed.
+
+*Still to do by hand: a recording on a Mac. Tried so far on Linux, with a fake mic, Whisper and Ollama:
+the microphone and calendar permissions, the list of microphones when one is plugged in, and whether live
+text keeps up with the server in the same process.*
 
 ### 9. UI: shell and overview (M)
 

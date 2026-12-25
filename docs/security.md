@@ -13,7 +13,7 @@ without their knowledge, and (4) a web page or another local user reaching `mic2
 
 ## The local web server
 
-`mic2md web` (`src/mic2md/server/`) can read every session, so each request is checked before
+`mic2md web` (`src/mic2md/server/`) can read every session and turn on the microphone, so each request is checked before
 anything else sees it (`auth.AccessMiddleware`):
 
 - **Address**: the socket is bound to `127.0.0.1`. Other computers can't connect.
@@ -35,6 +35,19 @@ anything else sees it (`auth.AccessMiddleware`):
 - **Content**: Markdown is rendered with HTML and images off, and only `http`, `https`, `mailto` and
   `#fragment` links. The content security policy allows only the server's own files and no inline
   script or style.
+- **Recording**: only through a call with the key or the cookie, like everything else. It goes on when
+  the browser is closed, so look at the terminal or the page to know that it has stopped.
+- **Cloud**: the server decides, not the page (`server/cloud.py`). A request says what the user was
+  shown, and is refused if that is no longer true; a sensitive session also needs `allow_cloud`. It
+  is checked again just before the text is sent: if the backend, model or address is another one
+  than the user accepted, or Ollama doesn't say where the model runs, nothing is sent. An Ollama that
+  starts to pass a model on between that check and the call isn't noticed for sessions that aren't sensitive.
+- **Stopping**: Ctrl+C, SIGTERM and closing the terminal window save the recording first, also when
+  pressed again, and end `claude` or `copilot` with the server.
+- **Error texts** are the server's own, or cut to what can't hold a path, a password from a URL or
+  output of a model (`errors.public_text`). Details of a failed `claude` or `copilot` are only shown by
+  the commands in the terminal. If the disk was full when the server stops, the lines that are not in
+  the file are printed, but only to a terminal.
 - **Leaks**: no access log (addresses hold codes and search text), no FastAPI telemetry, `no-store`
   on API answers, and errors never repeat what was sent.
 

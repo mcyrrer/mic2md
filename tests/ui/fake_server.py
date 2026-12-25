@@ -246,13 +246,14 @@ class Fake:
             "error": None,
         }
         self.devices = [
-            {"id": 1, "name": "MacBook Pro-mikrofon", "default": True},
-            {"id": 3, "name": "USB-mikrofon", "default": False},
+            {"id": "1:MacBook Pro-mikrofon", "name": "MacBook Pro-mikrofon", "default": True},
+            {"id": "3:USB-mikrofon", "name": "USB-mikrofon", "default": False},
         ]
         self.failures: dict[str, dict[str, Any]] = {}  # "GET /api/tags" -> status, code, times…
         self.jobs: dict[str, dict[str, Any]] = {}
         self.recording = idle()
         self.started = 0.0
+        self.next_id: str | None = None
         self.events: list[tuple[int, str, Any]] = []
         self.requests: list[dict[str, Any]] = []
         self.drop()
@@ -311,7 +312,7 @@ class Fake:
         elif name == "step":
             rec["steps"] = [s | data if s["name"] == data["name"] else s for s in rec["steps"]]
         elif name == "problem":
-            rec["error"] = data["message"]
+            rec["error"] = data
         self.events.append((len(self.events) + 1, name, data))
         for stream in self.streams:
             stream.put(self.events[-1])
@@ -320,6 +321,7 @@ class Fake:
         self.snapshot()
         if state == "recording":
             self.started = time.monotonic() - self.recording["elapsed"]
+            self.recording["session_id"] = self.next_id
         self.recording |= {"state": state} | changes
         self.emit(
             "state",
@@ -333,7 +335,8 @@ class Fake:
         self.events = []
         id = datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
         keys = ("title", "type", "language", "participants", "tags", "sensitive")
-        self.recording = idle() | {k: body[k] for k in keys} | {"session_id": id}
+        self.recording = idle() | {k: body[k] for k in keys}
+        self.next_id = id  # the recording has none until the microphone opens
         self.recording["steps"] = [
             {"name": name, "status": "waiting", "chars": 0}
             for name in ("polish", "tags", "summary")
@@ -359,7 +362,7 @@ class Fake:
         return self.snapshot()
 
     def add_note(self, text: str) -> dict[str, Any]:
-        if self.recording["state"] not in {"loading", "recording"}:
+        if self.recording["state"] != "recording":
             raise Problem(409, "not_recording", "Nothing is being recorded.")
         note = {"at": self.snapshot()["elapsed"], "text": text}
         self.emit("note", note)

@@ -43,6 +43,14 @@ No microphone, downloaded Whisper model, or running Ollama instance is required.
 - **`tests/ui/ui.test.js`** — not run by pytest. `node tests/ui/ui.test.js [name filter]` drives the
   web UI in Chromium with Playwright against `tests/ui/fake_server.py`, an in-memory stand-in for
   the API that uses the same security headers. `SHOTS=<folder>` saves screenshots.
+- **`tests/ui/real.test.js`** — the same browser against the real server, engine and pipeline:
+  `node tests/ui/real.test.js [name filter]`. `tests/ui/real_server.py` starts them with the fakes in
+  `tests/recording_fakes.py` (microphone, Whisper, an Ollama over HTTP) and takes orders on stdin, such as
+  "say this sentence". Every test has a server of its own. `python tests/ui/real_server.py --demo` prints a
+  sign-in link, to click around in a recording by hand.
+- **`test_recordings.py`** — recording and jobs through a real server on a free port, with the same fakes:
+  events, consent, failures, and signals to a real process. **`test_server_parts.py`** — the event feed,
+  consent and error texts on their own.
 - **`test_server.py`**, **`test_server_process.py`**, **`test_settings.py`** — the web server through FastAPI's `TestClient`
   (access rules, hostile files and Markdown), the key file, and one test that starts the real command
   and talks to it over a socket.

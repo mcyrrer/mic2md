@@ -242,7 +242,7 @@ test("record, take notes, stop and land on the session", async (page) => {
   const [call] = await calls("POST", "/api/recordings");
   assert.deepEqual(call.body, {
     title: "Planering av release 2.4", participants: ["Anna Berg", "Lund, Erik"], type: "meeting", language: "sv",
-    device: 3, tags: ["kund"], sensitive: false, allow_cloud: false, use_llm: true, cloud_shown: false,
+    device: "3:USB-mikrofon", tags: ["kund"], sensitive: false, allow_cloud: false, use_llm: true, cloud_shown: false,
   });
   await see(page, "#recbtn", "Inspelning pågår");
   await eventually(async () => assert.equal(await cmd("streams"), 1));
@@ -356,6 +356,18 @@ test("a failed recording shows its error and the way to what was saved", async (
   await see(page, "h1", "Översikt");
   await page.click("#recbtn");
   await see(page, "h1", "Ny inspelning"); // closed once is enough
+});
+
+test("a problem that passes is taken away; text that isn't on disk can be copied", async (page) => {
+  await startRecording(page);
+  await emit("line", { id: 1, at: 2, text: "Kanske inte sparat.", uncertain: [] });
+  await emit("problem", { code: "mic", message: "x" });
+  await see(page, "#view [role=alert]", "Är den ansluten?");
+  await cmd("state", { state: "recording", error: null });
+  await eventually(async () => assert.ok(!(await page.locator("#view").innerText()).includes("ansluten")));
+  await cmd("state", { state: "failed", error: { code: "disk", message: "x" } });
+  await see(page, "main", "Är den full?");
+  assert.equal(await page.inputValue("#unsaved"), "Kanske inte sparat.");
 });
 
 test("start errors are shown and the form is kept", async (page) => {

@@ -29,6 +29,7 @@ HALLUCINATIONS = {
 
 # Whisper's prompt holds about 224 tokens; leave room for the previous sentence.
 MAX_VOCABULARY_CHARS = 600
+GLOSSARY_FILE = "glossary.txt"  # in the output folder
 PREVIOUS_CHARS = 200
 
 # Whisper's encoder sees 30 s as 1500 frames. A partial only needs the frames for its audio

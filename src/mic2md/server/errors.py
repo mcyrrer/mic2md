@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -15,6 +17,27 @@ _BY_STATUS = {
     405: ("method_not_allowed", "This address doesn't support that method."),
     409: ("conflict", "The request conflicts with the current state."),
 }
+
+# What follows is output of a model or a program, which can repeat the transcript.
+_OUTPUT = re.compile(
+    r"\A(Ollama sent something unreadable|Ollama error|Ollama returned \d+"
+    r"|(?:claude|copilot) -p failed|Could not start `\w+`): .*",
+    re.S,
+)
+_CREDENTIALS = re.compile(r"://\S*@")
+MAX_ERROR_CHARS = 300
+_ERRNO = re.compile(r"\A\[Errno -?\d+\] ([^:]+)")
+_PATH = re.compile(r"""(['"])/.*?\1|(?<![\w:/])/[^\s'"]+""")
+
+
+def public_text(message: str) -> str:
+    """The message of an exception, fit for an answer or the log: no paths, no password from
+    a URL, and no text that a model or another program wrote."""
+    if m := _OUTPUT.match(message):
+        return f"{m[1]}. Run `mic2md polish` on the session in the terminal to see why."
+    if m := _ERRNO.match(message):
+        return m[1]
+    return _PATH.sub("…", _CREDENTIALS.sub("://", message))[:MAX_ERROR_CHARS]
 
 
 class ApiError(Exception):

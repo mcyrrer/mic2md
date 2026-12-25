@@ -458,6 +458,12 @@ function followRecording(page, first) {
       bars[BARS - 1].className = speaking ? "on" : "";
     }
 
+    function sendNote(e) {
+      e.preventDefault();
+      if (rec.state === "loading") noteProblem.textContent = t("note_wait"); // the text stays in the field
+      else notes.send();
+    }
+
     async function stopRecording() {
       if (busy) return;
       busy = true;
@@ -503,6 +509,8 @@ function followRecording(page, first) {
       },
       state() {
         loading.textContent = rec.state === "loading" ? t("loading_model") : "";
+        if (rec.state !== "loading" && noteProblem.textContent === t("note_wait")) noteProblem.textContent = "";
+        update.problem(); // a microphone that came back
         tick();
       },
       partial: () => keepBottom(() => { partial.textContent = rec.partial ? `${rec.partial}…` : t("listening"); }),
@@ -529,7 +537,7 @@ function followRecording(page, first) {
         h("div", { class: "cols" },
           h("section", { class: "stack tight" }, h("h2", null, t("live_text")), live),
           h("section", { class: "stack" }, h("h2", null, t("own_notes")),
-            h("form", { id: "noteform", class: "stack tight", onsubmit: (e) => { e.preventDefault(); notes.send(); } }, h("label", null, t("new_note"), note), noteProblem,
+            h("form", { id: "noteform", class: "stack tight", onsubmit: sendNote }, h("label", null, t("new_note"), note), noteProblem,
               h("div", null, h("button", null, t("save_note")))),
             noteList))),
     };
@@ -559,11 +567,20 @@ function followRecording(page, first) {
 
 // ---------------------------------------------------------------- failed
 
+/** After a problem with the disk, the text in the page may be all there is. */
+function unsavedText(rec) {
+  if (rec.error?.code !== "disk" || !rec.lines.length) return null;
+  const text = h("textarea", { id: "unsaved", readonly: true, rows: 10 });
+  text.value = rec.lines.map((line) => line.text).join("\n");
+  return h("label", null, t("unsaved_text"), text);
+}
+
 function showFailed(page, rec) {
   const { ctx } = page;
   stage(ctx, h("div", { class: "stack" }, h("h1", null, t("recording_failed")),
     h("p", { class: "note warn", role: "alert" }, errorText(rec.error)),
     h("p", null, t(rec.session_id ? "recording_failed_text" : "recording_failed_empty")),
+    unsavedText(rec),
     h("div", { class: "row" },
       rec.session_id && h("a", { class: "btn pri", href: sessionHash(rec.session_id) }, t("open_saved")),
       h("button", { type: "button", id: "again", onclick: () => {

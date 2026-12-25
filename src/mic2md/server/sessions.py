@@ -8,7 +8,7 @@ import os
 import re
 import threading
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -21,6 +21,7 @@ from mic2md.server import markdown
 from mic2md.server.errors import ApiError
 from mic2md.server.schemas import (
     ErrorBody,
+    Job,
     Line,
     Note,
     Session,
@@ -130,8 +131,10 @@ class SessionStore:
     """The session files, read when needed. Changes made by other programs show at once: a file's
     description is only reused while its times, size and inode are the same."""
 
-    def __init__(self, output_dir: Path) -> None:
-        self.output_dir = output_dir
+    def __init__(
+        self, output_dir: Path, find_job: Callable[[str], Job | None] = lambda session_id: None
+    ) -> None:
+        self.output_dir, self.find_job = output_dir, find_job
         self._cache: dict[str, _Cached] = {}
         self._lock = threading.Lock()
 
@@ -200,8 +203,8 @@ class SessionStore:
         """As ``index.tag_counts``, but from the cache."""
         return index.count_tags(item.tags for item in self.items())
 
-    def get(self, session_id: str) -> Session:
-        """The whole session; :class:`ApiError` if there is none or it can't be read."""
+    def read(self, session_id: str) -> tuple[Path, bytes]:
+        """The session's file; :class:`ApiError` if there is none, two, or it can't be read."""
         found = index.find_sessions(self.output_dir, session_id)
         if not found:
             raise ApiError(404, "not_found", "There is no such session.")
@@ -214,11 +217,18 @@ class SessionStore:
             )
         path = found[0]
         try:
-            data = path.read_bytes()
+            return path, path.read_bytes()
         except FileNotFoundError:
             raise ApiError(404, "not_found", "There is no such session.") from None
         except OSError:
             raise ApiError(500, "internal", "The session file could not be read.") from None
+
+    def is_sensitive(self, data: bytes) -> bool:
+        return is_sensitive(split_front_matter(_decode(data))[0])
+
+    def get(self, session_id: str) -> Session:
+        """The whole session; :class:`ApiError` as for :meth:`read`."""
+        path, data = self.read(session_id)
         text = _decode(data)
         described = _describe(path, text)
         if described is None:
@@ -244,7 +254,7 @@ class SessionStore:
             llm_model=meta.get("llm_model") or None,
             summary_model=meta.get("summary_model") or None,
             whisper_model=meta.get("whisper_model") or None,
-            job=None,
+            job=self.find_job(session_id),
         )
 
     def _original(self, path: Path, text: str) -> str | None:
