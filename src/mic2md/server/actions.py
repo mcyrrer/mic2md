@@ -6,7 +6,7 @@ import hashlib
 import os
 import threading
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -28,8 +28,8 @@ from mic2md.server.schemas import (
     ErrorBody,
     SessionItem,
 )
-from mic2md.server.sessions import SessionStore, action_of, read_actions
-from mic2md.writer import atomic_write
+from mic2md.server.sessions import SessionStore, action_of, read_actions, without_details
+from mic2md.writer import atomic_write, is_sensitive, split_front_matter
 
 _CHANGED = "The session was changed in the meantime. Read it again before you change it."
 
@@ -41,6 +41,19 @@ class _Listed:
     actions: list[Action]
     decisions: list[Decision]
     unconfirmed: frozenset[int]  # the numbers of open actions with an owner nobody confirmed
+    sensitive: bool
+
+    def hidden(self) -> _Listed:
+        """Only what may be listed of a sensitive session: what it says belongs in the session,
+        like its title, and a deadline can be words too."""
+        found = [
+            a.model_copy(
+                update={"text": "", "owner": "", "due": a.due if actions.is_date(a.due) else ""}
+            )
+            for a in self.actions
+        ]
+        decided = [d.model_copy(update={"text": ""}) for d in self.decisions]
+        return replace(self, actions=found, decisions=decided, sensitive=True)
 
 
 class ActionStore:
@@ -51,7 +64,7 @@ class ActionStore:
         self._cache: dict[str, _Listed] = {}
         self._lock = threading.Lock()
 
-    def _read(self, path: str, sensitive: bool) -> _Listed | None:
+    def _read(self, path: str) -> _Listed | None:
         try:
             info = os.stat(path)
             version = (info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_size)
@@ -60,26 +73,27 @@ class ActionStore:
             data = Path(path).read_bytes()
         except OSError:
             return None  # removed, or unreadable
-        found, decided = read_actions(data.decode("utf-8", errors="replace"))
+        text = data.decode("utf-8", errors="replace")
+        found, decided = read_actions(text)
         unconfirmed = frozenset(
             a.n for a in found if a.owner and not a.owner_confirmed and not a.done
         )
-        if sensitive:
-            # What they say belongs in the session only, like its title.
-            hidden = {"text": "", "owner": ""}
-            found = [a.model_copy(update=hidden) for a in found]
-            decided = [d.model_copy(update={"text": ""}) for d in decided]
-        return _Listed(version, hashlib.sha256(data).hexdigest(), found, decided, unconfirmed)
+        revision = hashlib.sha256(data).hexdigest()
+        read = _Listed(version, revision, found, decided, unconfirmed, sensitive=False)
+        # By these bytes: the file may have been marked since the sessions were listed.
+        return read.hidden() if is_sensitive(split_front_matter(text)[0]) else read
 
     def listed(self) -> Iterator[tuple[SessionItem, _Listed]]:
         """Every session that has any, newest first."""
         sessions = self._store.by_path()
         with self._lock:
-            read = {p: r for p, s in sessions.items() if (r := self._read(p, s.sensitive))}
+            read = {p: r for p in sessions if (r := self._read(p))}
             self._cache = read
         for path, session in sessions.items():
             if (r := read.get(path)) and (r.actions or r.decisions):
-                yield session, r
+                if r.sensitive and not session.sensitive:
+                    session = without_details(session)
+                yield session, r.hidden() if session.sensitive else r
 
     def change(self, session_id: str, n: int, change: ActionChange) -> ActionChanged:
         """Rewrite the line of action ``n``; everything else in the file stays byte for byte."""

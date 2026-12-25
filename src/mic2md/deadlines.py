@@ -65,10 +65,10 @@ _NUMBERS = {
     )
     for word in words.split()
 }
-# Words around a date that don't change which day it is.
+# Words around a date that don't change which day it is. ("Before Friday" isn't Friday.)
 _BEFORE = re.compile(
-    r"\A(?:(?:by|before|on|until|due|no later than|at the latest|the|this|deadline"
-    r"|nu|senast|innan|före|till|på|den)\s+)+"
+    r"\A(?:(?:by|on|until|due|no later than|at the latest|the|this|deadline"
+    r"|nu|senast|till|på|den)\s+)+"
 )
 _AFTER = re.compile(
     r"(?:\s+(?:at the latest|senast|morning|afternoon|evening|förmiddag|eftermiddag|kväll"
@@ -96,6 +96,11 @@ def _date(year: int, month: int, day: int) -> date | None:
         return None
 
 
+def without_preposition(words: str) -> str:
+    """ "friday" of "by friday"."""
+    return _BEFORE.sub("", words + " ").strip()
+
+
 def resolve(words: str, said: date | None) -> date | None:
     """The date that ``words`` mean when said on the day ``said``, or None if that isn't certain:
     "next week", "next Friday", or "on Friday" said on a Friday."""
@@ -105,7 +110,7 @@ def resolve(words: str, said: date | None) -> date | None:
         return found if found and (said is None or found >= said) else None
     if said is None:
         return None
-    text = _AFTER.sub("", _BEFORE.sub("", text + " ").strip()).strip()
+    text = _AFTER.sub("", without_preposition(text)).strip()
     try:
         return _relative(text, said)
     except OverflowError:

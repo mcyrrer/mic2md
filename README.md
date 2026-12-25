@@ -116,7 +116,7 @@ Index updated: ~/Documents/mic2md/index.md
   deadline) and decisions, in a list of their own below the summary, as tasks that work in
   Obsidian: `- [ ] Fix the login bug (owner: Erik Lund?; due: 2026-01-08; at: 00:09:20)`. The `?`
   means that the LLM guessed the owner; remove it to confirm. Only a deadline that is certainly
-  one date becomes `due:`; "next week" stays in the text. Tick off, edit, add or remove lines as you
+  one date becomes `due:`; "next week" or "before Friday" stays in the text. Tick off, edit, add or remove lines as you
   like: running it again keeps yours and only replaces suggestions you haven't touched. If the
   list can't be made, the summary has sections for decisions and actions instead.
 - **Import from elsewhere.** `polish` and `summarize` also take a file from outside the

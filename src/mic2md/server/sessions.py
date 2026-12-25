@@ -147,6 +147,11 @@ ACTIVE = ("waiting", "running")  # the job
 _NEUTRAL = {"title": "", "tags": [], "participants": []}
 
 
+def without_details(item: SessionItem) -> SessionItem:
+    """The list item of a session that turned out to be sensitive just after it was listed."""
+    return item.model_copy(update={**_NEUTRAL, "sensitive": True})
+
+
 class SessionStore:
     """The session files, read when needed. Changes made by other programs show at once: a file's
     description is only reused while its times, size and inode are the same."""

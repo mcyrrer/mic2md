@@ -31,10 +31,11 @@ import unicodedata
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import date
+from functools import lru_cache
 from typing import Literal, NamedTuple
 
 from mic2md import llm
-from mic2md.deadlines import resolve
+from mic2md.deadlines import resolve, without_preposition
 from mic2md.writer import clean_line, find_actions, safe_markdown, split_front_matter
 
 Kind = Literal["action", "decision"]
@@ -63,8 +64,8 @@ _CLOCK = re.compile(r"(?:(\d{1,3}):)?([0-5]?\d):([0-5]\d)")
 _ISO_DATE = re.compile(r"\d{4}-\d\d-\d\d")
 # What Obsidian and its Tasks plugin put at the end of a line: "✅ 2026-01-07", "^a1b2c3".
 _PLUGIN_TAIL = re.compile(r"\s*(?:[⏫🔼🔽🔺⏬🔁➕🛫⏳📅✅❌🆔⛔🏁]|\^[\w-]+\s*\Z)")
-_DONE_ON = re.compile(r"\s*✅\ufe0f?\s*(?:\d{4}-\d\d-\d\d)?")
-_DUE_ON = re.compile(r"📅\ufe0f?\s*(\d{4}-\d\d-\d\d)")
+_DONE_ON = re.compile(r"(?<!\s)\s*✅\ufe0f?\s*(?:\d{4}-\d\d-\d\d)?")
+_DUE_ON = re.compile(r"(?<!\s)\s*📅\ufe0f?\s*(\d{4}-\d\d-\d\d)")
 _HEADING = re.compile(r"#{1,6}\s+(.*)\Z")
 _ACTION_WORD = re.compile(
     r"\b(?:action|task|to-?do|next step|åtgärd|uppgift|att göra|nästa steg)", re.I
@@ -247,6 +248,8 @@ def _parse(contents: str) -> tuple[list[_Node], list[_Remembered]]:
                 if indented or nodes[-1].raw.strip():
                     parent.children = True
             elif item is not None:
+                if parent is not None and indented:
+                    parent.children = True
                 node.item, parent = item, node
         nodes.append(node)
     return nodes, remembered
@@ -328,7 +331,8 @@ def edit(
     if done is not None and done != item.done:
         item = replace(item, box="x" if done else " ")
         if not done:
-            item = replace(item, tail=_DONE_ON.sub("", item.tail).rstrip())
+            text, tail = (_DONE_ON.sub("", part).rstrip() for part in (item.text, item.tail))
+            item = replace(item, text=text or item.text, tail=tail)
     return item
 
 
@@ -347,6 +351,7 @@ def _hash(text: str, length: int) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:length]
 
 
+@lru_cache(maxsize=2_000)  # merge() compares every line with every other
 def _words(text: str) -> frozenset[str]:
     """Short hashes of the start of every meaningful word: the same for "budget" and "budgeten".
     Numbers are marked, since "report 1" and "report 2" are different things."""
@@ -377,7 +382,8 @@ def _pairs(scores: Iterable[tuple[float, int, int]]) -> dict[int, int]:
 
 
 def _line_hash(line: str) -> str:
-    return _hash(line.strip(), 8)
+    # Indented is edited: it was put under something else.
+    return _hash(line.rstrip(), 8)
 
 
 def _remember(item: Item) -> _Remembered:
@@ -602,12 +608,34 @@ def _value(entry: dict, *names: str) -> str:
     for name in names:
         value = entry.get(name)
         if isinstance(value, str | int) and not isinstance(value, bool):
-            value = clean_line(str(value))
+            # Half of a surrogate pair is no character, and can't be saved.
+            value = clean_line(str(value).encode("utf-8", "ignore").decode())
             return "" if value.casefold().strip(" .") in _NOTHING else value
     return ""
 
 
-def _item(kind: Kind, entry: object, said: date | None, times: set[str]) -> Item | None:
+def _plain(text: str) -> str:
+    text = unicodedata.normalize("NFC", text.replace("(?)", ""))
+    return " ".join(text.casefold().split())
+
+
+def _deadline(words: str, said: date | None, source: str) -> tuple[date | None, str]:
+    """The date that ``words`` mean, or else the words themselves if they say something. Only
+    from what is literally in ``source`` (as :func:`_plain`): a model may invent a deadline."""
+
+    def there(text: str) -> bool:
+        return bool(text and re.search(rf"(?<!\w){re.escape(text)}(?!\w)", source))
+
+    plain = _plain(words).strip(" .!\"'")
+    if there(plain):
+        due = resolve(plain, said)
+        return due, "" if due else words
+    return None, words if there(without_preposition(plain)) else ""
+
+
+def _item(
+    kind: Kind, entry: object, said: date | None, times: set[str], source: str
+) -> Item | None:
     if isinstance(entry, str):
         entry = {"text": entry}
     if not isinstance(entry, dict):
@@ -621,9 +649,8 @@ def _item(kind: Kind, entry: object, said: date | None, times: set[str]) -> Item
     clock = clock if clock in times else ""  # never one that isn't in the text
     if kind == "decision":
         return Item(kind, text, clock=clock)
-    words = _value(entry, "due", "deadline")
-    due = resolve(words, said)
-    if words and due is None and words.casefold() not in text.casefold():
+    due, words = _deadline(_value(entry, "due", "deadline"), said, source)
+    if words and words.casefold() not in text.casefold():
         text = clean_text(
             f"{text[: MAX_TEXT - 60]} ({words[:50]})"
         )  # "next week": still worth knowing
@@ -633,7 +660,7 @@ def _item(kind: Kind, entry: object, said: date | None, times: set[str]) -> Item
 
 def parse_answer(answer: str, said: date | None = None, source: str = "") -> list[Item]:
     """The items in a model's answer. ``said``: the day of the session, for "on Friday".
-    ``source``: what the model read; only times that are in it are kept.
+    ``source``: what the model read; only times and deadlines that are in it are kept.
 
     An entry that can't be used is left out. LLMError if nothing in the answer can be."""
     data = _json_object(answer)
@@ -642,6 +669,7 @@ def parse_answer(answer: str, said: date | None = None, source: str = "") -> lis
     if not isinstance(data, dict) or not ({"actions", "decisions"} & data.keys()):
         raise llm.LLMError("The model's answer wasn't a list of decisions and actions.")
     times = set(re.findall(r"\d\d:\d\d:\d\d", source))
+    source = _plain(source)
     items: list[Item] = []
     entries = 0
     for kind, key in (("action", "actions"), ("decision", "decisions")):
@@ -649,7 +677,7 @@ def parse_answer(answer: str, said: date | None = None, source: str = "") -> lis
         if not isinstance(listed, list):
             raise llm.LLMError("The model's answer wasn't a list of decisions and actions.")
         entries += len(listed)
-        found = (_item(kind, entry, said, times) for entry in listed[:_MAX_ITEMS])
+        found = (_item(kind, entry, said, times, source) for entry in listed[:_MAX_ITEMS])
         items += [item for item in found if item]
     if entries and not items:
         raise llm.LLMError("None of the decisions and actions in the model's answer could be used.")

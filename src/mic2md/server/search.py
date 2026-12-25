@@ -11,7 +11,7 @@ from fastapi import APIRouter, Query
 from mic2md.search import Busy, SearchIndex
 from mic2md.server.errors import ApiError
 from mic2md.server.schemas import ErrorBody, Indexing, SearchHit, SearchItem, SearchResult
-from mic2md.server.sessions import SessionStore
+from mic2md.server.sessions import SessionStore, without_details
 from mic2md.writer import SessionType, normalize_tag
 
 MAX_QUERY = 200
@@ -60,7 +60,8 @@ def create_router(store: SessionStore, index: SearchIndex) -> APIRouter:
         found = index.search(q, list(sessions), limit, offset)
         items = []
         for f in found.items:
-            item = sessions[f.path]
+            # The file may have been marked since it was listed.
+            item = without_details(sessions[f.path]) if f.sensitive else sessions[f.path]
             hits = [] if item.sensitive else [SearchHit(**vars(h)) for h in f.hits]
             items.append(SearchItem(session=item, hits=hits))
         left = found.indexing and Indexing(**vars(found.indexing))

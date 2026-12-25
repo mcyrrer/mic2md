@@ -100,6 +100,7 @@ class Hit:
 class Found:
     path: str
     hits: list[Hit]  # empty for a sensitive session
+    sensitive: bool = False
 
 
 @dataclass(frozen=True)
@@ -1076,7 +1077,7 @@ class SearchIndex:
             found.sort()
             looks = _Looks()
             page = found[offset : offset + limit]
-            return len(found), [Found(p, self._hits(db, n, terms, looks)) for *_, n, p in page]
+            return len(found), [self._found(db, n, p, terms, looks) for *_, n, p in page]
 
         def work(backend: _Disk | _Memory) -> Result:
             for _ in range(2):  # the second time if it turned out to be damaged
@@ -1093,14 +1094,16 @@ class SearchIndex:
             raise Busy from None
 
     @staticmethod
-    def _hits(db: sqlite3.Connection, n: int, terms: list[_Term], looks: _Looks) -> list[Hit]:
+    def _found(
+        db: sqlite3.Connection, n: int, path: str, terms: list[_Term], looks: _Looks
+    ) -> Found:
         sensitive, places = db.execute(
             "SELECT sensitive, places FROM files WHERE id = ?", (n,)
         ).fetchone()
         if sensitive:
-            return []
+            return Found(path, [], True)
         texts = db.execute(f"SELECT {', '.join(FIELDS)} FROM docs WHERE rowid = ?", (n,)).fetchone()
-        return _hits(texts, json.loads(places), terms, looks)
+        return Found(path, _hits(texts, json.loads(places), terms, looks))
 
 
 def _tries(db: sqlite3.Connection, name: str, version: str) -> int:
