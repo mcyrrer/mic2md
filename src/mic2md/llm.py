@@ -7,6 +7,7 @@ Backends: a local Ollama server (default), Claude via `claude -p`, or GitHub Cop
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import queue
@@ -22,7 +23,16 @@ from collections.abc import Callable, Iterable, Iterator
 
 import httpx
 
-from mic2md.writer import MAX_TAGS, clean_line, normalize_tag, strip_control
+from mic2md import longtext
+from mic2md.longtext import estimate_tokens
+from mic2md.writer import (
+    MAX_TAGS,
+    clean_line,
+    drop_gaps,
+    keep_gaps,
+    normalize_tag,
+    strip_control,
+)
 
 OLLAMA = "ollama"
 CLAUDE = "claude"
@@ -175,8 +185,49 @@ Rules:
 - Output only a JSON array of strings, e.g. ["q4-budget", "hiring"]. No other text."""
 
 
+# Added to SYSTEM_PROMPT when the transcript is polished in parts.
+PART_RULE = """
+- The transcript is long, so you get it in parts and your answers are joined into one document. \
+This is part {number} of {total}. Write only this part, without any introduction or ending."""
+NEXT_PART_RULE = """
+- The document already has a `# ` title, so don't write one. Start with a `## ` heading only if a \
+new topic starts here; otherwise just go on with the text.
+- <before> holds the end of the part before this one, which is already done. Use it only to \
+understand what is said here, and repeat nothing of it."""
+
+
+DIGEST_PROMPT = """\
+You take detailed notes of one part of a long transcript. Someone who hasn't seen the transcript \
+will write a summary of the whole from your notes.
+
+Write in {language}, as a bullet list in the order of the transcript:
+- what was discussed, with the important facts, numbers, names and arguments;
+- every decision, marked as a decision;
+- everything somebody is going to do, with who and by when if that was said;
+- open questions, problems and risks.
+
+Rules:
+- Only use information from the transcript. Do not invent names, dates, or details.
+- If the transcript has times like `[00:12:31]` or `(00:12:31)`, end each bullet with the time \
+it is about, as "(00:12:31)".
+- Ignore small talk and filler words. At most 500 words.
+- Output only the list: no title, no preamble, no explanations, no code fences."""
+
+# Added to a summary prompt when it gets such notes instead of the transcript.
+DIGEST_RULE = """
+- The transcript was too long to read at once. <transcript> holds detailed notes of it instead, \
+part by part. Write about the whole as one, and don't mention the parts."""
+
+
 class LLMError(RuntimeError):
     pass
+
+
+class TooLong(LLMError):
+    """The model can't hold the text (or the answer to it). It works with a shorter one."""
+
+    def __init__(self, reason: str = "The text is too long for the model.") -> None:
+        super().__init__(reason)
 
 
 OllamaError = LLMError  # older name
@@ -371,6 +422,35 @@ def build_messages(
     ]
 
 
+def build_part_messages(
+    part: str,
+    language: str,
+    terms: list[str] | None,
+    number: int,
+    total: int,
+    before: str = "",
+    heading: str = "",
+) -> list[dict[str, str]]:
+    """As :func:`build_messages`, for one part of a long transcript."""
+    system, user = build_messages(part, language, terms)
+    system["content"] += PART_RULE.format(number=number, total=total)
+    if number > 1:
+        system["content"] += NEXT_PART_RULE
+        so_far = f"The last heading so far: {heading}\n\n" if heading else ""
+        user["content"] = f"{so_far}<before>\n{before}\n</before>\n\n{user['content']}"
+    return [system, user]
+
+
+def build_digest_messages(
+    part: str, language: str, terms: list[str] | None = None
+) -> list[dict[str, str]]:
+    lang = LANGUAGE_NAMES.get(language, language)
+    return [
+        {"role": "system", "content": DIGEST_PROMPT.format(language=lang) + terms_rule(terms)},
+        {"role": "user", "content": f"Transcript:\n\n<transcript>\n{part}\n</transcript>"},
+    ]
+
+
 def build_summary_messages(
     transcript: str,
     language: str,
@@ -441,6 +521,144 @@ def parse_tags(text: str) -> list[str]:
     return tags[:MAX_TAGS]
 
 
+# Tokens that one call to Ollama has room for, the answer included. More takes more memory: about
+# 0.15 GB per 1,000 tokens for a usual model of 8 billion parameters. So a text that fits in the
+# first gets that, a longer one gets the second if the computer has room for it, and the rest is cut
+# in parts. (Small models also get worse at long texts well before their official limit.)
+NUM_CTX = 16_384
+MAX_NUM_CTX = 32_768
+_ROOMY_BYTES = 23 * 2**30
+# Every model reads this much, so there is no need to ask how much it is.
+_ALWAYS_FITS = 3_500
+# The CLIs' models read 200,000 tokens (Copilot's 128,000 or more). What Claude Code answers is
+# limited to 32,000, which is what a polished text of this length takes.
+_CLI_WINDOW = {CLAUDE: 170_000, COPILOT: 100_000}
+_CLI_MAX_POLISH = 40_000
+# Room for the answers, and for the text before a part.
+_SUMMARY_ROOM = 3_000
+_TAGS_ROOM = 400
+_BEFORE_ROOM = 300
+_MIN_PART = 500
+
+
+def _has_room(url: str, model: str) -> bool:
+    """Whether MAX_NUM_CTX fits in memory: known only for this computer, assumed for others."""
+    if not _is_local(url) or _is_cloud_model(model):
+        return True
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") >= _ROOMY_BYTES
+    except (OSError, ValueError):
+        return False
+
+
+def model_context(url: str, model: str, timeout: float = 3.0) -> int | None:
+    """The most tokens the Ollama model can hold, or None if the server doesn't say."""
+    try:
+        resp = httpx.post(
+            f"{normalize_url(url)}/api/show",
+            json={"model": model},
+            timeout=timeout,
+            trust_env=not _is_local(url),
+        )
+        resp.raise_for_status()
+        info = resp.json()["model_info"]
+        found = info.get(f"{info.get('general.architecture')}.context_length")
+        return found if isinstance(found, int) and found > 0 else None
+    except (httpx.HTTPError, httpx.InvalidURL, *_NOT_OLLAMA):
+        return None
+
+
+class _Calls:
+    """The calls of one step. A text that doesn't fit in one is read in parts, never cut off."""
+
+    def __init__(
+        self,
+        model: str,
+        url: str,
+        on_token: Callable[[str], None] | None,
+        timeout: float,
+        backend: str,
+        cancel: threading.Event | None,
+        before_part: Callable[[], None] | None,
+    ) -> None:
+        self.model, self.url, self.backend = model, url, backend
+        self.on_token, self.timeout, self.cancel = on_token, timeout, cancel
+        self.before_part = before_part
+        self.window = NUM_CTX
+        self._shrink = 1  # how much shorter than estimated the texts must be
+        self._limit: int | None = None
+        self._asked = False
+
+    def run(self, step: Callable[[], str | list[str] | dict]):
+        """``step()``, again with shorter parts if the model had less room than estimated."""
+        while True:
+            try:
+                return step()
+            except TooLong:
+                if self._shrink >= 4:
+                    raise
+                self._shrink *= 2
+
+    def _choose_window(self, needed: int) -> int:
+        if self.backend != OLLAMA:
+            return _CLI_WINDOW[self.backend]
+        if needed <= _ALWAYS_FITS and self._shrink == 1:
+            return NUM_CTX
+        if not self._asked:
+            self._limit, self._asked = model_context(self.url, self.model), True
+        wanted = NUM_CTX
+        if needed > NUM_CTX and _has_room(self.url, self.model):
+            wanted = MAX_NUM_CTX
+        return min(wanted, self._limit or NUM_CTX)
+
+    def part_size(
+        self, messages: list[dict[str, str]], text: str, answer: int, *, copies: int = 1
+    ) -> int | None:
+        """Chooses the window. None if ``messages``, which hold ``text``, fit in it with an answer
+        of ``answer`` tokens; else the most tokens of the text that each part may have.
+        ``copies`` is 2 if the answer repeats the text."""
+        tokens = estimate_tokens(text)
+        other = sum(estimate_tokens(m["content"]) + 20 for m in messages) - tokens + answer
+        self.window = self._choose_window(other + copies * tokens)
+        size = (self.window // self._shrink - other) // copies
+        if copies > 1 and self.backend != OLLAMA:
+            size = min(size, _CLI_MAX_POLISH // self._shrink)
+        if tokens <= size:
+            return None
+        size -= _BEFORE_ROOM + 200  # the extra instructions
+        if size < _MIN_PART:
+            raise LLMError("The instructions, glossary and notes leave no room for the text.")
+        return size
+
+    def chat(self, messages: list[dict[str, str]], **options) -> str:
+        if self.window != NUM_CTX and self.backend == OLLAMA:
+            options["num_ctx"] = self.window
+        return chat(
+            messages,
+            self.model,
+            self.url,
+            self.on_token,
+            self.timeout,
+            self.backend,
+            self.cancel,
+            **options,
+        )
+
+    def parts(self, text: str, size: int) -> Iterator[tuple[int, int, str]]:
+        """(number, how many, the text) of every part, asking ``before_part`` in between."""
+        parts = longtext.split(text, size)
+        for number, part in enumerate(parts, 1):
+            if self.cancel is not None and self.cancel.is_set():
+                raise Cancelled
+            if number > 1 and self.before_part is not None:
+                self.before_part()
+            yield number, len(parts), part
+
+    def show(self, text: str) -> None:
+        if self.on_token is not None:
+            self.on_token(text)
+
+
 def extract_tags(
     transcript: str,
     language: str,
@@ -451,10 +669,24 @@ def extract_tags(
     timeout: float = 300.0,
     backend: str = OLLAMA,
     cancel: threading.Event | None = None,
+    before_part: Callable[[], None] | None = None,
 ) -> list[str]:
     """Ask the model for topic tags; reuses ``known_tags`` from other notes when they fit."""
-    messages = build_tags_messages(transcript, language, known_tags)
-    tags = parse_tags(chat(messages, model, url, on_token, timeout, backend, cancel))
+    calls = _Calls(model, url, on_token, timeout, backend, cancel, before_part)
+
+    def step() -> list[str]:
+        messages = build_tags_messages(transcript, language, known_tags)
+        size = calls.part_size(messages, transcript, _TAGS_ROOM)
+        if size is None:
+            return parse_tags(calls.chat(messages))
+        found: list[list[str]] = []
+        for _, _, part in calls.parts(transcript, size):
+            # The tags of the parts before it count as known, so that the same are used again.
+            known = list(dict.fromkeys([*(t for tags in found for t in tags), *(known_tags or [])]))
+            found.append(parse_tags(calls.chat(build_tags_messages(part, language, known))))
+        return longtext.combine_tags(found, MAX_TAGS)
+
+    tags = calls.run(step)
     if not tags:
         raise LLMError("The model returned no usable tags.")
     return tags
@@ -470,10 +702,36 @@ def polish(
     backend: str = OLLAMA,
     terms: list[str] | None = None,
     cancel: threading.Event | None = None,
+    before_part: Callable[[], None] | None = None,
 ) -> str:
-    """Stream a polished Markdown version of ``transcript``."""
-    messages = build_messages(transcript, language, terms)
-    return drop_title_time(chat(messages, model, url, on_token, timeout, backend, cancel))
+    """Stream a polished Markdown version of ``transcript``.
+
+    A long one is polished in parts, each with the end of the one before it to read. If one fails,
+    all of it does."""
+    calls = _Calls(model, url, on_token, timeout, backend, cancel, before_part)
+
+    def step() -> str:
+        messages = build_messages(transcript, language, terms)
+        size = calls.part_size(messages, transcript, 0, copies=2)
+        if size is None:
+            return calls.chat(messages)
+        done: list[str] = []
+        before = ""
+        for number, total, part in calls.parts(transcript, size):
+            if done:
+                calls.show("\n\n")
+            if drop_gaps(part):
+                heading = longtext.last_heading("\n".join(done))[:200]
+                messages = build_part_messages(
+                    part, language, terms, number, total, before, heading
+                )
+                done.append(keep_gaps(part, calls.chat(messages)))
+            else:
+                done.append(part.strip())
+            before = longtext.tail(part, _BEFORE_ROOM - 80)
+        return longtext.join(done)
+
+    return drop_title_time(calls.run(step))
 
 
 def summarize(
@@ -490,16 +748,46 @@ def summarize(
     notes: list[str] | None = None,
     session_type: str = "meeting",
     cancel: threading.Event | None = None,
+    before_part: Callable[[], None] | None = None,
 ) -> str:
     """Stream notes for ``transcript``: for a meeting a summary, decisions and action items,
     for thoughts a summary, key ideas and next steps (``session_type`` picks the prompt).
 
-    ``notes`` are what the user typed while recording, as ``[HH:MM:SS] text`` lines.
+    ``notes`` are what the user typed while recording, as ``[HH:MM:SS] text`` lines. A long
+    transcript is first turned into detailed notes, part by part, and the summary is made of those.
     """
-    messages = build_summary_messages(
-        transcript, language, meeting, participants, terms, notes, session_type
-    )
-    return chat(messages, model, url, on_token, timeout, backend, cancel)
+    calls = _Calls(model, url, on_token, timeout, backend, cancel, before_part)
+
+    def messages_for(text: str) -> list[dict[str, str]]:
+        return build_summary_messages(
+            text, language, meeting, participants, terms, notes, session_type
+        )
+
+    def step() -> str:
+        text, rule = transcript, ""
+        while True:
+            messages = messages_for(text)
+            messages[0]["content"] += rule
+            if calls.part_size(messages, text, _SUMMARY_ROOM) is None:
+                return calls.chat(messages)
+            shorter = _digest(calls, text, language, terms)
+            if estimate_tokens(shorter) > 0.8 * estimate_tokens(text):
+                raise LLMError("The text is too long to summarize with this model.")
+            text, rule = shorter, DIGEST_RULE
+
+    return calls.run(step)
+
+
+def _digest(calls: _Calls, text: str, language: str, terms: list[str] | None) -> str:
+    """Detailed notes of a long text, part by part."""
+    size = calls.part_size(build_digest_messages(text, language, terms), text, _SUMMARY_ROOM)
+    done = []
+    for number, total, part in calls.parts(text, size or estimate_tokens(text) + 1):
+        calls.show(f"\n({number}/{total})\n")
+        answer = calls.chat(build_digest_messages(part, language, terms))
+        done.append(f"Part {number} of {total}:\n{answer}")
+    calls.show("\n\n")
+    return "\n\n".join(done)
 
 
 def chat(
@@ -510,8 +798,13 @@ def chat(
     timeout: float = 600.0,
     backend: str = OLLAMA,
     cancel: threading.Event | None = None,
+    *,
+    num_ctx: int = NUM_CTX,
 ) -> str:
     """Stream one completion from the chosen backend; return the cleaned-up full response.
+
+    Raises :class:`TooLong` if it can't have read all of ``messages`` (``num_ctx`` is the room it
+    gets in Ollama, for them and the answer).
 
     Raises :class:`Cancelled` soon after ``cancel`` is set, also before the first token. By then
     the request is closed or the CLI is gone, so the model doesn't go on working for nobody.
@@ -527,7 +820,7 @@ def chat(
     elif backend == COPILOT:
         text = _copilot_chat(messages, model, on_item, limits, cancel)
     else:
-        text = _ollama_chat(messages, model, url, on_item, timeout, limits, cancel)
+        text = _ollama_chat(messages, model, url, on_item, timeout, limits, cancel, num_ctx)
     text = strip_wrapping(strip_control(text))
     if not text:
         name = "Ollama" if backend == OLLAMA else f"{backend} -p"
@@ -736,6 +1029,8 @@ def _run_cli(
                 start_new_session=True,
             )
         except OSError as e:
+            if e.errno == errno.E2BIG:  # Copilot gets the text as an argument
+                raise TooLong from e
             raise LLMError(f"Could not start `{name}`: {e.strerror or type(e).__name__}") from e
         err: list[str] = []
         threads: list[threading.Thread] = []
@@ -786,17 +1081,19 @@ def _cli_error(name: str, code: int, detail: str, prompt: str) -> LLMError:
     lines = (line.strip() for line in prompt.splitlines())
     if any(line in detail for line in lines if len(line) >= 12):
         detail = ""
-    return LLMError(f"{name} -p failed: {short_reason(detail) or f'exit code {code}'}")
+    kind = TooLong if detail == _TOO_LONG or _known_problem(detail) == _TOO_LONG else LLMError
+    return kind(f"{name} -p failed: {short_reason(detail) or f'exit code {code}'}")
 
 
 # What the CLIs say on stdout can hold text of the session, so it is only looked at for these.
+_TOO_LONG = "The text is too long for the model"
 _KNOWN_PROBLEMS = (
     (re.compile(r"log(?:ged)? ?in|/login|authenticat|api key", re.I), "Not logged in"),
     (re.compile(r"credit|quota|(?:usage|rate) limit|limit reached", re.I), "Usage limit reached"),
     (re.compile(r"overloaded|API Error: 5\d\d", re.I), "The service is overloaded or down"),
     (
-        re.compile(r"prompt is too long|context (?:window|length)", re.I),
-        "The text is too long for the model",
+        re.compile(r"prompt is too long|context (?:window|length)|output token maximum", re.I),
+        _TOO_LONG,
     ),
     (
         re.compile(r"issue with the selected model|model .{0,80}not (?:found|exist)", re.I),
@@ -940,6 +1237,7 @@ def _ollama_chat(
     timeout: float,
     limits: _Limits,
     cancel: threading.Event | None = None,
+    num_ctx: int = NUM_CTX,
 ) -> str:
     limits = _Limits(limits.chars, max(OLLAMA_DEADLINE_S, timeout))
     payload = {
@@ -947,8 +1245,12 @@ def _ollama_chat(
         "messages": messages,
         "stream": True,
         "think": False,
+        # Without these Ollama drops the start of what doesn't fit, instructions first, and says
+        # nothing. Versions from before October 2025 don't know them; see _check_counts.
+        "truncate": False,
+        "shift": False,
         # num_predict: well above the size of any real answer; the default is no limit.
-        "options": {"temperature": 0.2, "num_ctx": 16384, "num_predict": limits.chars // 2},
+        "options": {"temperature": 0.2, "num_ctx": num_ctx, "num_predict": limits.chars // 2},
     }
     parts: list[str] = []
     connection = _Connection()
@@ -964,7 +1266,10 @@ def _ollama_chat(
             ) as resp,
         ):
             if resp.status_code >= 400:
-                raise OllamaError(f"Ollama returned HTTP {resp.status_code}{_ollama_reason(resp)}")
+                reason = _ollama_reason(resp)
+                if _OVER_CONTEXT.search(reason):
+                    raise TooLong
+                raise OllamaError(f"Ollama returned HTTP {resp.status_code}{reason}")
             for line in limits.lines(resp.iter_text()):
                 if connection.aborted:
                     return
@@ -976,9 +1281,12 @@ def _ollama_chat(
                 except _NOT_OLLAMA as e:
                     raise OllamaError("Ollama sent something unreadable.") from e
                 if err := chunk.get("error"):
+                    if _OVER_CONTEXT.search(str(err)):
+                        raise TooLong
                     raise OllamaError(f"Ollama error: {short_reason(str(err))}")
                 yield token
                 if chunk.get("done"):
+                    _check_counts(chunk, num_ctx)
                     if chunk.get("done_reason") == "length":
                         raise OllamaError(
                             "The model stopped before the end: its answer got too long."
@@ -997,6 +1305,22 @@ def _ollama_chat(
     finally:
         connection.abort()  # nothing to do after a normal end
     return "".join(parts)
+
+
+_OVER_CONTEXT = re.compile(r"context (?:length|size)", re.I)
+
+
+def _check_counts(last: dict, num_ctx: int) -> None:
+    """Raise TooLong if the text and the answer filled the model's window: then Ollama has cut off
+    the start of the text, or the end of the answer. A model that went on and on filled it too."""
+    read, written = (
+        n if isinstance(n := last.get(k), int) else 0 for k in ("prompt_eval_count", "eval_count")
+    )
+    if read + written < num_ctx - 8:
+        return
+    if read < num_ctx - 8 and written > 2 * read + 4_000:
+        raise OllamaError("The model stopped before the end: its answer got too long.")
+    raise TooLong
 
 
 def _ollama_reason(resp: httpx.Response) -> str:

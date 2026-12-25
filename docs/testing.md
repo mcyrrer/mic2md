@@ -30,6 +30,8 @@ No microphone, downloaded Whisper model, or running Ollama instance is required.
   that fails or comes back.
 - **`test_pipeline.py`** — the whole LLM chain on real files with only `llm.chat` faked: failures,
   consent, cancelling, and files that are edited or deleted while the model works.
+- **`test_longtext.py`** — texts longer than the model's window, against a fake Ollama that cuts off what
+  doesn't fit like the real one, old and new versions.
 - **`test_locks.py`** — file locks between threads and between two real processes.
 - **`test_writer.py`** — `SessionWriter` incremental append/finalize, `parse_document`,
   summary-block insertion/extraction, tag formatting/parsing — all against real temp files

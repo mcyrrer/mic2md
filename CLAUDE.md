@@ -44,6 +44,7 @@ src/mic2md/
                   (text; all CLIs via _run_cli from an empty temp dir), SYSTEM_PROMPT
                   (polish), SUMMARY_PROMPT (summarize), check(), strip_wrapping(). Every call
                   takes a `cancel` event
+  longtext.py     Token estimate, cutting a text in parts and joining polished parts (no model calls)
   pipeline.py     process_session(): the LLM steps polish, tags and summary on a session file,
                   with events and a Result. No typer, rich or printing
   locks.py        file_lock() (threads + processes), try_flock()
@@ -277,6 +278,16 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   No `--model` unless `--llm` is given, so Copilot picks its default.
 - **Ollama calls** set `think: false`, so reasoning models like qwen3.5 answer directly.
   `strip_wrapping` still removes `<think>` blocks and code fences as a fallback.
+- **Long texts are never cut off** (`llm._Calls`). Every step estimates its tokens
+  (`longtext.estimate_tokens`, rather too many; checked against Qwen's tokenizers) and splits a text
+  that doesn't fit: polish in parts with some preceding text in `<before>`, joined by
+  `longtext.join`; summary from detailed notes of each part (`DIGEST_PROMPT`); tags per part,
+  combined. A text that fits gets the same prompt as ever. Ollama gets `num_ctx` 16,384, or 32,768
+  if the text needs it, the model has it (`/api/show`) and the computer has ~24 GB of memory. It drops
+  what doesn't fit without a word, so we send `truncate: false, shift: false`, and check the token
+  counts of its last message for versions that don't know those. `TooLong` makes the step start again
+  with shorter parts, at most twice. One failed part fails the step. `before_part` asks for consent
+  again before each further part. A new step must go through `_Calls` too.
 - **Fullscreen view** (default; `--no-fullscreen`, or stderr not a TTY, gives the inline
   status line): `cli.Screen` (KeyReader + `Live(screen=True)`) on the alternate screen.
   `_record` puts it on the caller's `ExitStack`, so it stays up from recording through

@@ -176,7 +176,8 @@ def process_session(
     left as it was. ``cancel`` stops the run from another thread; Ctrl+C stops the step it hits.
 
     ``before_send`` is called just before each step sends its text, of any session, after all
-    waiting. If it raises, that step and those after it fail with that reason, and nothing is sent.
+    waiting; for a long text also before every further part of it. If it raises, that step and those
+    after it fail with that reason, and nothing (more) is sent.
 
     Raises before anything is sent or changed: :class:`ConsentRequired`, :class:`NoTranscript`,
     ValueError (a kept original, an unknown step), OSError (the file can't be read). After that
@@ -294,13 +295,7 @@ class _Run:
             # sensitive at any time, and what is read now is what is sent.
             text = self.path.read_text(encoding="utf-8")
             meta = split_front_matter(text)[0]
-            check_consent(meta, self.cfg, self.allow_cloud)
-            if self.before_send is not None:
-                try:
-                    self.before_send()
-                except Exception:
-                    self.refused = True
-                    raise
+            self._check_allowed(meta)
             done = getattr(self, f"_{step}")(text, meta)
         except (Cancelled, KeyboardInterrupt) as e:
             # Ctrl+C is for the step it interrupts. The event is for the whole run.
@@ -315,6 +310,20 @@ class _Run:
         self.result.done.append(step)
         self.emit("done", step, done)
         return True
+
+    def _check_allowed(self, meta: dict[str, str]) -> None:
+        """Raises if the text of a session with this front matter may not be sent now."""
+        check_consent(meta, self.cfg, self.allow_cloud)
+        if self.before_send is not None:
+            try:
+                self.before_send()
+            except Exception:
+                self.refused = True
+                raise
+
+    def _before_part(self) -> None:
+        """A long text is sent in parts, minutes apart: the answer may be another by now."""
+        self._check_allowed(split_front_matter(self._read_again())[0])
 
     def _options(self, step: Step, meta: dict[str, str]) -> dict:
         """The arguments that every LLM call has in common."""
@@ -332,6 +341,7 @@ class _Run:
             "backend": self.cfg.backend,
             "on_token": on_token,
             "cancel": self.cancel,
+            "before_part": self._before_part,
         }
 
     def _polish(self, text: str, meta: dict[str, str]) -> str:

@@ -332,8 +332,10 @@ Ctrl+C ─▶ flush last words ─▶ LLM polish (streamed) ─▶ LLM tags ─�
 ## Limitations
 
 - Partial text can change as more audio comes in. Only committed lines are saved.
-- Very long sessions (well over an hour) might exceed the Ollama context window
-  (`num_ctx` 16k). The raw transcript is always saved regardless.
+- A long session (from 20 to 30 minutes with a local model) doesn't fit in the model at once. It is
+  polished in parts that are joined, and summarized from notes of each part. That takes more calls,
+  and a detail can get lost in the summary, but nothing is cut off. With 24 GB of memory or more the
+  parts are twice as long, which uses a few GB extra while the model works.
 - The LLM can occasionally rephrase more than you want. Compare with the original in
   `<name>.raw.md`.
 - The calendar lookup only works on macOS. Elsewhere it's skipped with a warning and you're

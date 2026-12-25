@@ -71,6 +71,8 @@ stdin and read stderr.
   `run()` or `start()`, `stop()`, `add_note()` and a callback for events (state, partial, line, note,
   level, busy, error). `stop()` can be called from any thread at any time; the sentence in progress is
   always finished, and nothing said after it is kept. `recording_lock()` allows one recording per computer.
+- **`longtext.py`** — Estimates tokens, cuts a transcript between lines and joins the polished parts.
+  `llm._Calls` uses it when a text and its answer don't fit in the model's window.
 - **`pipeline.py`** — The LLM steps (`polish`, `tags`, `summary`) on a session file, for the CLI and
   the web server. `process_session` checks that the model is there, reads the file, checks consent, runs the steps in order, saves each
   result at once and rebuilds the index. Progress goes to a callback as `Event`; the outcome is a
