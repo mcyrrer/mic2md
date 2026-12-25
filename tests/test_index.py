@@ -1,5 +1,7 @@
 from datetime import datetime
 
+from conftest import save_polished
+
 from mic2md import index
 from mic2md.writer import SessionWriter
 
@@ -7,7 +9,7 @@ from mic2md.writer import SessionWriter
 def _session(root, started, meeting):
     w = SessionWriter(root, started, "en", "base.en", {"meeting": meeting, "participants": ""})
     w.append("hello")
-    w.finalize("# Polished", None, started)
+    save_polished(w, "# Polished", None, started)
     return w.path
 
 
@@ -115,7 +117,7 @@ def test_tags_round_trip_and_known_tags_most_used_first(tmp_path):
             tmp_path, datetime(2026, 9, 20 + i, 9), "en", "base.en", {"tags": format_tags(tags)}
         )
         w.append("hi")
-        w.finalize(None, None, datetime(2026, 9, 20 + i, 10))
+        w.finalize(datetime(2026, 9, 20 + i, 10))
     assert index.known_tags(tmp_path)[0] == "budget"
     assert set(index.known_tags(tmp_path)) == {"budget", "hiring", "roadmap"}
 
@@ -131,7 +133,7 @@ def test_index_has_tag_section_and_repo_footer(tmp_path):
         extra = {"meeting": meeting, "tags": format_tags(tags)}
         w = SessionWriter(tmp_path, datetime(2026, 9, day, 9), "en", "base.en", extra)
         w.append("hi")
-        w.finalize(None, None, datetime(2026, 9, day, 10))
+        w.finalize(datetime(2026, 9, day, 10))
 
     text = index.update(tmp_path).read_text()
 

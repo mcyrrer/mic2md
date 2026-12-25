@@ -94,8 +94,9 @@ session list of `mic2md web` and the "existing tags" sent along when other notes
   type. Anyone who can read the folder can read the title inside the file.
 - Marking an existing session by hand doesn't rename it, so a title in its file name stays.
 - Consent isn't saved, but text already sent can't be called back.
-- The check reads the front matter and fails closed: only `false`, `no`, `off` or `0` is a no, and
-  a block that starts with `---` but can't be read counts as sensitive. If the `---` or the key
+- The check reads the front matter and fails closed: only `false`, `no`, `off` or `0` is a no, any
+  line that starts with the word `sensitive` counts, and so does a block that starts with `---` (or
+  more dashes) but can't be read. If the `---` or the key
   itself is gone, there is nothing left to see.
 - Originals (`.raw.md`) have no front matter, so no mark. The commands refuse them, also through a
   link, but a copy under another name is imported like any text and may go to a cloud.
@@ -117,6 +118,13 @@ Mitigations already in place for the cloud path:
   (`copilot_prompt`). This limits (but does not eliminate — it's still a text instruction to
   an LLM) the blast radius if the transcript ever contained an injected instruction.
 - No session persistence, no state kept between calls.
+- Everything a CLI started is ended with it (its process group), also when the CLI itself has exited.
+
+What a model answers is untrusted, for every backend:
+- Size, time and line length are bounded (`llm._Limits`); an answer that was cut off isn't saved.
+- Terminal control characters are removed from it, and from calendar titles and names.
+- It can't contain the markers mic2md uses in its files (`writer.safe_markdown`).
+- Error messages hold no text of the session, no output of a CLI and no password from a URL.
 
 This is a design boundary the codebase makes clearly visible (an explicit CLI flag with
 documented behavior in `CLAUDE.md`), not something hidden — but it is worth flagging

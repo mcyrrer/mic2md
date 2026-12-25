@@ -19,6 +19,7 @@ from mic2md.llm import Cancelled
 from mic2md.locks import file_lock
 from mic2md.writer import (
     PolishSource,
+    drop_gaps,
     extract_notes,
     extract_summary,
     failed_steps,
@@ -26,6 +27,7 @@ from mic2md.writer import (
     insert_summary,
     is_raw_path,
     is_sensitive,
+    keep_gaps,
     keep_raw,
     merge_tags,
     parse_document,
@@ -72,7 +74,7 @@ class LlmConfig:
 class Event:
     """What a run reports. ``text``: the token, the reason of a failure, the tags when they are
     done, or a message. ``chars``: received so far in this step. A step that fails without having
-    ``started`` couldn't reach its model."""
+    ``started`` couldn't reach its model, and nothing was read or sent."""
 
     kind: EventKind
     step: Step
@@ -165,12 +167,16 @@ def process_session(
     language: str | None = None,
     keep_original: bool = True,
     update_index: bool = True,
+    before_send: Callable[[], None] | None = None,
 ) -> Result:
     """Run ``steps`` in the order given on the session file ``path`` and save what they give.
 
     A step that fails or is cancelled stops the run, except ``tags``, which nothing depends on.
     The steps that didn't finish are kept in ``failed:`` until they succeed; the file is otherwise
     left as it was. ``cancel`` stops the run from another thread; Ctrl+C stops the step it hits.
+
+    ``before_send`` is called just before each step sends its text, of any session, after all
+    waiting. If it raises, that step and those after it fail with that reason, and nothing is sent.
 
     Raises before anything is sent or changed: :class:`ConsentRequired`, :class:`NoTranscript`,
     ValueError (a kept original, an unknown step), OSError (the file can't be read). After that
@@ -185,8 +191,9 @@ def process_session(
         raise NotImplementedError("The actions step doesn't exist yet.")
     steps = list(dict.fromkeys(steps))
     run = _Run(path, output_dir, cfg, terms, on_event, cancel, allow_cloud, language, keep_original)
+    run.before_send = before_send
     text = path.read_text(encoding="utf-8")
-    if not run.transcript(steps[0] if steps else "summary", text):
+    if not drop_gaps(run.transcript(steps[0] if steps else "summary", text)):
         raise NoTranscript(f"There is no transcript in {path.name}.")
     check_consent(split_front_matter(text)[0], cfg, allow_cloud)
 
@@ -194,8 +201,15 @@ def process_session(
         if not run.lock(stack, steps):
             run.result.failed = steps
             return run.result
-        for step in steps:
-            if not run.run(step) and (step != "tags" or run.result.cancelled):
+        for i, step in enumerate(steps):
+            if run.run(step):
+                continue
+            if run.refused:
+                for later in steps[i + 1 :]:
+                    run.result.errors[later] = run.result.errors[step]
+                    run.emit("failed", later, run.result.errors[step])
+                break
+            if step != "tags" or run.result.cancelled:
                 break
     result = run.result
     result.failed = [s for s in steps if s not in result.done]
@@ -231,6 +245,9 @@ class _Run:
         self.result = Result(path)
         # What was polished in this run: the tags are taken from it, not from the shorter result.
         self.polished_from: str | None = None
+        self.known_tags: list[str] = []
+        self.before_send: Callable[[], None] | None = None
+        self.refused = False  # by before_send
 
     def emit(self, kind: EventKind, step: Step, text: str = "", chars: int = 0) -> None:
         if self.on_event is not None:
@@ -267,13 +284,23 @@ class _Run:
         try:
             if self.cancel.is_set():
                 raise Cancelled
-            text = self.path.read_text(encoding="utf-8")
-            meta = split_front_matter(text)[0]
-            check_consent(meta, self.cfg, self.allow_cloud)  # it may have been marked just now
             llm.check(self.cfg.url, self.cfg.model, backend=self.cfg.backend)
             if self.cancel.is_set():
                 raise Cancelled
             self.emit("started", step)
+            if step == "tags":
+                self.known_tags = self._known_tags()
+            # From here to the call to the model nothing may take long: the file can be marked
+            # sensitive at any time, and what is read now is what is sent.
+            text = self.path.read_text(encoding="utf-8")
+            meta = split_front_matter(text)[0]
+            check_consent(meta, self.cfg, self.allow_cloud)
+            if self.before_send is not None:
+                try:
+                    self.before_send()
+                except Exception:
+                    self.refused = True
+                    raise
             done = getattr(self, f"_{step}")(text, meta)
         except (Cancelled, KeyboardInterrupt) as e:
             # Ctrl+C is for the step it interrupts. The event is for the whole run.
@@ -282,7 +309,7 @@ class _Run:
             self.emit("cancelled", step)
             return False
         except Exception as e:  # LLMError, _StepFailed, a full disk: the transcript is still there
-            self.result.errors[step] = str(e) or type(e).__name__
+            self.result.errors[step] = llm.short_reason(str(e)) or type(e).__name__
             self.emit("failed", step, self.result.errors[step])
             return False
         self.result.done.append(step)
@@ -315,6 +342,7 @@ class _Run:
             terms=list(dict.fromkeys([*names, *self.terms])),
             **self._options("polish", meta),
         )
+        polished = keep_gaps(source.text, polished)
         with file_lock(self.path, timeout=30.0):
             self._write_polished(text, source, meta, polished)
         self.result.polished, self.polished_from = polished, source.text
@@ -347,13 +375,17 @@ class _Run:
             notes=extract_notes(text),
         )
 
-    def _tags(self, text: str, meta: dict[str, str]) -> str:
+    def _known_tags(self) -> list[str]:
         try:
-            known = index.known_tags(self.output_dir)
+            return index.known_tags(self.output_dir)
         except OSError:
-            known = []
+            return []
+
+    def _tags(self, text: str, meta: dict[str, str]) -> str:
         found = llm.extract_tags(
-            self.transcript("tags", text), known_tags=known, **self._options("tags", meta)
+            drop_gaps(self.transcript("tags", text)),
+            known_tags=self.known_tags,
+            **self._options("tags", meta),
         )
         with file_lock(self.path, timeout=30.0):
             meta = split_front_matter(self._read_again())[0]

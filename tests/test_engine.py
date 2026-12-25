@@ -100,7 +100,7 @@ def record(tmp_path):
     """Make an engine; ``.events`` has what it reported. Whatever still runs is stopped."""
     engines = []
 
-    def make(frames=(), whisper=None, on_event=None, mic=None, **config):
+    def make(frames=(), whisper=None, on_event=None, mic=None, mics=None, **config):
         config = {"threshold": 0.01, "model_name": "tiny", **config}
         whisper = whisper or Whisper()
 
@@ -113,7 +113,7 @@ def record(tmp_path):
             tmp_path,
             on_event=lambda e: (events.append(e), on_event and on_event(e)),
             transcriber_factory=load,
-            mic_factory=lambda device: mic or Mic(frames),
+            mic_factory=lambda device: next(mics) if mics else mic or Mic(frames),
         )
         events = engine.events = []
         engine.whisper = whisper
@@ -532,23 +532,184 @@ def test_missing_microphone(record, tmp_path):
     assert engine.whisper.closed == 1 and not (tmp_path / "transcripts").exists()
 
 
+GONE = "[00:00:02] (no sound from the microphone, 1 s)"
+
+
+@pytest.fixture
+def quick_retries(monkeypatch):
+    monkeypatch.setattr(engine_module, "MIC_RETRY_S", (0.0, 0.05, 0.05))
+
+
+def _unplugged(engine, how):
+    """The microphone of a running recording disappears, in the middle of the second sentence."""
+    until(lambda: lines(engine))
+    if how == "stream ends":
+        engine._mic.active = False
+    else:
+        engine.mic_silent_s = 0.2
+
+
+class Broken(Mic):
+    def __enter__(self):
+        raise RuntimeError("no such device")
+
+    def __exit__(self, *exc):
+        raise RuntimeError("device gone")
+
+
 @pytest.mark.parametrize("how", ["stream ends", "only silence, no frames"])
-def test_microphone_unplugged_while_speaking(record, how):
+def test_microphone_unplugged_for_good(record, quick_retries, how):
     class Unplugged(Mic):
         def __exit__(self, *exc):
             raise RuntimeError("device gone")
 
-    mic = Unplugged([*speech(), *quiet(), *speech()])
-    engine = record(mic=mic)
+    first = Unplugged([*speech(), *quiet(), *speech()])
+    engine = record(mics=itertools.chain([first], itertools.repeat(Broken())))
     engine.start()
-    if how == "stream ends":
-        until(lambda: lines(engine))
-        mic.active = False
-    else:
-        engine.mic_silent_s = 0.2
-    assert "stopped sending sound" in failed_with(engine, "mic")
-    assert transcript(engine) == ["[00:00:00] one.", "[00:00:01] two."]
+    _unplugged(engine, how)
+    reason = failed_with(engine, "mic")
+    assert "stopped sending sound" in reason and "no such device" in reason
+    assert transcript(engine) == ["[00:00:00] one.", "[00:00:01] two.", GONE]
     assert states(engine) == [*ALL_STATES[:-1], "failed"]
+
+
+def test_microphone_that_comes_back(record, quick_retries):
+    silent, back = Mic(), Mic([*speech(), *quiet()])
+    mics = [Mic([*speech(), *quiet(), *speech()]), Broken(), silent, back]
+    engine = record(mics=iter(mics))
+    engine.start()
+    _unplugged(engine, "stream ends")
+    engine._t0 -= 60  # it was away for a minute
+    until(lambda: len(lines(engine)) == 3)
+    engine.mic_silent_s = 10
+    finish(engine)
+    assert engine.error is None and mics[0].closed and silent.closed and back.closed
+    one, two, gap, three = transcript(engine)
+    assert (one, two) == ("[00:00:00] one.", "[00:00:01] two.")
+    seconds = int(gap.removesuffix(" s)").rsplit(" ", 1)[1])
+    assert gap.startswith("[00:00:02] (no sound from the microphone, ") and 58 <= seconds <= 70
+    # Later sentences have the time of the clock, as the typed notes do.
+    assert three.startswith("[00:01:0") and three.endswith("three.")
+    assert [e.code for e in engine.events if isinstance(e, Problem)] == ["mic"]
+
+
+def test_stop_while_the_microphone_is_away(record, monkeypatch):
+    monkeypatch.setattr(engine_module, "MIC_RETRY_S", (0.0, 60.0))
+    engine = record(mics=iter([Mic([*speech(), *quiet()]), Broken()]))
+    engine.start()
+    _unplugged(engine, "stream ends")
+    until(lambda: any(isinstance(e, Problem) for e in engine.events))
+    finish(engine)
+    assert engine.state == "done" and transcript(engine)[0] == "[00:00:00] one."
+
+
+def test_a_suspended_program_does_not_lose_its_microphone(record, monkeypatch):
+    """Ctrl+Z, or the computer swapping: the clock runs on, but there is no lack of sound."""
+    engine = record([*speech(), *quiet()])
+    engine.start()
+    until(lambda: lines(engine))
+    until(lambda: engine._empty_reads)
+    real = time.monotonic
+    monkeypatch.setattr(engine_module.time, "monotonic", lambda: real() + 3600)
+    reads = engine._empty_reads
+    until(lambda: engine._empty_reads > reads + 1)
+    finish(engine)
+    assert engine.state == "done"
+
+
+def test_the_same_microphone_is_opened_again(monkeypatch):
+    """Not whatever has its number now."""
+    from types import SimpleNamespace
+
+    devices = [
+        {"name": "Built-in", "max_input_channels": 1},
+        {"name": "USB", "max_input_channels": 1},
+    ]
+    calls = []
+
+    class Stream:
+        def __init__(self, device, **kwargs):
+            self.device = 0 if device is None else device
+
+        def start(self):
+            pass
+
+        stop = close = start
+
+    fake = SimpleNamespace(
+        InputStream=Stream,
+        default=SimpleNamespace(device=(0, 0)),
+        query_devices=lambda i=None: devices if i is None else devices[i],
+        _terminate=lambda: calls.append("end"),
+        _initialize=lambda: calls.append("begin"),
+    )
+    monkeypatch.setitem(sys.modules, "sounddevice", fake)
+    with MicStream(1) as mic:
+        assert mic.name == "USB"
+    devices.insert(0, {"name": "Headset", "max_input_channels": 1})
+    assert mic.again().device == 2 and calls == ["end", "begin"]
+    del devices[2]
+    with pytest.raises(RuntimeError, match="USB is not connected"):
+        mic.again()
+    with MicStream() as mic:
+        pass
+    assert mic.again().device is None  # the default, whatever that is now
+
+
+def test_microphone_that_cannot_be_closed_yet_is_not_heard_after_stop(record, monkeypatch):
+    """With the real source: the callback drops what comes after stop(), also from a signal."""
+    working, go_on = threading.Event(), threading.Event()
+
+    def slow():
+        working.set()
+        assert go_on.wait(20)
+
+    class Mic30(MicStream):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            assert go_on.wait(20)
+
+        def hear(self, frames):
+            for frame in frames:
+                self._callback(frame[:, None], len(frame), None, None)
+
+    mic = Mic30()
+    engine = record(mic=mic, whisper=Whisper({1: slow}))
+    engine.start()
+
+    until(lambda: engine.state == "recording")
+    mic.hear([*speech(), *quiet()])
+    assert working.wait(20)
+    engine.stop()
+    mic.hear([*quiet(), *speech(1.5), *quiet()])
+    assert mic.frames.empty()
+    go_on.set()
+    assert engine.wait(20)
+    assert transcript(engine) == ["[00:00:00] one."]
+
+
+def test_nothing_said_after_stop_is_recorded(record):
+    """Even though Whisper is still busy with what was said before."""
+    working, go_on = threading.Event(), threading.Event()
+
+    def slow():
+        working.set()
+        assert go_on.wait(20)
+
+    mic = Mic([*speech(), *quiet()])
+    engine = record(mic=mic, whisper=Whisper({1: slow}))
+    engine.start()
+    assert working.wait(20)
+    mic.say([*speech(), *quiet()])
+    engine.stop()
+    mic.say([*speech(), *quiet()])
+    until(lambda: mic.closed)  # at once, not when Whisper is done
+    assert not go_on.is_set()
+    go_on.set()
+    assert engine.wait(20)
+    assert transcript(engine) == ["[00:00:00] one.", "[00:00:01] two."]
 
 
 def test_mic_stream_survives_a_device_that_fails():
@@ -592,21 +753,92 @@ def _fails(*calls):
     return dict.fromkeys(calls, fail)
 
 
-def test_whisper_fails_once(record):
-    """The sentence is tried again, but the recording ends: it may go on failing unseen."""
-    whisper = Whisper(_fails(2))
-    engine = record([*speech(), *quiet(), *speech(), *quiet(), *speech()], whisper=whisper)
+SENTENCES = [*speech(), *quiet()]
+
+
+def _all_heard(engine, count):
+    until(lambda: engine.whisper.calls >= count and not engine._mic.frames.queue)
+
+
+def test_whisper_that_fails_once_is_asked_again(record):
+    engine = record(3 * SENTENCES, whisper=Whisper(_fails(2)))
+    engine.start()
+    _all_heard(engine, 4)
+    finish(engine)
+    assert engine.error is None and engine.missing == 0
+    assert transcript(engine) == ["[00:00:00] one.", "[00:00:01] three.", "[00:00:03] four."]
+    assert not any(isinstance(e, Problem) for e in engine.events)
+
+
+def test_sentence_whisper_fails_on_is_marked_and_tried_again_at_the_end(record):
+    engine = record(2 * SENTENCES, whisper=Whisper(_fails(1, 2)))
+    engine.start()
+    _all_heard(engine, 3)
+    until(lambda: lines(engine))
+    marker = "[00:00:00] (not transcribed, 2 s)"
+    assert f"{marker}\n\n[00:00:01] three.\n\n" in engine.session_path.read_text()
+    assert engine.state == "recording" and engine.missing == 1
+    assert Problem("transcription", "out of memory") in engine.events
+    assert engine.whisper.prompts == ["", "", ""]  # the marker is no context
+    finish(engine)
+    assert engine.error is None and engine.missing == 0
+    assert transcript(engine) == ["[00:00:00] four.", "[00:00:01] three."]
+
+
+def test_sentence_that_keeps_failing_stays_marked(record):
+    engine = record(2 * SENTENCES, whisper=Whisper(_fails(1, 2, 4)))
+    engine.start()
+    _all_heard(engine, 3)
+    finish(engine)
+    assert engine.state == "done" and engine.missing == 1
+    assert transcript(engine) == ["[00:00:00] (not transcribed, 2 s)", "[00:00:01] three."]
+    assert engine.writer.has_speech
+
+
+def test_only_three_failures_in_a_row_end_the_recording(record):
+    # Two sentences, one that works, and then three.
+    engine = record(6 * SENTENCES, whisper=Whisper(_fails(1, 2, 3, 4, *range(6, 40))))
+    engine.whisper.transcribe = _forever(engine.whisper)
     engine.start()
     assert failed_with(engine, "transcription") == "out of memory"
-    assert transcript(engine) == ["[00:00:00] one.", "[00:00:01] three.", "[00:00:03] four."]
+    text = transcript(engine)
+    assert [line[11:26] for line in text] == ["(not transcribe"] * 2 + ["text 5"] + [
+        "(not transcribe"
+    ] * 3
+    assert engine.missing == 5
 
 
-def test_whisper_keeps_failing_on_one_sentence(record):
-    whisper = Whisper(_fails(1, 2))
-    engine = record([*speech(), *quiet(), *speech(), *quiet(), *speech()], whisper=whisper)
+def _forever(whisper):
+    def transcribe(audio, prompt=None, partial=False):
+        if partial:
+            return ""
+        whisper.calls += 1
+        whisper.during.get(whisper.calls, lambda: None)()
+        return f"text {whisper.calls}"
+
+    return transcribe
+
+
+def test_file_is_kept_when_every_sentence_failed(record):
+    engine = record(SENTENCES, whisper=Whisper(_fails(*range(1, 9))))
     engine.start()
-    failed_with(engine, "transcription")
-    assert transcript(engine) == ["[00:00:01] three.", "[00:00:03] four."]
+    _all_heard(engine, 2)
+    finish(engine)
+    assert engine.missing == 1 and not engine.writer.has_speech
+    assert transcript(engine) == ["[00:00:00] (not transcribed, 2 s)"]
+
+
+def test_sound_kept_for_another_try_is_bounded_and_never_on_disk(record, monkeypatch, tmp_path):
+    monkeypatch.setattr(engine_module, "MAX_KEPT_S", 3.0)
+    engine = record(2 * SENTENCES, whisper=Whisper(_fails(1, 2, 3, 4)))
+    engine.whisper.transcribe = _forever(engine.whisper)
+    engine.start()
+    _all_heard(engine, 4)
+    until(lambda: engine.missing == 2)
+    assert len(engine._missed) == 1
+    assert [p.suffix for p in tmp_path.rglob("*") if p.is_file()] == [".md"]
+    finish(engine)
+    assert transcript(engine) == ["[00:00:00] text 5", "[00:00:01] (not transcribed, 2 s)"]
 
 
 def test_a_partial_that_fails_is_only_a_preview(record):
@@ -628,8 +860,8 @@ def test_a_partial_that_fails_is_only_a_preview(record):
     assert whisper.partials == 1 and engine.error is None
 
 
-def test_speech_detection_that_breaks_saves_what_was_said(record, monkeypatch):
-    engine = record([*speech(), *quiet(), *speech()])
+def test_speech_detection_that_breaks_saves_all_sound_that_is_left(record, monkeypatch):
+    engine = record([*speech(), *quiet(), *speech(40)])
     real = RecordingEngine._segmenter
 
     def segmenter(self):
@@ -644,10 +876,51 @@ def test_speech_detection_that_breaks_saves_what_was_said(record, monkeypatch):
         seg.feed = broken
         return seg
 
+    heard = []
+    transcribe = engine.whisper.transcribe
+
+    def listen(audio, prompt=None, partial=False):
+        if not partial:
+            heard.append(audio.size / SAMPLE_RATE)
+        return transcribe(audio, prompt, partial)
+
+    engine.whisper.transcribe = listen
     monkeypatch.setattr(RecordingEngine, "_segmenter", segmenter)
     engine.start()
     failed_with(engine, "internal")
-    assert transcript(engine) == ["[00:00:00] one.", "[00:00:01] two."]
+    assert transcript(engine) == ["[00:00:00] one.", "[00:00:01] two.", "[00:00:26] three."]
+    assert heard[1] == 25.0 and sum(heard[1:]) == pytest.approx(40.3, abs=0.1)
+
+
+def test_no_preview_once_it_has_been_stopped(record):
+    engine = record(speech())
+    engine._begin_recording()
+    engine._transcriber = engine.whisper
+    engine._seg = engine._segmenter()
+    engine._feed = lambda: (engine._audio.frames.clear(), engine.stop())
+    engine._maybe_partial = lambda: pytest.fail("a preview after stop()")
+    engine._loop(None)
+    engine._wait_closed()
+
+
+def test_a_mark_made_during_the_recording_is_kept(record):
+    engine = record(SENTENCES)
+    engine.start()
+    until(lambda: lines(engine))
+    path = engine.session_path
+    path.write_text(path.read_text().replace("---\n", "---\nsensitive: true\n", 1))
+    finish(engine)
+    meta = split_front_matter(path.read_text())[0]
+    assert meta["sensitive"] == "true" and meta["duration"]
+
+
+def test_titles_lose_their_control_characters(record):
+    engine = record(SENTENCES, meeting="A\x1b[2J\nB", participants="Ada\x07, Bo")
+    engine.start()
+    until(lambda: lines(engine))
+    finish(engine)
+    assert engine.config.meeting == "A[2J B" and engine.config.participants == "Ada, Bo"
+    assert engine.whisper.vocabulary == "Meeting: A[2J B. Participants: Ada, Bo."
 
 
 def test_full_disk_does_not_end_the_recording(record, tmp_path):

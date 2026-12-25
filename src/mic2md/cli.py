@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import signal
 import sys
-from collections.abc import Callable
-from contextlib import ExitStack, suppress
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -30,10 +34,11 @@ from mic2md.writer import (
     MAX_TAGS,
     SessionType,
     SessionWriter,
+    clean_line,
+    drop_gaps,
     format_tags,
     import_document,
     is_raw_path,
-    is_sensitive,
     merge_tags,
     normalize_tag,
     parse_document,
@@ -216,6 +221,53 @@ def _emit_stdout(text: str) -> None:
         sys.stdout.flush()
 
 
+# The signal that asked this program to end (SIGTERM, SIGHUP) while it was busy; 0 if none did.
+_ended_by = 0
+
+
+@contextmanager
+def _saves_when_ended(stop: Callable[[], None]) -> Iterator[None]:
+    """Inside this, a logout, `kill` or a closed terminal calls ``stop`` instead of ending the
+    program at once. The caller saves what there is and calls ``_exit_if_ended``."""
+    global _ended_by
+    _ended_by = 0
+    terminal = console.is_terminal  # asked now: one that is gone says no
+
+    def handler(signum: int, frame: object) -> None:
+        global _ended_by
+        if _ended_by:
+            return
+        _ended_by = signum
+        if signum == signal.SIGHUP and terminal:
+            # The terminal is gone, and writing to it would fail in the middle of the saving.
+            with suppress(OSError):
+                null = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(null, 2)
+                os.close(null)
+        stop()
+
+    before = []
+    if threading.current_thread() is threading.main_thread():
+        # One that is ignored (nohup) stays ignored.
+        before = {
+            s: h
+            for s in (signal.SIGTERM, signal.SIGHUP)
+            if (h := signal.getsignal(s)) is signal.SIG_DFL
+        }
+    for signum in before:
+        signal.signal(signum, handler)
+    try:
+        yield
+    finally:
+        for signum in before:
+            signal.signal(signum, signal.SIG_DFL)
+
+
+def _exit_if_ended() -> None:
+    if _ended_by:
+        raise typer.Exit(128 + _ended_by)
+
+
 def _ask(question: str, default: str = "") -> str:
     """Prompt on stderr (stdout is reserved for the document); Enter or EOF keeps the default."""
     hint = f"[{default}]" if default else "(Enter for none)"
@@ -223,7 +275,7 @@ def _ask(question: str, default: str = "") -> str:
         answer = console.input(f"{question} [dim]{escape(hint)}[/]: ")
     except EOFError:
         return default
-    return " ".join(answer.split()) or default
+    return clean_line(answer) or default
 
 
 def _parse_when(text: str) -> datetime | None:
@@ -235,7 +287,7 @@ def _parse_when(text: str) -> datetime | None:
 
 
 def _normalize_participants(text: str) -> str:
-    return ", ".join(p.strip() for p in text.split(",") if p.strip())
+    return ", ".join(name for p in text.split(",") if (name := clean_line(p)))
 
 
 def _own_tags(text: str) -> dict[str, str]:
@@ -255,6 +307,9 @@ def _meeting_meta() -> dict[str, str]:
     try:
         with console.status("Checking calendar…"):
             found = meetings.current_meetings()
+        for meeting in found:  # anyone can send an invitation
+            meeting.title = clean_line(meeting.title)
+            meeting.participants = [clean_line(p) for p in meeting.participants]
     except Exception as e:  # never block a recording on the calendar
         console.print(f"[yellow]⚠ Calendar lookup skipped:[/] {e}")
     meeting = _choose_meeting(found)
@@ -280,7 +335,7 @@ def _session_meta(opts: RecordOptions) -> dict[str, str]:
         return {}
     if opts.meeting or opts.participants:
         return {
-            "meeting": " ".join(opts.meeting.split()),
+            "meeting": clean_line(opts.meeting),
             "participants": _normalize_participants(opts.participants),
         }
     if opts.no_calendar:
@@ -511,19 +566,27 @@ class StepPrinter:
 def _process(
     path: Path, output_dir: Path, cfg: LlmConfig, steps: list[pipeline.Step], **options
 ) -> pipeline.Result | None:
-    """Run LLM steps on a session file and show them. None if the text may not be sent."""
-    with StepPrinter(cfg.label) as printer:
+    """Run LLM steps on a session file and show them. None if the text may not be sent.
+    Call ``_exit_if_ended`` afterwards."""
+    cancel = threading.Event()
+    with StepPrinter(cfg.label) as printer, _saves_when_ended(cancel.set):
         try:
             return pipeline.process_session(
-                path, output_dir, cfg, steps, on_event=printer, **options
+                path, output_dir, cfg, steps, on_event=printer, cancel=cancel, **options
             )
         except pipeline.ConsentRequired as e:
             _say_not_sent(e)
             return None
 
 
-def _may_send(meta: dict[str, str], cfg: LlmConfig, allow_cloud: bool, *, ask: bool = True) -> bool:
+def _may_send(
+    meta: dict[str, str], cfg: LlmConfig, allow_cloud: bool, *, ask: bool = True
+) -> bool | None:
     """Whether the LLM may see this session, asking in the terminal if that takes a yes.
+
+    None: no. Otherwise what to give the pipeline as ``allow_cloud``: True only if you allowed the
+    text to leave the computer. A local model needs no consent, and gets none: if the server turns
+    out to pass the text on, the pipeline still refuses.
 
     The pipeline refuses on its own; this comes first so that you can be asked. Only a sensitive
     session whose text would leave the computer needs consent: --allow-cloud, or a yes in the
@@ -531,7 +594,7 @@ def _may_send(meta: dict[str, str], cfg: LlmConfig, allow_cloud: bool, *, ask: b
     """
     try:
         pipeline.check_consent(meta, cfg, allow_cloud)
-        return True
+        return allow_cloud
     except pipeline.ConsentRequired as e:
         if ask and not e.uncertain and _interactive():
             question = (
@@ -541,7 +604,7 @@ def _may_send(meta: dict[str, str], cfg: LlmConfig, allow_cloud: bool, *, ask: b
             if _ask(f"{question} (y/n)", "n").lower() in ("y", "yes", "j", "ja"):
                 return True
         _say_not_sent(e)
-        return False
+        return None
 
 
 def _say_not_sent(e: pipeline.ConsentRequired) -> None:
@@ -610,8 +673,43 @@ class RecordingScreen:
         self._disk_warned = False
 
     def run(self) -> None:
-        with self._status, self._inline:
+        with (
+            self._status,
+            self._inline,
+            _saves_when_ended(self._ended),
+            _CtrlCWatch(self.engine, self._say_how_to_give_up, self._give_up),
+        ):
             self.engine.run(self._on_tick, self._on_loaded)
+
+    def _ended(self) -> None:
+        if self.engine.state in ("idle", "loading"):
+            raise SystemExit(128 + _ended_by)  # nothing to save, and it may be waiting for input
+        self.engine.stop()
+
+    def _say_how_to_give_up(self) -> None:
+        text = "Press Ctrl+C once more to give up on the last words."
+        if self.fullscreen and self.view is not None:
+            self.view.stage = text
+        else:
+            console.print(f"[yellow]{text}[/]")
+
+    def _give_up(self) -> None:
+        """End the program while Whisper hangs. Nothing here may wait for the main thread."""
+        if self._reader is not None:
+            self._reader.__exit__()
+        where = "Nothing was saved."
+        if (writer := self.engine.writer) is not None:
+            unsaved = "".join(f"\n{line}" for line in writer.unsaved)
+            where = f"What was saved until then is in {writer.path}"
+            where += f"\nThese lines are not in the file:{unsaved}" if unsaved else ""
+            with suppress(Exception):
+                index.update(self.engine.output_dir)
+        screen = "\x1b[?1049l" if self.fullscreen else "\r\x1b[J"
+        start = f"{screen}\x1b[?25h" if console.is_terminal else ""
+        message = f"{start}Gave up on the last words; they were not transcribed.\n{where}\n"
+        with suppress(OSError):
+            os.write(2, message.encode())
+        os._exit(130)
 
     def _on_loaded(self) -> None:
         self._status.close()
@@ -695,12 +793,20 @@ class RecordingScreen:
         )
 
     def _on_problem(self, problem: engine_module.Problem) -> None:
-        # What ends the recording is said when it has ended.
+        if self.engine.error is not None:
+            return  # what ends the recording is said when it has ended
         if problem.code == "vad":
             _say(
                 "[yellow]⚠ Silero VAD unavailable, using the energy threshold:[/] "
                 + escape(problem.message)
             )
+        elif problem.code == "transcription":
+            _say(
+                "[yellow]⚠ Whisper failed on a sentence. It is marked in the text and tried again "
+                f"at the end:[/] {escape(problem.message)}"
+            )
+        elif problem.code == "mic":
+            _say(f"[yellow]⚠ {escape(problem.message)}[/]")
         elif problem.code == "disk" and self.view is not None and not self._disk_warned:
             self._disk_warned = True
             _say(
@@ -736,6 +842,48 @@ class RecordingScreen:
         text, self.view.note = self.view.note or "", None
         if text.strip():
             self.engine.add_note(text, self.view.note_at)
+
+
+class _CtrlCWatch:
+    """Counts Ctrl+C while the last words are saved: the second says how to give up, a third
+    within a few seconds does it.
+
+    In a thread that reads the signals from a pipe: Python runs its own signal handlers in the main
+    thread, but never while that hangs inside Whisper."""
+
+    WITHIN_S = 5.0
+
+    def __init__(
+        self, engine: RecordingEngine, hint: Callable[[], None], give_up: Callable[[], None]
+    ) -> None:
+        self._engine, self._hint, self._give_up = engine, hint, give_up
+        self._write: int | None = None
+
+    def __enter__(self) -> _CtrlCWatch:
+        if threading.current_thread() is threading.main_thread():
+            read, self._write = os.pipe()
+            os.set_blocking(self._write, False)
+            self._before = signal.set_wakeup_fd(self._write, warn_on_full_buffer=False)
+            threading.Thread(target=self._watch, args=(read,), daemon=True).start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self._write is not None:
+            signal.set_wakeup_fd(self._before)
+            os.close(self._write)
+
+    def _watch(self, read: int) -> None:
+        pressed, last = 0, 0.0
+        with os.fdopen(read, "rb", buffering=0) as signals:
+            while signum := signals.read(1):
+                if signum[0] != signal.SIGINT or self._engine.state in ("idle", "loading"):
+                    continue
+                pressed, before, last = pressed + 1, last, time.monotonic()
+                if pressed > 2 and last - before <= self.WITHIN_S:
+                    self._give_up()
+                elif pressed > 1:
+                    with suppress(Exception):
+                        self._hint()
 
 
 @app.callback(invoke_without_command=True)
@@ -987,8 +1135,19 @@ RECORDING_ERRORS = {
 }
 
 
+def _say_missing(engine: RecordingEngine) -> None:
+    if n := engine.missing:
+        what = "1 sentence" if n == 1 else f"{n} sentences"
+        _say(
+            f"[yellow]⚠ {what} could not be transcribed.[/] The text says where: "
+            "`(not transcribed, … s)`.",
+            soft_wrap=True,
+        )
+
+
 def _recording_failed(engine: RecordingEngine, output_dir: Path) -> None:
     """Say why the recording ended by itself, and where the text is; exits."""
+    _say_missing(engine)
     reason = RECORDING_ERRORS.get(engine.error_code, "The recording stopped")
     _say(f"[red]{reason}:[/] {escape(engine.error)}")
     if engine.session_path is not None:
@@ -1029,13 +1188,12 @@ def _record(
     model_size, model_path, no_llm = opts.model_size, opts.model_path, opts.no_llm
     cfg = LlmConfig(backend.value, llm_model, ollama_url)
     if not no_llm:
-        # Asked before recording: the fullscreen view can't prompt. The answer also covers the
-        # summary that may follow. A session that isn't sensitive now needs none, so none is noted:
-        # if it is marked while recording, the pipeline still refuses.
-        no_llm = not _may_send(
-            {"sensitive": "true"} if opts.sensitive else {}, cfg, opts.allow_cloud
-        )
-        opts.allow_cloud |= opts.sensitive and not no_llm
+        # Asked before recording: the fullscreen view can't prompt. A yes also covers the summary
+        # that may follow. Without one the pipeline decides again from the file, which keeps a mark
+        # that was added while recording.
+        allowed = _may_send({"sensitive": "true"} if opts.sensitive else {}, cfg, opts.allow_cloud)
+        no_llm = allowed is None
+        opts.allow_cloud = bool(allowed)
     try:
         if model_path:
             path, model_name = model_path.expanduser(), model_path.stem
@@ -1084,11 +1242,18 @@ def _record(
     if engine.error:
         _recording_failed(engine, output_dir)
     writer = engine.writer
+    if _ended_by:
+        if engine.session_path is not None:
+            _say_missing(engine)
+            _update_index(output_dir)
+            _say(f"[green]✔ Saved[/] {writer.path}", soft_wrap=True)
+        _exit_if_ended()
     if engine.session_path is None:
         _say("[yellow]No speech detected — nothing saved.[/]")
         raise typer.Exit()
+    _say_missing(engine)
     # Only typed notes: nothing for the LLM, the notes are saved as they are.
-    no_llm = no_llm or not writer.lines
+    no_llm = no_llm or not writer.has_speech
 
     result = None
     if not no_llm:
@@ -1109,6 +1274,7 @@ def _record(
         _update_index(output_dir)
     _later(Rule(style="green"))
     _say(f"[green]✔ Saved[/] [link=file://{writer.path}]{writer.path}[/link]")
+    _exit_if_ended()
     return writer, result.polished if result else None
 
 
@@ -1204,12 +1370,12 @@ def polish(
         _refuse_own_tags(ctx, tags)
     text = file.read_text(encoding="utf-8")
     meta = split_front_matter(text)[0]
-    if not polish_source(file, text).text:
+    if not drop_gaps(polish_source(file, text).text):
         console.print("[red]No transcript found in file.[/]")
         raise typer.Exit(1)
     cfg = LlmConfig(backend.value, llm_model or llm.default_model(backend.value), ollama_url)
     result = None
-    if _may_send(meta, cfg, allow_cloud):
+    if (allowed := _may_send(meta, cfg, allow_cloud)) is not None:
         result = _process(
             file,
             output_dir,
@@ -1218,8 +1384,9 @@ def polish(
             terms=terms,
             language=lang.value if lang else None,
             keep_original=keep_raw,
-            allow_cloud=allow_cloud or is_sensitive(meta),  # then you just said yes
+            allow_cloud=allowed,
         )
+        _exit_if_ended()
     if result is None or result.polished is None:
         if imported:
             console.print(f"[dim]The imported file is kept: {file}[/]", soft_wrap=True)
@@ -1504,12 +1671,12 @@ def _summarize(
         _refuse_own_tags(ctx, tags)
     text = file.read_text(encoding="utf-8")
     meta, transcript = parse_document(text)
-    if not transcript:
+    if not drop_gaps(transcript):
         _say("[red]No transcript found in file.[/]")
         raise typer.Exit(1)
     cfg = LlmConfig(backend.value, llm_model, ollama_url)
     result = None
-    if _may_send(meta, cfg, allow_cloud):
+    if (allowed := _may_send(meta, cfg, allow_cloud)) is not None:
         result = _process(
             file,
             output_dir,
@@ -1517,8 +1684,9 @@ def _summarize(
             ["summary", "tags"],
             terms=terms,
             language=lang.value if lang else None,
-            allow_cloud=allow_cloud or is_sensitive(meta),  # then you just said yes
+            allow_cloud=allowed,
         )
+        _exit_if_ended()
     if result is None or result.summary is None:
         if imported:
             _say(f"[dim]The imported file is kept: {file}[/]", soft_wrap=True)
@@ -1640,17 +1808,19 @@ def tag(
     for path in targets:
         console.print(f"[bold]{escape(path.name)}[/]", highlight=False)
         meta, transcript = parse_document(path.read_text(encoding="utf-8"))
-        if not transcript:
+        if not drop_gaps(transcript):
             console.print("[yellow]⚠ No transcript, skipped.[/]")
             continue
         # Only a file you named is worth a question; --all could mean dozens of them.
         ask = path in named
-        if not _may_send(meta, cfg, allow_cloud, ask=ask):
+        if (allowed := _may_send(meta, cfg, allow_cloud, ask=ask)) is None:
             failed += ask
             continue
-        allowed = allow_cloud or is_sensitive(meta)  # then you just said yes
         result = _process(path, output_dir, cfg, ["tags"], allow_cloud=allowed, update_index=False)
         failed += result is None or not result.done
+        if _ended_by:
+            _update_index(output_dir)
+            _exit_if_ended()
     _update_index(output_dir)
     if failed:
         raise typer.Exit(1)
@@ -1714,7 +1884,6 @@ def web(
     signs in the browser there.
     """
     import errno
-    import threading
     import webbrowser
 
     from mic2md import settings

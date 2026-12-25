@@ -1,4 +1,5 @@
 import pytest
+from conftest import save_polished
 
 from mic2md.cli import _normalize_participants
 
@@ -148,7 +149,7 @@ def test_summarize_without_file_records_polishes_then_summarizes(tmp_path, monke
         seen.update(opts=opts, tag=tag, output_dir=output_dir, terms=terms)
         writer = cli.SessionWriter(output_dir, datetime(2026, 9, 23, 10), opts.lang.value, "m")
         writer.append("um we ship friday")
-        writer.finalize("# Shipping\n\nWe ship on Friday.", "qwen", datetime(2026, 9, 23, 11))
+        save_polished(writer, "# Shipping\n\nWe ship on Friday.", "qwen", datetime(2026, 9, 23, 11))
         return writer, "# Shipping\n\nWe ship on Friday."
 
     monkeypatch.setattr(cli, "_record", fake_record)
@@ -533,7 +534,7 @@ def test_whisper_that_breaks_while_recording_keeps_the_text(tmp_path, monkeypatc
     from mic2md import transcriber
 
     quiet, loud = _frames(0.9, 0.0001), _frames(1.0, 0.1)
-    _fake_recording(tmp_path, monkeypatch, frames=[*loud, *quiet, *loud, *quiet])
+    _fake_recording(tmp_path, monkeypatch, frames=4 * [*loud, *quiet])
 
     def transcribe(self, audio, prompt=None, partial=False):
         self.calls += not partial
@@ -547,8 +548,192 @@ def test_whisper_that_breaks_while_recording_keeps_the_text(tmp_path, monkeypatc
     result = _invoke(*_fake_args(tmp_path, out))
     assert result.exit_code == 1 and "Whisper failed: out of memory" in result.output
     f = _only_session(out)
+    assert "3 sentences could not be transcribed" in result.output
+    assert f.read_text().count("(not transcribed, 2 s)") == 3
     assert "[00:00:00] We ship." in f.read_text() and str(f) in result.output.replace("\n", "")
     assert calls == [] and f.stem in (out / "index.md").read_text()
+
+
+@pytest.fixture
+def end_signals():
+    """As in a program started from a shell, whatever the tests were started from."""
+    import signal
+
+    before = {s: signal.signal(s, signal.SIG_DFL) for s in (signal.SIGTERM, signal.SIGHUP)}
+    yield
+    assert all(signal.getsignal(s) is signal.SIG_DFL for s in before)
+    for signum, handler in before.items():
+        signal.signal(signum, handler)
+
+
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP"])
+def test_logout_while_recording_saves_without_a_model(tmp_path, monkeypatch, end_signals, name):
+    import os
+    import signal
+
+    signum = getattr(signal, name)
+    _fake_recording(tmp_path, monkeypatch, when_heard=lambda: os.kill(os.getpid(), signum))
+    calls = _fake_llm(monkeypatch, "# T")
+    from mic2md.writer import parse_document
+
+    out = tmp_path / "out"
+    result = _invoke(*_fake_args(tmp_path, out))
+    assert result.exit_code == 128 + signum and calls == []
+    f = _only_session(out)
+    assert parse_document(f.read_text())[1] == "[00:00:00] We ship.\n\n[00:00:01] We ship."
+    assert "duration" in _meta(f) and f.stem in (out / "index.md").read_text()
+
+
+def test_kill_while_the_model_loads(tmp_path, monkeypatch, end_signals):
+    import os
+    import signal
+
+    from mic2md import transcriber
+
+    _fake_recording(tmp_path, monkeypatch)
+    _fake_llm(monkeypatch, "# T")
+    kill = lambda *a, **k: os.kill(os.getpid(), signal.SIGTERM)  # noqa: E731
+    monkeypatch.setattr(transcriber, "Transcriber", kill)
+    result = _invoke(*_fake_args(tmp_path, tmp_path / "out"))
+    assert result.exit_code == 143 and not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("command", ["polish", "summarize", "tag"])
+def test_kill_during_an_llm_step_ends_the_model_and_notes_what_is_missing(
+    tmp_path, monkeypatch, end_signals, command
+):
+    import os
+
+    log, exe = tmp_path / "log", tmp_path / "bin" / "claude"
+    exe.parent.mkdir()
+    exe.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, signal, time\n"
+        f"open({str(log)!r}, 'a').write(f'{{os.getpid()}} {{os.getcwd()}}\\n')\n"
+        "os.kill(os.getppid(), signal.SIGTERM)\n"
+        "time.sleep(60)\n"
+    )
+    exe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{exe.parent}:{os.environ['PATH']}")
+    f = _raw_session(tmp_path / "out")
+    _raw_session(tmp_path / "out", name="2026-09-24T10-00-00.md")
+    before = _body(f)
+    what = ["--all"] if command == "tag" else [f]
+    result = _invoke(command, *what, "-o", tmp_path / "out", "-b", "claude")
+    assert result.exit_code == 143, result.output
+    (run,) = log.read_text().splitlines()  # no other step or session after it
+    pid, cwd = run.split()
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid), 0)
+    assert not os.path.exists(cwd) and _body(f) == before
+    sessions = (tmp_path / "out").rglob("*T10-00-00.md")
+    step = {"summarize": "summary", "tag": "tags"}.get(command, command)
+    (failed,) = [_meta(s)["failed"] for s in sessions if "failed" in _meta(s)]
+    assert step in failed.split(", ")
+
+
+HANGING = """
+import ctypes, signal, sys, time
+from pathlib import Path
+import numpy as np, queue
+from mic2md import cli, transcriber
+
+libc = ctypes.CDLL(None)
+mutex = ctypes.create_string_buffer(256)
+libc.pthread_mutex_init(mutex, None)
+
+class Whisper:
+    last_uncertain, vocabulary, calls = set(), "", 0
+    def __init__(self, *a, **k): pass
+    def transcribe(self, audio, prompt=None, partial=False):
+        if partial: return ""
+        self.calls += 1
+        if self.calls == 1: return "We ship."
+        libc.pthread_mutex_lock(mutex)
+        print("HANGS", file=sys.stderr, flush=True)
+        libc.pthread_mutex_lock(mutex)  # for ever, in C, as a GPU driver could
+    def close(self): pass
+
+class Mic:
+    def __init__(self, device=None): self.frames = queue.Queue()
+    def __enter__(self):
+        rng = np.random.default_rng(0)
+        for level in 2 * [*30 * [0.1], *30 * [0.0001]]:
+            self.frames.put(rng.normal(0, level, 480).astype(np.float32))
+        return self
+    def __exit__(self, *exc): pass
+
+transcriber.Transcriber, cli.MicStream = Whisper, Mic
+cli.app()
+"""
+
+
+def test_third_ctrl_c_gives_up_on_a_hanging_whisper(tmp_path):
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    out = tmp_path / "out"
+    (tmp_path / "m.bin").write_bytes(b"")
+    args = _fake_args(tmp_path, out, "--ollama-url", "http://127.0.0.1:9")
+    with subprocess.Popen(
+        [sys.executable, "-c", HANGING, *map(str, args)], stderr=subprocess.PIPE, text=True
+    ) as proc:
+        try:
+            text = ""
+            while "HANGS" not in text:
+                text += proc.stderr.readline()
+            for _ in range(2):  # a signal that is still waiting swallows the next one
+                proc.send_signal(signal.SIGINT)
+                time.sleep(0.3)
+            while "once more" not in text:
+                text += proc.stderr.readline()
+            assert proc.poll() is None
+            proc.send_signal(signal.SIGINT)
+            text += proc.stderr.read()
+            assert proc.wait(20) == 130
+        finally:
+            proc.kill()
+    f = _only_session(out)
+    assert "Gave up" in text and str(f) in text
+    assert "[00:00:00] We ship." in f.read_text() and f.stem in (out / "index.md").read_text()
+
+
+def test_a_failed_polish_is_noted_for_a_retry(tmp_path, monkeypatch):
+    from mic2md import cli
+
+    _stub_recording(tmp_path, monkeypatch)
+
+    def fail(*a, **k):
+        raise cli.llm.LLMError("no answer")
+
+    monkeypatch.setattr(cli.llm, "polish", fail)
+    _invoke("--no-calendar", "-o", tmp_path / "out")
+    assert "polish" in _meta(_only_session(tmp_path / "out"))["failed"]
+
+
+def test_lines_that_never_reached_the_disk_are_printed(tmp_path, monkeypatch):
+    """The terminal is then the only place they are in."""
+    from mic2md import writer
+
+    def full(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    def fill():
+        monkeypatch.setattr(writer.SessionWriter, "_append_unsaved", full)
+        monkeypatch.setattr(writer.SessionWriter, "finalize", full)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    import os
+    import signal
+
+    _fake_recording(tmp_path, monkeypatch, when_heard=fill)
+    _fake_llm(monkeypatch, "# T")
+    result = _invoke(*_fake_args(tmp_path, tmp_path / "out"))
+    assert result.exit_code == 1 and "No space left" in result.output
+    _, _, lines = result.output.partition("not in the file:")
+    assert "[00:00:00] We ship." in lines and "[00:00:01] We ship." in lines
 
 
 def test_recording_twice_is_refused(tmp_path, monkeypatch):
@@ -837,7 +1022,7 @@ def test_type_option_reaches_the_recording(tmp_path, monkeypatch):
             output_dir, datetime(2026, 10, 2, 9), "en", "m", session_type=opts.session_type
         )
         writer.append("an idea")
-        writer.finalize("# Idea\n\nAn idea.", "qwen", datetime(2026, 10, 2, 9, 5))
+        save_polished(writer, "# Idea\n\nAn idea.", "qwen", datetime(2026, 10, 2, 9, 5))
         return writer, "# Idea\n\nAn idea."
 
     monkeypatch.setattr(cli, "_record", fake_record)
@@ -1635,6 +1820,53 @@ def test_sensitive_session_and_a_local_name_for_a_remote_model(
     # Other sessions don't need the lookup.
     normal = _raw_session(tmp_path, name="2026-09-24T10-00-00.md")
     assert _invoke(command, normal, "-o", tmp_path, "--llm", "my-notes").exit_code == 0
+
+
+@pytest.mark.parametrize("command", ["polish", "summarize", "tag"])
+def test_a_local_model_is_not_a_consent(tmp_path, monkeypatch, llm_calls, command):
+    """The server may start to pass the text on after the question whether it does."""
+    from mic2md import cli
+
+    answers = iter([False])
+    monkeypatch.setattr(cli.llm, "is_remote_model", lambda *a, **k: next(answers, True))
+    f = _raw_session(tmp_path, meta=SENSITIVE)
+    result = _invoke(command, f, "-o", tmp_path, "--llm", "my-notes")
+    assert result.exit_code == 1 and llm_calls == []
+
+
+def test_a_recording_marked_while_it_is_made_is_not_sent(tmp_path, monkeypatch, llm_calls):
+    from mic2md import cli
+
+    out = tmp_path / "out"
+
+    def mark():
+        (f,) = out.rglob("transcripts/**/*.md")
+        f.write_text(f.read_text().replace("---\n", "---\nsensitive: true\n", 1))
+
+    monkeypatch.setattr(cli, "_interactive", lambda: False)
+    _fake_recording(tmp_path, monkeypatch, when_heard=mark)
+    real = cli.RecordingEngine._save_text
+
+    def save(self, *args, **kwargs):
+        real(self, *args, **kwargs)
+        self.stop()
+
+    monkeypatch.setattr(cli.RecordingEngine, "_save_text", save)
+    result = _invoke(*_fake_args(tmp_path, out), "-b", "claude")
+    assert llm_calls == [] and result.exit_code == 1
+    f = _only_session(out)
+    assert _meta(f)["sensitive"] == "true" and "We ship." in f.read_text()
+
+
+def test_titles_from_calendar_and_keyboard_lose_control_characters(monkeypatch):
+    from mic2md import cli, meetings
+
+    bad = meetings.Meeting("A\x1b]0;x\x07", ["Ada\x9b2J"])
+    monkeypatch.setattr(meetings, "current_meetings", lambda: [bad])
+    monkeypatch.setattr(cli, "_interactive", lambda: False)
+    monkeypatch.setattr(cli, "_choose_meeting", lambda found: found[0], raising=False)
+    meta = cli._session_meta(cli.RecordOptions())
+    assert (meta["meeting"], meta["participants"]) == ("A]0;x", "Ada2J")
 
 
 def test_consent_question_names_the_host_but_not_the_password(tmp_path, monkeypatch, llm_calls):

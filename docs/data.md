@@ -34,7 +34,7 @@ Markdown file per recording session, plus a derived, fully-regenerated `index.md
   the only persistent store. There is no index/cache layer beyond the OS page cache and
   the whisper-model download cache.
 - **Append-only writes during recording.** `SessionWriter.append` opens the session file
-  in `"a"` mode and writes one `[HH:MM:SS] text` line per finished utterance immediately
+  and writes one `[HH:MM:SS] text` line per finished utterance immediately
   after transcription — before any LLM call — so a crash never loses spoken text. Partial
   (in-progress) transcriptions are never written, only shown in `LiveView`.
 - **Atomic rewrite-on-finalize.** Every place that replaces a whole file's contents
@@ -48,14 +48,20 @@ Markdown file per recording session, plus a derived, fully-regenerated `index.md
   text as it is now, and a polish is given up if anything changed. `SessionWriter` takes the same
   lock for every line, so a command that rewrites the file during a recording can't drop one.
 - **A line that can't be written is kept** in memory (`SessionWriter.unsaved`) and written together
-  with the next one.
+  with the next one. Half a line on a full disk is cut off again first.
+- **Edited while recording.** If the file isn't what `SessionWriter` wrote, `finalize` keeps it and only
+  adds `duration` and unsaved lines. A file that was deleted or moved is written again.
+- **Gap lines** stand for sound that is missing: `[HH:MM:SS] (not transcribed, 4 s)` and
+  `[HH:MM:SS] (no sound from the microphone, 12 s)`. The sound itself is never saved.
+- **Model output can't pass for our own blocks**: `writer.safe_markdown` breaks up `<!--`, the old raw
+  section and `NOTE:` lines in it, and control characters are removed.
 - **Lock files** are in `<config_dir>/locks` and are deleted when released. `recording.lock` in the
   config folder stays; it is empty, and only the lock on it means that something is recording.
 - **One value, one line.** `writer.render_front_matter` turns line breaks in a value into spaces
   and `<!--` into `<! --`, so a title from the calendar, an option or a pasted text can't add
   front matter keys or document markers.
 - **Reading is more forgiving than writing.** `writer.split_front_matter` accepts a byte order
-  mark, blank lines before the block, spaces after `---` and YAML block lists. The next rewrite
+  mark and other invisible characters, blank lines before the block, spaces after `---` and YAML block lists. The next rewrite
   saves the plain form. Text that starts with `---` but can't be read is kept whole as body and
   treated as sensitive. `writer.read_front_matter` reads a file only up to the closing `---`.
 - **Session ids are unique across types.** The id is the file name, so

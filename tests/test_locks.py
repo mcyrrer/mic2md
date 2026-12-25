@@ -86,3 +86,22 @@ def test_without_lock_files_threads_still_exclude_each_other(tmp_path, monkeypat
         file_lock(tmp_path / "a.md", timeout=0),
     ):
         pass
+
+
+def test_lock_file_deleted_between_opening_and_locking_it(tmp_path, monkeypatch):
+    """Then someone else can lock a new file with the same name, so ours is worth nothing."""
+    path, real, taken = tmp_path / "x", locks.try_flock, []
+
+    def deleted_first(p):
+        fd = real(p)
+        taken.append(fd)
+        if len(taken) == 1:
+            p.unlink()
+        return fd
+
+    monkeypatch.setattr(locks, "try_flock", deleted_first)
+    fd = locks._try_lock_file(path)
+    assert len(taken) == 2 and path.exists()
+    with pytest.raises(BlockingIOError):
+        real(path)
+    locks.release_flock(fd)

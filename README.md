@@ -353,8 +353,13 @@ mic2md --lang sv               # Swedish
 ```
 
 Press **Ctrl+C** to stop recording. Press Ctrl+C again during polishing to skip it and keep
-the raw transcript. Pressed again while the last words are transcribed, it changes nothing: they
-are always saved. Only one mic2md can record at a time on a computer.
+the raw transcript. Pressed again while the last words are transcribed, it only says how to give up
+on them: a third Ctrl+C within 5 seconds does that, for when Whisper hangs. What is on disk stays.
+Closing the terminal or logging out while recording saves the text, without the LLM steps.
+
+If Whisper fails on a sentence, the recording goes on and the text says
+`[00:01:05] (not transcribed, 4 s)`; it is tried again at the end. A microphone that is unplugged is
+opened again for about 10 seconds, and the time without sound is marked the same way. Only one mic2md can record at a time on a computer.
 
 ## Development
 
