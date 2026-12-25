@@ -8,7 +8,10 @@ const path = require("node:path");
 const { chromium } = require("playwright");
 const CASES = require("./normalize_cases.json");
 
+const RELEASE = "2026-12-22T10-00-00-releaseplanering-2-4";
 const BUDGET = "2026-12-17T09-00-00-budgetavstamning-q1";
+const SECRET = "2026-12-18T13-00-00";
+const HOSTILE = "2026-12-16T09-00-00-hostile";
 
 let base;
 let browser;
@@ -418,6 +421,152 @@ test("several meetings give a choice; thoughts skip the calendar", async (page) 
   await see(page, "main", "Kalendern kunde inte läsas");
   await see(page, "main", "Ingen mikrofon hittades");
 });
+
+// ---------------------------------------------------------------- session
+
+test("session page: tabs, uncertain words and times that lead to the original", async (page) => {
+  await open(page);
+  await page.click(`[data-id="${RELEASE}"] a`);
+  await see(page, ".panel", "Version 2.4 släpps");
+  await eventually(async () => assert.equal(await focused(page), "title"));
+  await see(page, ".panel", "Anna Berg (ej bekräftad)");
+  await shot(page, "session-light");
+  await page.click("#tab-putsad");
+  assert.equal(await focused(page), "tab-putsad");
+  assert.deepEqual(await page.locator(".prose :is(h1,h2,h3)").evaluateAll((els) => els.map((el) => el.tagName)), ["H2", "H3", "H3"]);
+  await page.click(".prose h3 >> text=00:16:20");
+  await see(page, ".tr.on", "vi flyttar till fjortonde januari");
+  assert.ok(await page.locator(".tr.on").evaluate((el) => el === document.activeElement));
+  assert.deepEqual(await page.locator(".unsure").evaluateAll((els) => els.map((el) => el.firstChild.data)), ["testperioden", "Sara"]);
+  await shot(page, "original-light");
+  await page.goBack();
+  await see(page, "[aria-selected=true]", "Putsad text");
+  await page.focus("#tab-putsad");
+  await page.keyboard.press("End");
+  await see(page, ".panel", "Kolla med supporten");
+  assert.equal(await focused(page), "tab-anteckningar");
+  await page.keyboard.press("ArrowRight");
+  await see(page, "[aria-selected=true]", "Sammanfattning");
+  await page.click("a.tag >> text=inloggning");
+  await see(page, ".filters", "Tagg: inloggning");
+});
+
+test("sessions without actions, summary or original", async (page) => {
+  await open(page, "#mote-2026-12-21T16-20-00");
+  await see(page, ".panel", "Sökningen bör gå igenom");
+  assert.ok(!(await page.innerText(".panel")).includes("Åtgärder"));
+  await page.click("#tab-original");
+  await see(page, ".panel", "Originaltexten sparades inte");
+  await open(page, `#mote-${SECRET}`);
+  await see(page, "h1", "Lönesamtal med Erik");
+  await see(page, ".head", "Känslig, neutral titel i listor");
+  assert.equal(await page.title(), "Enskilt samtal – mic2md");
+  await open(page, "#mote-finns-inte");
+  await see(page, "h1", "Inspelningen finns inte");
+}, { noise: ["404"] });
+
+test("retry on the session page", async (page) => {
+  await cmd("set", { status: { cloud: true, backend: "claude" } });
+  await cmd("fail", { [`POST /api/sessions/${BUDGET}/process`]: { status: 409, code: "cloud_consent_required", times: 1 } });
+  await open(page, `#mote-${BUDGET}`);
+  await see(page, "[aria-selected=true]", "Originaltext");
+  await page.click("#retry");
+  await page.click("dialog button[value=yes]");
+  await see(page, ".note", "Bearbetar texten");
+  await eventually(async () => assert.equal(await cmd("jobs"), 1));
+  await cmd("job", { status: "done" });
+  await see(page, ".panel", "Budgeten ligger något över plan");
+  assert.equal(await page.locator("#retry").count(), 0);
+}, { noise: ["409"] });
+
+test("hostile text runs nothing", async (page) => {
+  await open(page);
+  await see(page, ".line", "<script>window.pwned=1</script>");
+  for (const tab of ["sammanfattning", "putsad", "original", "anteckningar"]) {
+    await open(page, `#mote-${HOSTILE}/${tab}`);
+    await see(page, "h1", "<img src=x");
+    assert.equal(await page.locator("main :is(img, script, b)").count(), 0);
+  }
+  await open(page, `#mote-${HOSTILE}/putsad`);
+  const links = page.locator(".prose a");
+  await eventually(async () => assert.equal(await links.count(), 2));
+  assert.equal(await links.nth(0).getAttribute("rel"), "noopener noreferrer");
+  assert.equal(await links.nth(1).getAttribute("href"), null); // not a page in this app
+  await cmd("set", { tags: [["<img src=x onerror=window.pwned=1>", 3]] });
+  await startRecording(page, "<img src=x onerror=window.pwned=1>");
+  await emit("line", { id: 1, at: 1, text: "<img src=x onerror=window.pwned=1>", uncertain: ["img"] });
+  await emit("note", { at: 1, text: "<script>window.pwned=1</script>" });
+  await see(page, "#notes", "<script>");
+  assert.equal(await page.locator("main :is(img, script)").count(), 0);
+  assert.equal(await page.evaluate(() => window.pwned), undefined);
+});
+
+// ---------------------------------------------------------------- looks
+
+test("narrow and dark: nothing sticks out and the contrast is enough", async (page) => {
+  const check = async (name) => {
+    await shot(page, `${name}-dark-380`);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${name} is too wide`);
+    assert.deepEqual(await page.evaluate(lowContrast), [], name);
+  };
+  await open(page);
+  await see(page, ".line", "Releaseplanering");
+  await check("overview");
+  for (const tab of ["sammanfattning", "putsad", "original"]) {
+    await open(page, `#mote-${RELEASE}/${tab}`);
+    await see(page, ".panel", /./);
+    await check(`session-${tab}`);
+  }
+  await open(page, "#spela-in");
+  await see(page, "#title-help", "Hämtad");
+  await check("form");
+  await startRecording(page);
+  await emit("line", { id: 1, at: 1, text: "Hej där Erik.", uncertain: ["erik"] });
+  await see(page, "#live", "Hej där");
+  await check("live");
+  await cmd("state", { state: "failed", error: "Fel" });
+  await see(page, "h1", "avbröts");
+  await check("failed");
+}, { viewport: { width: 380, height: 800 }, colorScheme: "dark", reducedMotion: "reduce" });
+
+test("light contrast, and the package's own font", async (page) => {
+  await cmd("set", { status: { cloud: true, backend: "claude", llm_ok: false, llm_message: "fel" } });
+  for (const hash of ["", `#mote-${BUDGET}`, "#spela-in"]) {
+    await open(page, hash);
+    await see(page, "#mode", "Claude");
+    assert.deepEqual(await page.evaluate(lowContrast), [], hash);
+  }
+  await startRecording(page);
+  assert.deepEqual(await page.evaluate(lowContrast), []);
+  assert.ok(await page.evaluate(async () => (await document.fonts.load("800 16px Figtree", "Åäöő")).length === 2));
+});
+
+/** Runs in the page: visible texts with less than 4.5:1 contrast (3:1 for large ones). */
+function lowContrast() {
+  const rgb = (text) => text.match(/[\d.]+/g).map(Number);
+  const light = (c) => {
+    const [r, g, b] = c.slice(0, 3).map((v) => (v /= 255) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const behind = (el) => {
+    for (; el; el = el.parentElement) {
+      const c = rgb(getComputedStyle(el).backgroundColor);
+      if (c[3] !== 0) return c;
+    }
+    return [255, 255, 255];
+  };
+  const bad = [];
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const el = walker.currentNode.parentElement;
+    if (!walker.currentNode.data.trim() || !el.checkVisibility() || el.closest(".sr, noscript, option")) continue;
+    const style = getComputedStyle(el);
+    const [a, b] = [light(rgb(style.color)), light(behind(el))].sort((x, y) => y - x);
+    const large = parseFloat(style.fontSize) >= 24 || (parseFloat(style.fontSize) >= 18.7 && style.fontWeight >= 700);
+    if ((a + 0.05) / (b + 0.05) < (large ? 3 : 4.5)) bad.push(`${((a + 0.05) / (b + 0.05)).toFixed(2)} ${walker.currentNode.data}`);
+  }
+  return bad;
+}
 
 // ---------------------------------------------------------------- runner
 

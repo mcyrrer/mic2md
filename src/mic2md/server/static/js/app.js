@@ -5,6 +5,9 @@ import { focusHeading, Router } from "./router.js";
 import * as shell from "./shell.js";
 import overview from "./views/overview.js";
 import record from "./views/record.js";
+import session from "./views/session.js";
+
+const TABS = ["sammanfattning", "putsad", "original", "anteckningar"];
 
 // Add a view: one entry here and, for the menu, one in shell.js.
 const ROUTES = [
@@ -13,6 +16,13 @@ const ROUTES = [
     match: (path, query) => (path === "" || path === "oversikt") && { type: query.get("type") ?? "", tag: query.get("tag") ?? "" },
   },
   { name: "record", view: record, match: (path) => path === "spela-in" && {} },
+  {
+    name: "session", nav: "overview", view: session,
+    match: (path) => {
+      const m = /^mote-([^/]+)(?:\/([a-z]+)(?:\/(\d+))?)?$/.exec(path);
+      return m && (!m[2] || TABS.includes(m[2])) && { id: m[1], tab: m[2], at: m[3] === undefined ? null : Number(m[3]) };
+    },
+  },
 ];
 
 const notFound = {

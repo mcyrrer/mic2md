@@ -173,8 +173,8 @@ running the server.
 ### 11. UI: session page (M)
 
 - [ ] Summary and polished text as formatted Markdown, with HTML from the files made harmless.
-- [ ] Tabs for polished text, original and notes. Uncertain words are marked in the original.
-- [ ] Section times in the polished text link to that place in the original.
+- [x] Tabs for polished text, original and notes. Uncertain words are marked in the original.
+- [x] Section times in the polished text link to that place in the original.
 
 **Done when:** a file containing `<script>` or a `javascript:` link runs nothing.
 
