@@ -26,6 +26,7 @@ from mic2md.transcriber import build_vocabulary, mark_uncertain, read_glossary
 from mic2md.ui import LiveView, LlmProgress, highlight_uncertain
 from mic2md.writer import (
     DEFAULT_TYPE,
+    MAX_TAGS,
     SessionType,
     SessionWriter,
     extract_notes,
@@ -34,11 +35,15 @@ from mic2md.writer import (
     import_document,
     insert_summary,
     is_raw_path,
+    merge_tags,
+    normalize_tag,
     parse_document,
+    parse_tags,
     polish_source,
     session_type,
     split_front_matter,
     update_front_matter,
+    user_tags,
     write_final,
 )
 from mic2md.writer import keep_raw as save_original
@@ -112,6 +117,15 @@ KeepRawOpt = Annotated[
         "polished text replaces it.",
     ),
 ]
+TagsOpt = Annotated[
+    str,
+    typer.Option(
+        "--tags",
+        envvar="MIC2MD_TAGS",
+        help=f"Your own tags, comma-separated (at most {MAX_TAGS}). They come before the LLM's "
+        "tags and are never replaced by them.",
+    ),
+]
 GLOSSARY_FILE = "glossary.txt"
 GlossaryOpt = Annotated[
     Path | None,
@@ -168,6 +182,7 @@ SHARED_OPTIONS = (
     "glossary",
     "session_type",
     "keep_raw",
+    "tags",
 )
 
 
@@ -212,6 +227,15 @@ def _parse_when(text: str) -> datetime | None:
 
 def _normalize_participants(text: str) -> str:
     return ", ".join(p.strip() for p in text.split(",") if p.strip())
+
+
+def _own_tags(text: str) -> dict[str, str]:
+    """Front matter for ``--tags``: ``tags:`` (everything shown) and ``user_tags:`` (yours)."""
+    given = parse_tags(text.replace("\n", ","))
+    tags = merge_tags(given, [])
+    if len({t for g in given if (t := normalize_tag(g))}) > MAX_TAGS:
+        console.print(f"[yellow]⚠ At most {MAX_TAGS} tags; using the first {MAX_TAGS}.[/]")
+    return {"tags": format_tags(tags), "user_tags": format_tags(tags)} if tags else {}
 
 
 def _meeting_meta() -> dict[str, str]:
@@ -448,9 +472,17 @@ def _stream_llm(
 
 
 def _run_tags(
-    transcript: str, language: str, backend: Backend, model: str, url: str, output_dir: Path
+    transcript: str,
+    language: str,
+    backend: Backend,
+    model: str,
+    url: str,
+    output_dir: Path,
+    meta: dict[str, str],
 ) -> list[str] | None:
-    """Topic tags for the front matter, reusing tags from the other notes where they fit."""
+    """The session's new ``tags:``: the user's own (from ``meta``), then topic tags from the LLM,
+    which reuses tags from the other notes where they fit. None if the LLM failed; the caller
+    then leaves ``tags:`` as it is."""
     try:
         known = index.known_tags(output_dir)
     except OSError:
@@ -467,6 +499,7 @@ def _run_tags(
         quiet=True,
     )
     if tags:
+        tags = merge_tags(user_tags(meta), tags)
         _say(f"[dim]Tags:[/] {escape(', '.join(tags))}", highlight=False)
     return tags
 
@@ -816,6 +849,7 @@ def main(
     ] = False,
     session_type: TypeOpt = None,
     keep_raw: KeepRawOpt = True,
+    tags: TagsOpt = "",
     version: Annotated[
         bool | None, typer.Option("--version", callback=_version, is_eager=True)
     ] = None,
@@ -839,6 +873,7 @@ def main(
         show_transcript=show_transcript,
         fullscreen=fullscreen,
         keep_raw=keep_raw,
+        tags=tags,
     )
     if ctx.invoked_subcommand is not None:
         # The converted values (Path, enums), not the raw strings in ctx.params.
@@ -851,6 +886,7 @@ def main(
             "glossary": glossary,
             "session_type": session_type,
             "keep_raw": keep_raw,
+            "tags": tags,
         }
         ctx.obj = {n: values[n] for n in SHARED_OPTIONS if _from_command_line(ctx, n)}
         # For `summarize` without a file, which records first.
@@ -910,6 +946,7 @@ class RecordOptions:
     fullscreen: bool = True
     session_type: SessionType = DEFAULT_TYPE
     keep_raw: bool = True
+    tags: str = ""
 
 
 def _done() -> None:
@@ -983,7 +1020,7 @@ def _record(
         started,
         language,
         model_name,
-        extra_meta=meeting_meta,
+        extra_meta={**meeting_meta, **_own_tags(opts.tags)},
         session_type=opts.session_type,
     )
     if opts.session_file:
@@ -1044,7 +1081,15 @@ def _record(
         tag
         and not no_llm
         and (
-            tags := _run_tags(writer.raw_text, language, backend, llm_model, ollama_url, output_dir)
+            tags := _run_tags(
+                writer.raw_text,
+                language,
+                backend,
+                llm_model,
+                ollama_url,
+                output_dir,
+                writer.meta,
+            )
         )
     ):
         writer.meta["tags"] = format_tags(tags)
@@ -1136,7 +1181,7 @@ def polish(
             console.print(f"[dim]The imported file is kept: {file}[/]", soft_wrap=True)
         raise typer.Exit(1)
     meta["llm_model"] = llm.describe(backend.value, llm_model)
-    if tags := _run_tags(raw, language, backend, llm_model, ollama_url, output_dir):
+    if tags := _run_tags(raw, language, backend, llm_model, ollama_url, output_dir, meta):
         meta["tags"] = format_tags(tags)
     if keep_raw and is_original:
         save_original(file, raw)
@@ -1372,7 +1417,7 @@ def _summarize(
             _say(f"[dim]The imported file is kept: {file}[/]", soft_wrap=True)
         raise typer.Exit(1)
     meta["summary_model"] = llm.describe(backend.value, llm_model)
-    if tags := _run_tags(transcript, language, backend, llm_model, ollama_url, output_dir):
+    if tags := _run_tags(transcript, language, backend, llm_model, ollama_url, output_dir, meta):
         meta["tags"] = format_tags(tags)
     insert_summary(file, meta, text, summary)
     _update_index(output_dir)
@@ -1397,6 +1442,7 @@ def notes(
         ),
     ] = DEFAULT_OUTPUT_DIR,
     session_type: TypeOpt = None,
+    tags: TagsOpt = "",
 ) -> None:
     """Save a pasted transcript (e.g. from Teams) as a session, as is: no polish or summary.
 
@@ -1418,6 +1464,7 @@ def notes(
         {}, datetime.now().astimezone(), lang.value if lang else "en", kind
     )
     front["source"] = "pasted"
+    front.update(_own_tags(_inherit(ctx, "tags", tags)))
     path = import_document(output_dir, when, front, body)
     _update_index(output_dir)
     console.print(f"[green]✔ Saved[/] {path}", soft_wrap=True)
@@ -1431,7 +1478,7 @@ def tag(
         typer.Argument(exists=True, dir_okay=False, help="Session .md files to (re-)tag."),
     ] = None,
     all_untagged: Annotated[
-        bool, typer.Option("--all", help="Tag every session in the output folder without tags.")
+        bool, typer.Option("--all", help="Tag every session in the output folder without LLM tags.")
     ] = False,
     output_dir: Annotated[
         Path,
@@ -1451,7 +1498,8 @@ def tag(
 ) -> None:
     """Add topic tags to the front matter of session files (e.g. ones made before tags existed).
 
-    Files given by name are always re-tagged; --all only picks sessions that have no tags yet.
+    Files given by name are always re-tagged; --all only picks sessions the LLM hasn't tagged yet
+    (also those that only have tags of your own). Your own tags are always kept.
     """
     backend = _inherit(ctx, "backend", backend)
     llm_model = _inherit(ctx, "llm_model", llm_model) or llm.default_model(backend.value)
@@ -1464,7 +1512,7 @@ def tag(
         targets += [
             output_dir / e.path
             for e in index.collect(output_dir)
-            if not e.tags and output_dir / e.path not in targets
+            if e.needs_tags and output_dir / e.path not in targets
         ]
     if not targets:
         console.print("Nothing to tag. Pass session files, or --all for every untagged session.")
@@ -1482,7 +1530,7 @@ def tag(
             console.print("[yellow]⚠ No transcript, skipped.[/]")
             continue
         language = meta.get("language", "en")
-        tags = _run_tags(transcript, language, backend, llm_model, ollama_url, output_dir)
+        tags = _run_tags(transcript, language, backend, llm_model, ollama_url, output_dir, meta)
         if not tags:
             failed += 1
             continue

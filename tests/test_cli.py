@@ -1223,3 +1223,111 @@ def test_recording_keeps_the_original_unless_turned_off(tmp_path, monkeypatch):
     assert raw_path(_only_session(tmp_path / "a")).read_text() == "We ship on Friday.\n"
     assert _invoke("--no-keep-raw", *base, tmp_path / "b", "summarize").exit_code == 0
     assert not raw_path(_only_session(tmp_path / "b")).exists()
+
+
+def _meta(path):
+    from mic2md.writer import split_front_matter
+
+    return split_front_matter(path.read_text())[0]
+
+
+def _llm_by_task(monkeypatch, tags, text="# T\n\nPolished."):
+    from mic2md import cli
+
+    monkeypatch.setattr(cli, "_stream_llm", lambda task, *a, **k: tags if "tag" in task else text)
+    monkeypatch.setattr(cli.llm, "check", lambda *a, **k: None)
+
+
+def test_own_tags_survive_recording_polish_summarize_and_tag(tmp_path, monkeypatch):
+    _stub_recording(tmp_path, monkeypatch)
+    on_disk = []
+
+    from mic2md import cli
+
+    def run(self, mic):
+        on_disk.append(_meta(self.writer.path))
+        self.writer.append("We ship on Friday.")
+
+    monkeypatch.setattr(cli.Recorder, "run", run)
+    out = tmp_path / "out"
+    args = ["--no-calendar", "--tags", "#Q4 Budget, mine,mine", "-o", out]
+    assert _invoke(*args).exit_code == 0
+    f = _only_session(out)
+    assert on_disk[0]["tags"] == on_disk[0]["user_tags"] == "[q4-budget, mine]"
+    assert _meta(f)["tags"] == "[q4-budget, mine, shipping, release-planning]"
+
+    for i, command in enumerate(("polish", "summarize", "tag")):
+        _llm_by_task(monkeypatch, [f"new-{i}", "mine"])
+        assert _invoke(command, f, "-o", out).exit_code == 0
+        assert _meta(f)["tags"] == f"[q4-budget, mine, new-{i}]"
+        assert _meta(f)["user_tags"] == "[q4-budget, mine]"
+
+
+def test_failed_tagging_keeps_all_tags(tmp_path, monkeypatch):
+    f = _raw_session(tmp_path, meta="tags: [mine, old]\nuser_tags: [mine]\n")
+    _llm_by_task(monkeypatch, None)
+    for command in ("polish", "summarize"):
+        assert _invoke(command, f, "-o", tmp_path).exit_code == 0
+        assert _meta(f)["tags"] == "[mine, old]"
+    assert _invoke("tag", f, "-o", tmp_path).exit_code == 1
+    assert _meta(f)["tags"] == "[mine, old]"
+
+
+def test_own_tags_are_kept_without_an_llm(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+
+    from mic2md import cli
+
+    _stub_recording(tmp_path, monkeypatch)
+    for i, no_llm in enumerate((True, False)):
+        monkeypatch.setattr(cli, "_stream_llm", lambda *a, **k: None)  # every pass fails
+        opts = cli.RecordOptions(no_llm=no_llm, no_calendar=True, tags="mine")
+        with ExitStack() as stack:
+            writer, polished = cli._record(
+                opts, cli.Backend.ollama, "m", "u", tmp_path / str(i), stack=stack
+            )
+        assert polished is None
+        assert _meta(writer.path)["tags"] == _meta(writer.path)["user_tags"] == "[mine]"
+
+
+def test_record_tags_with_the_llm_after_your_own(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+
+    from mic2md import cli
+
+    _stub_recording(tmp_path, monkeypatch)
+    opts = cli.RecordOptions(no_calendar=True, tags="mine")
+    with ExitStack() as stack:
+        writer, _ = cli._record(opts, cli.Backend.ollama, "m", "u", tmp_path / "o", stack=stack)
+    assert _meta(writer.path)["tags"] == "[mine, shipping, release-planning]"
+
+
+def test_too_many_own_tags_warns_and_keeps_the_first():
+    from mic2md import cli
+
+    with cli.console.capture() as capture:
+        meta = cli._own_tags(",".join(f"t{i}" for i in range(9)))
+    assert "At most 8 tags" in capture.get()
+    assert meta["tags"] == meta["user_tags"] == "[t0, t1, t2, t3, t4, t5, t6, t7]"
+    assert cli._own_tags(" , #") == {}
+
+
+def test_tags_from_environment_and_on_notes(tmp_path, monkeypatch):
+    _stub_recording(tmp_path, monkeypatch)
+    monkeypatch.setenv("MIC2MD_TAGS", "from-env")
+    assert _invoke("--no-calendar", "-o", tmp_path / "a").exit_code == 0
+    assert _meta(_only_session(tmp_path / "a"))["user_tags"] == "[from-env]"
+    monkeypatch.delenv("MIC2MD_TAGS")
+    assert _invoke("notes", "--tags", "Pasted", "-o", tmp_path / "b", input="Hi").exit_code == 0
+    assert _meta(_only_session(tmp_path / "b"))["tags"] == "[pasted]"
+
+
+def test_tag_all_picks_sessions_with_only_your_own_tags(tmp_path, monkeypatch):
+    own = _raw_session(tmp_path, meta="tags: [mine]\nuser_tags: [mine]\n")
+    done = _raw_session(
+        tmp_path, meta="tags: [mine, x]\nuser_tags: [mine]\n", name="2026-09-24T10-00-00.md"
+    )
+    _llm_by_task(monkeypatch, ["new"])
+    assert _invoke("tag", "--all", "-o", tmp_path).exit_code == 0
+    assert _meta(own)["tags"] == "[mine, new]"
+    assert _meta(done)["tags"] == "[mine, x]"

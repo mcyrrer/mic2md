@@ -8,6 +8,7 @@ from enum import StrEnum
 from pathlib import Path
 
 TRANSCRIPTS_DIR = "transcripts"
+MAX_TAGS = 8
 
 
 class SessionType(StrEnum):
@@ -100,6 +101,24 @@ def format_tags(tags: list[str]) -> str:
 def parse_tags(value: str) -> list[str]:
     """Inverse of :func:`format_tags`; also accepts a bare comma-separated list."""
     return [t.strip().strip("\"'") for t in value.strip().strip("[]").split(",") if t.strip()]
+
+
+def normalize_tag(tag: str) -> str:
+    """``"#Q4 Budget"`` → ``"q4-budget"``; keeps letters (incl. å/ä/ö), digits and hyphens."""
+    tag = re.sub(r"[\s_/]+", "-", tag.strip().lstrip("#").lower())
+    tag = re.sub(r"[^\w-]", "", tag).replace("_", "-")
+    return re.sub(r"-{2,}", "-", tag).strip("-")
+
+
+def merge_tags(user: list[str], llm: list[str]) -> list[str]:
+    """The tags to show: the user's first, then the LLM's; normalized, unique, at most 8."""
+    tags = dict.fromkeys(t for tag in [*user, *llm] if (t := normalize_tag(tag)))
+    return list(tags)[:MAX_TAGS]
+
+
+def user_tags(meta: dict[str, str]) -> list[str]:
+    """The tags the user chose (``user_tags:``), which LLM passes never replace."""
+    return parse_tags(meta.get("user_tags", ""))
 
 
 def split_front_matter(text: str) -> tuple[dict[str, str], str]:

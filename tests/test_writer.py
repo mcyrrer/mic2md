@@ -323,3 +323,24 @@ def test_import_never_adopts_the_original_of_a_deleted_session(tmp_path):
     gone.unlink()
     path = import_document(tmp_path, when, {}, "New.")
     assert path.name == "2026-09-01T14-00-01.md" and read_raw(path) is None
+
+
+def test_merge_tags_puts_yours_first_without_duplicates_and_caps():
+    from mic2md.writer import MAX_TAGS, merge_tags
+
+    assert merge_tags(["#Q4 Budget", "", "budget"], ["hiring", "q4-budget"]) == [
+        "q4-budget",
+        "budget",
+        "hiring",
+    ]
+    own = [f"mine-{i}" for i in range(6)]
+    merged = merge_tags(own, [f"llm-{i}" for i in range(8)])
+    assert len(merged) == MAX_TAGS and merged[:6] == own
+    assert merge_tags([], []) == []
+
+
+def test_normalize_tag_has_one_definition():
+    from mic2md import llm, writer
+
+    assert llm.normalize_tag is writer.normalize_tag
+    assert llm.MAX_TAGS == writer.MAX_TAGS

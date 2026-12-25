@@ -11,12 +11,15 @@ from pathlib import Path
 from mic2md import REPO_URL
 from mic2md.writer import (
     DEFAULT_TYPE,
+    MAX_TAGS,
     TRANSCRIPTS_DIR,
     SessionType,
+    merge_tags,
     parse_document,
     parse_tags,
     raw_path,
     session_type,
+    user_tags,
 )
 
 INDEX_FILE = "index.md"
@@ -31,6 +34,7 @@ class Entry:
     path: Path  # relative to the output folder
     tags: list[str] = field(default_factory=list)
     session_type: SessionType = DEFAULT_TYPE
+    needs_tags: bool = False  # see _needs_tags
 
 
 def _started(meta: dict[str, str], path: Path) -> datetime:
@@ -38,6 +42,34 @@ def _started(meta: dict[str, str], path: Path) -> datetime:
         return datetime.fromisoformat(meta["date"])
     except (KeyError, ValueError):
         return datetime.strptime(_SESSION_NAME.match(path.name).group(1), "%Y-%m-%dT%H-%M-%S")
+
+
+def _needs_tags(meta: dict[str, str]) -> bool:
+    """Whether `tag --all` should tag the session: it has no tags beyond the user's own.
+
+    Your own tags say nothing about whether the LLM has been asked, so a session with only those
+    counts as untagged. If they already fill the list, the LLM can't add anything.
+    """
+    own = merge_tags(user_tags(meta), [])
+    shown = merge_tags(parse_tags(meta.get("tags", "")), [])
+    return len(own) < MAX_TAGS and set(shown) <= set(own)
+
+
+def find_session(output_dir: Path, session_id: str) -> Path | None:
+    """The file of the session with this id (its file name without ``.md``), or None.
+
+    Only names in the session format are looked for, so an id can't contain a path, and only
+    files that really are under ``transcripts/`` are returned.
+    """
+    name = session_id + ".md"
+    if not _SESSION_NAME.match(name):
+        return None
+    root = output_dir / TRANSCRIPTS_DIR
+    # Deepest first: transcripts/<type>/YYYY-MM/ wins over the older transcripts/YYYY-MM/.
+    for path in sorted(root.rglob(name), key=lambda p: (-len(p.parts), p)):
+        if path.is_file() and path.resolve().is_relative_to(root.resolve()):
+            return path
+    return None
 
 
 def collect(output_dir: Path) -> list[Entry]:
@@ -61,6 +93,7 @@ def collect(output_dir: Path) -> list[Entry]:
                 path.relative_to(output_dir),
                 parse_tags(meta.get("tags", "")),
                 session_type(meta),
+                _needs_tags(meta),
             )
         )
     entries.sort(key=lambda e: e.started.replace(tzinfo=None), reverse=True)
@@ -125,10 +158,15 @@ def render(entries: list[Entry]) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
+def tag_counts(output_dir: Path) -> list[tuple[str, int]]:
+    """(tag, number of sessions) for every tag in use, most used first, then alphabetical."""
+    counts = Counter(t for e in collect(output_dir) for t in dict.fromkeys(e.tags))
+    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+
+
 def known_tags(output_dir: Path, limit: int = 150) -> list[str]:
     """Tags already used in the output folder, most used first (fed to the tagger)."""
-    counts = Counter(t for e in collect(output_dir) for t in e.tags)
-    return [t for t, _ in counts.most_common(limit)]
+    return [t for t, _ in tag_counts(output_dir)[:limit]]
 
 
 def update(output_dir: Path) -> Path:

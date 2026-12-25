@@ -16,6 +16,8 @@ from collections.abc import Callable
 
 import httpx
 
+from mic2md.writer import MAX_TAGS, normalize_tag
+
 OLLAMA = "ollama"
 CLAUDE = "claude"
 COPILOT = "copilot"
@@ -164,8 +166,6 @@ Rules:
 - If one of the existing tags below fits a topic, use it exactly instead of inventing a variant.
 - Output only a JSON array of strings, e.g. ["q4-budget", "hiring"]. No other text."""
 
-MAX_TAGS = 8
-
 
 class LLMError(RuntimeError):
     pass
@@ -295,13 +295,6 @@ def build_tags_messages(
             "</transcript>",
         },
     ]
-
-
-def normalize_tag(tag: str) -> str:
-    """``"#Q4 Budget"`` → ``"q4-budget"``; keeps letters (incl. å/ä/ö), digits and hyphens."""
-    tag = re.sub(r"[\s_/]+", "-", tag.strip().lstrip("#").lower())
-    tag = re.sub(r"[^\w-]", "", tag).replace("_", "-")
-    return re.sub(r"-{2,}", "-", tag).strip("-")
 
 
 def parse_tags(text: str) -> list[str]:

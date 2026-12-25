@@ -60,7 +60,7 @@ reader/writer threads per external CLI call, joined before returning.
 - **`llm.py`** — Backend-agnostic chat interface (`chat()` dispatches to
   `_ollama_chat`/`_claude_chat`/`_copilot_chat`) plus the three prompt templates
   (`SYSTEM_PROMPT` for polish, `SUMMARY_PROMPT`, `TAGS_PROMPT`) and post-processing
-  (`strip_wrapping`, `drop_title_time`, tag `normalize_tag`/`parse_tags`). `check()`
+  (`strip_wrapping`, `drop_title_time`, `parse_tags`). `check()`
   validates a backend is reachable/installed before a recording starts, so failures
   surface early with an actionable message. CLI backends run via `_run_cli` from an
   empty temp directory specifically to avoid loading the *target* project's own
@@ -77,7 +77,7 @@ reader/writer threads per external CLI call, joined before returning.
 - **`writer.py`** — All Markdown file-format logic: front-matter
   serialization/parsing, session filename/path derivation, the append-as-you-go
   `SessionWriter`, atomic final rewrite (`write_final`), summary-block
-  insertion/extraction, tag formatting, and external-file import
+  insertion/extraction, tag normalizing, merging and formatting, and external-file import
   (`import_document`). This is the module that encodes the on-disk data format and is
   the single source of truth for it — `cli.py` and `index.py` both depend on its
   parsing functions rather than re-implementing front-matter handling.
@@ -108,7 +108,7 @@ reader/writer threads per external CLI call, joined before returning.
    summary block in place.
 4. **Tag** (`mic2md tag [FILES...] [--all]`) — Backfills/refreshes the `tags:` front
    matter on existing session files (e.g. ones made before tagging existed, or
-   `--all` for every currently-untagged session), reusing `index.known_tags` so the
+   `--all` for every session without LLM tags), reusing `index.known_tags` so the
    model prefers existing tags over near-duplicate new ones.
 5. **Reindex** (`mic2md reindex`) — Migrates any session files sitting flat in the
    output directory (older layout) into `transcripts/YYYY-MM/`, then rebuilds

@@ -120,8 +120,15 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   Obsidian reads it). Written by `writer.format_tags`, read by `writer.parse_tags`. Produced by
   a separate quiet LLM call (`llm.extract_tags`, `TAGS_PROMPT`) after polish, in `polish`,
   `summarize` and `tag`; `index.known_tags` feeds existing tags back so the model reuses
-  them. Tags are normalized to lowercase-hyphenated (`llm.normalize_tag`), max 8. A tagging
-  failure only warns.
+  them (`index.tag_counts`, most used first). Tags are normalized to lowercase-hyphenated
+  (`normalize_tag`, defined in writer.py and re-exported by llm.py), max 8. A tagging failure only
+  warns and leaves `tags:` as it was.
+- **Your own tags**: `--tags` (`MIC2MD_TAGS`, on recording and `notes`) writes `tags:` and
+  `user_tags:` when the file is created. `user_tags` is the subset an LLM pass may not replace;
+  `_run_tags` returns `writer.merge_tags(user, llm)`, yours first, so every caller merges the same
+  way. `tag --all` picks sessions with no tags beyond `user_tags` (`index._needs_tags`).
+- **Session id** = file name without `.md`. `index.find_session` is the only lookup by id; it
+  accepts nothing but names in the session format, and only files under `transcripts/`.
 - **Glossary**: `--glossary` / `<output_dir>/glossary.txt` (`cli._glossary_terms`,
   `transcriber.read_glossary`). `transcriber.build_vocabulary` joins meeting, participants and
   terms (≤600 chars) into `Transcriber.vocabulary`, which leads every Whisper prompt. The LLM

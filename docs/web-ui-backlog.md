@@ -82,11 +82,11 @@ between the two writes loses nothing.
 
 ### 3. Your own tags (S)
 
-- [ ] `--tags "a, b"` when recording, written to the front matter at the start.
-- [ ] One merge rule: your tags first, then the LLM's, no duplicates, at most `MAX_TAGS`. Today
+- [x] `--tags "a, b"` when recording, written to the front matter at the start.
+- [x] One merge rule: your tags first, then the LLM's, no duplicates, at most `MAX_TAGS`. Today
   `polish`, `summarize` and `tag` overwrite the whole list.
-- [ ] Remember which tags are yours (`user_tags:`), so a re-run only replaces the LLM's.
-- [ ] `index.tag_counts()` returns tags with counts, most used first. `known_tags` uses it.
+- [x] Remember which tags are yours (`user_tags:`), so a re-run only replaces the LLM's.
+- [x] `index.tag_counts()` returns tags with counts, most used first. `known_tags` uses it.
 
 **Done when:** a tag set at the start is still there after polish, summarize and `tag`.
 

@@ -210,3 +210,66 @@ def test_migrate_flat_stopped_halfway_is_completed_or_undone(tmp_path, monkeypat
     raw_path(old).replace(raw_path(target))
     assert index.migrate_flat(tmp_path) == [target]
     assert target.exists() and raw_path(target).exists()
+
+
+def _file(root, name, front="", folder="transcripts/meeting/2026-09"):
+    path = root / folder / f"{name}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"---\nlanguage: en\n{front}---\n\nbody\n")
+    return path
+
+
+def test_tag_counts_most_used_first_then_alphabetical(tmp_path):
+    _file(tmp_path, "2026-09-01T10-00-00", "tags: [zeta, beta]\n")
+    _file(tmp_path, "2026-09-02T10-00-00", "tags: [zeta, alpha, alpha]\n")
+    assert index.tag_counts(tmp_path) == [("zeta", 2), ("alpha", 1), ("beta", 1)]
+    assert index.known_tags(tmp_path, limit=2) == ["zeta", "alpha"]
+    assert index.tag_counts(tmp_path / "missing") == []
+
+
+def test_sessions_with_only_your_own_tags_still_need_tagging(tmp_path):
+    full = ", ".join(f"t{i}" for i in range(8))
+    cases = {
+        "2026-09-01T10-00-00": ("", True),
+        "2026-09-02T10-00-00": ("tags: [mine]\nuser_tags: [mine]\n", True),
+        "2026-09-03T10-00-00": ("tags: [mine, llm]\nuser_tags: [mine]\n", False),
+        "2026-09-04T10-00-00": ("tags: [old]\n", False),
+        "2026-09-05T10-00-00": (f"tags: [{full}]\nuser_tags: [{full}]\n", False),
+    }
+    for name, (front, _) in cases.items():
+        _file(tmp_path, name, front)
+    got = {e.path.stem: e.needs_tags for e in index.collect(tmp_path)}
+    assert got == {name: needs for name, (_, needs) in cases.items()}
+
+
+def test_find_session_only_returns_sessions_under_transcripts(tmp_path):
+    f = _file(tmp_path, "2026-09-01T10-00-00-standup")
+    f.with_name("2026-09-01T10-00-00-standup.raw.md").write_text("raw")
+    _file(tmp_path, "2026-09-02T10-00-00", folder=".")
+    _file(tmp_path, "notes")
+    outside = tmp_path / "outside.md"
+    outside.write_text("secret")
+    (f.parent / "2026-09-03T10-00-00.md").symlink_to(outside)
+
+    assert index.find_session(tmp_path, "2026-09-01T10-00-00-standup") == f
+    for bad in (
+        "2026-09-01T10-00-00",
+        "2026-09-01T10-00-00-standup.md",
+        "2026-09-01T10-00-00-standup.raw",
+        "2026-09-02T10-00-00",
+        "2026-09-03T10-00-00",
+        "../2026-09-01T10-00-00-standup",
+        "meeting/2026-09/2026-09-01T10-00-00-standup",
+        "2026-09-01T10-00-00-*",
+        "notes",
+        "*",
+        "",
+        "2026-09-01T10-00-00\n",
+    ):
+        assert index.find_session(tmp_path, bad) is None, bad
+
+
+def test_find_session_prefers_the_current_layout(tmp_path):
+    _file(tmp_path, "2026-09-01T10-00-00", folder="transcripts/2026-09")
+    new = _file(tmp_path, "2026-09-01T10-00-00")
+    assert index.find_session(tmp_path, "2026-09-01T10-00-00") == new

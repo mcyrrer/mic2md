@@ -125,6 +125,9 @@ Index updated: ~/Documents/mic2md/index.md
   tags to the front matter, e.g. `tags: [q4-budget, hiring]`. It is shown the tags your other
   notes already use and reuses them when they fit, so related meetings share tags. They also
   work as tags in Obsidian. `mic2md tag --all` tags older notes.
+- **Your own tags.** `--tags "q4 budget, hiring"` sets them when the recording starts. They come
+  first in `tags:` and are also saved in `user_tags:`, so `polish`, `summarize` and `tag` only
+  replace the LLM's tags. To drop one of your own later, remove it from both lines.
 - **Organized by type and month with an index.** Sessions go into
   `transcripts/<type>/YYYY-MM/` (e.g. `transcripts/meeting/2026-09/`) inside the output folder.
   `index.md` in the output folder has one table per month (date, time, type, title, tags), newest first, and a Tags section listing every tag with links to its notes.
@@ -149,6 +152,7 @@ mic2md -m small.en                      # faster, smaller English model
 mic2md --no-llm                         # raw transcript only, no LLM pass
 mic2md --no-calendar                    # don't look up or ask for the meeting
 mic2md --meeting "Standup" --participants "Ana, Erik" summarize   # known meeting, no prompts
+mic2md --tags "q4 budget, hiring"        # your own tags, kept next to the LLM's
 mic2md --session-file ~/tmp/mic2md-session.txt   # write the session file's path there, for tailing
 mic2md -T thoughts                      # general thoughts: no calendar, ideas + next steps
 mic2md --backend claude                 # polish with Claude (`claude -p`) instead of Ollama
@@ -170,7 +174,7 @@ mic2md polish ~/Documents/mic2md/transcripts/meeting/2026-09/2026-09-23T20-15-30
 mic2md summarize ~/Documents/mic2md/transcripts/meeting/2026-09/2026-09-23T20-15-30.md  # add meeting notes on top
 mic2md summarize ~/Downloads/teams-transcript.md   # import a file from elsewhere, then summarize
 mic2md tag FILE...                      # (re-)tag specific notes
-mic2md tag --all                        # add tags to every note that has none
+mic2md tag --all                        # add tags to every note the LLM hasn't tagged
 mic2md reindex                          # rebuild index.md
 mic2md web                              # browse sessions in a local, read-only web page
 mic2md models                           # list models and which are downloaded
@@ -180,7 +184,7 @@ mic2md models                           # list models and which are downloaded
 with the commands, before or after the command name: `mic2md -b claude summarize FILE` and
 `mic2md summarize FILE -b claude` do the same thing. Recording-only options (`-m`,
 `--model-path`, `-d`, `--silence-ms`, `--threshold`, `--no-calendar`, `--meeting`,
-`--participants`, `--session-file`) go before the command,
+`--participants`, `--tags`, `--session-file`) go before the command,
 e.g. `mic2md -d 3 summarize`.
 
 ### Commands
@@ -193,7 +197,7 @@ Without a command, `mic2md` records, polishes and summarizes. `p` and `s` are sh
 | `polish FILE` (`p`) | Re-run the LLM polish on a session file (keeps an existing summary); imports files from outside the output folder first |
 | `summarize [FILE]` (`s`) | Add meeting notes to the top of a session file; imports files from outside the output folder first. Without FILE: record a new meeting, polish it, then summarize it |
 | `notes` (`n`) | Paste a transcript (end with Ctrl+D, or pipe it in) and save it as a session without any LLM pass; asks for date, language, type and meeting |
-| `tag [FILE...] [--all]` | Add topic tags. Named files are always re-tagged; `--all` picks every session without tags |
+| `tag [FILE...] [--all]` | Add topic tags. Named files are always re-tagged; `--all` picks every session without LLM tags. Your own tags are kept |
 | `reindex` | Rebuild `index.md` and move sessions saved by older versions into `transcripts/meeting/YYYY-MM/` |
 | `web` (`w`) | Serve a read-only page on `127.0.0.1` (`--port/-p`, default 8765; `--no-open`) that lists sessions, filters by type, tag and title, and shows summary, notes and transcript |
 | `models` | List Whisper models and which are downloaded |
@@ -214,6 +218,7 @@ Without a command, `mic2md` records, polishes and summarizes. `p` and `s` are sh
 | `--no-calendar` | `MIC2MD_NO_CALENDAR` | off | Skip the meeting lookup (Calendar, then a prompt if none is found) |
 | `--meeting` | `MIC2MD_MEETING` | | Meeting title for the session. Skips the calendar and the prompts; also used for the file name, Whisper's vocabulary and the glossary. Meetings only (ignored with `-T thoughts`) |
 | `--participants` | `MIC2MD_PARTICIPANTS` | | Comma-separated names, used with `--meeting` (or alone; then the title stays empty). Ignored with `-T thoughts` |
+| `--tags` | `MIC2MD_TAGS` | | Your own tags, comma-separated, at most 8. Kept when the LLM's tags are replaced. Also on `notes` |
 | `--session-file` | | | Write the absolute path of the session file to this file as soon as it's created, so another program can follow the transcript |
 | `--fullscreen / --no-fullscreen` | `MIC2MD_FULLSCREEN` | on | Use the whole terminal while recording; `--no-fullscreen` shows a one-line status bar instead |
 | `-t, --transcript` | | off | Also print the transcript to the terminal (in fullscreen: when recording stops, so it stays in the scrollback) |
