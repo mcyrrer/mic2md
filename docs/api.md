@@ -68,7 +68,7 @@ Dates are ISO 8601. Times in a recording (`at`, `duration`) are whole seconds.
 ### `GET /api/status`
 
 `version`, `output_dir`, `backend`, `model`, `cloud` (whether text leaves this computer), `llm_ok`,
-`llm_message` (what to do when it isn't ok) and `recording`. The LLM check is reused for 10 seconds,
+`llm_code` and `llm_message` (what is wrong, and what to do, when it isn't ok; the codes are those of a job) and `recording`. The LLM check is reused for 10 seconds,
 and the call answers within about 1.5 seconds even if the check takes longer.
 
 ### `GET /api/sessions`
@@ -117,6 +117,14 @@ it first, then most used, then alphabetical with å, ä, ö last. `limit` is 8 b
 `{"items": [{"id": "2:USB mic", "name": "USB mic", "default": false}]}`. Use an `id` as it is, in
 `POST /api/recordings`. The list is read again on every call, except while something is recorded.
 
+### `GET /api/models`, `POST /api/models/{language}/download`, `POST /api/models/{language}/cancel`
+
+The speech recognition model for each language:
+`{"items": [{language, name, size_mb, downloaded, download: {done, total}|null, error: {code, message}|null}]}`.
+A recording downloads its model by itself. `download` (202) does it beforehand; follow it with
+`GET /api/models`. The list is empty, and `download` answers 409, if the server was started with a
+model file of its own.
+
 ### `GET /api/calendar/current`
 
 Meetings in progress or starting within five minutes, the one that starts last first:
@@ -127,8 +135,8 @@ waits up to 35 seconds for the answer.
 ### `POST /api/recordings`
 
 Starts recording and answers 201 with the recording. It belongs to the server: it goes on until it is
-stopped, also when no browser is open. There is one at a time per computer, and a new one can't start
-until the LLM steps of the last one are over.
+stopped, also when no browser is open. There is one at a time per computer.
+A new one can start as soon as the last one is `done`: the LLM steps wait in a queue.
 
 | Field | |
 |---|---|
@@ -143,9 +151,10 @@ until the LLM steps of the last one are over.
 | `use_llm` | Default true: polish, tags and summary when the recording ends. False keeps the raw text |
 | `allow_cloud` | Default false. True lets the text of a sensitive session go to the cloud service in use now |
 
-Unknown fields are refused. The consent holds for the backend, model and address in use at the start.
-If they have changed when the recording ends, or the text would leave the computer after all, nothing
-is sent and the steps are listed as failed.
+Unknown fields are refused. The consent holds for the backend, model and address in use at the start,
+and is checked before every step. If they have changed, or the text would leave the computer after all,
+nothing is sent and the steps are listed as failed. `allow_cloud` says nothing about a cloud that shows
+up after the start, if the text was to stay on the computer.
 
 ```bash
 mic2md_api /api/recordings -H 'Content-Type: application/json' \
@@ -160,25 +169,29 @@ The recording in progress, or how the last one ended (until the next one starts 
 
 | Field | |
 |---|---|
-| `state` | `idle`, `loading` (the model), `recording`, `finishing` (the last words), `processing` (the LLM steps), `done` or `failed` |
+| `state` | `idle`, `loading` (the model), `recording`, `finishing` (the last words), `done` (the file is complete) or `failed` |
 | `session_id` | `null` until the microphone is open, and when nothing was said |
 | `title`, `type`, `language`, `participants`, `tags`, `sensitive` | As saved |
 | `elapsed` | Seconds |
 | `lines` | `[{id, at, text, uncertain}]`: the sentences as they came. The session file is what counts afterwards |
 | `notes`, `partial` | Your notes; the sentence being spoken |
-| `steps` | `[{name, status, chars}]`; `status` is `waiting`, `running`, `done`, `failed`, `cancelled` or `skipped`. Empty without `use_llm` |
-| `error` | `{code, message}` or `null`. `code`: `model`, `mic`, `transcription`, `disk`, `vad` or `internal`. Only the state `failed` means that the recording has ended because of it |
+| `use_llm` | Whether the LLM steps run afterwards, as a job |
+| `download` | `{done, total}` in bytes while the model is downloaded, else `null` |
+| `missing` | Sentences that could not be transcribed. The text has a line where they were said |
+| `error` | `{code, message}` or `null`. `code`: `model`, `download`, `mic`, `transcription`, `disk`, `vad` or `internal`. Only the state `failed` means that the recording has ended because of it |
 
-A failed LLM step doesn't make the recording `failed`: the session's `failed_steps` and `job` tell.
+The LLM steps are not a part of the recording: see the session's `job` and `failed_steps`. If the disk is
+full, lines that aren't in the file are written when there is room and the next recording starts, or the
+server stops; until then `process` answers 409 `disk` for that session.
 
 ### `GET /api/recordings/current/events`
 
 [Server-sent events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events). The first
-one is `snapshot`, a whole recording. Then come `state` (`{state, session_id, elapsed, error}`), `line`,
-`note`, `partial` (`{text}`), `level` (`{level, speaking}`), `step` and `problem` (`{code, message}`). A
+one is `snapshot`, a whole recording. Then come `state` (`{state, session_id, elapsed, missing, error}`), `line`,
+`note`, `partial` (`{text}`), `level` (`{level, speaking}`), `download` (`{done, total}`) and `problem` (`{code, message}`). A
 client that reconnects with `Last-Event-ID` gets what it missed, or a new `snapshot` if that is too
 much or another recording has started. A slow client gets only the latest `partial`, `level` and
-progress of a running step. The stream stays open between recordings, and a comment every 15 quiet seconds keeps it so.
+`download`. The stream stays open between recordings, and a comment every 15 quiet seconds keeps it so.
 
 ### `POST /api/recordings/current/notes`
 
@@ -187,17 +200,24 @@ came. 409 `not_recording` also while the model loads.
 
 ### `POST /api/recordings/current/stop`
 
-Answers 202 at once. What was said until then is still transcribed and saved.
+Answers 202 at once. What was said until then is still transcribed and saved. While the
+model loads or is downloaded, this cancels: the recording ends as `done` without a `session_id`.
 
 ### `POST /api/sessions/{id}/process`
 
 `{"steps": ["polish", "tags", "summary"], "cloud_shown": false, "allow_cloud": false}` runs LLM steps on a
 session, in the order given; `failed_steps` lists the ones to run again. Answers 202 with a job:
-`{id, session_id, status, steps, error}`, where `status` is `running`, `done`, `failed` or `cancelled`.
+`{id, session_id, status, steps, error}`, where `status` is `waiting`,
+`running`, `done`, `failed` or `cancelled`. Jobs run one at a time, in order, and a session has at most one.
 
-### `GET /api/jobs/{id}`, `POST /api/jobs/{id}/cancel`
+Each step is `{name, status, chars}`; its `status` can also be `skipped`. `error` is `{code, message}`:
+`llm_unreachable`, `llm_model_missing`, `llm_cli_missing`, `llm_timeout`, `llm_too_long`, `llm_failed`,
+`cloud_consent_required`, `cloud_unknown`, `cloud_moved` (another service than when it was started),
+`file_changed`, `no_transcript`, `disk` or `internal`.
 
-How a job is doing, and stopping it. Steps that are done stay done. Jobs are forgotten when the server
+### `GET /api/jobs`, `GET /api/jobs/{id}`, `POST /api/jobs/{id}/cancel`
+
+Without an id: `{"items": [...]}`, the jobs that run or wait. How a job is doing, and stopping it. Steps that are done stay done. Jobs are forgotten when the server
 stops. The steps after a recording are also a job: find it in `job` of the session.
 
 ### `GET /api/settings`

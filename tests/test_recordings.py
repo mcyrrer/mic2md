@@ -357,13 +357,14 @@ def test_an_old_error_goes_away_with_its_cause(client, ollama, out):
     assert session["failed_steps"] == [] and session["job"] is None
 
 
-def test_the_microphones_can_be_listed_before_it_opens(client, studio, monkeypatch):
+def test_the_microphone_opens_after_the_list_is_read(client, studio, monkeypatch):
     """Looking for devices restarts the sound system, which would break a microphone just opened."""
     entered, go = threading.Event(), threading.Event()
 
     def slow(refresh=False):
-        entered.set()
-        go.wait(10)
+        if not entered.is_set():  # only the first, from the page
+            entered.set()
+            go.wait(10)
         return studio.devices
 
     monkeypatch.setattr(client.recording, "list_devices", slow)

@@ -40,11 +40,16 @@ def answer(line: dict[str, Any], studio: Studio, ollama: FakeOllama, auth: Auth)
     match line["do"]:
         case "say" | "speak":
             getattr(studio, line["do"])(line["text"])
-        case "pause" | "unplug":
-            getattr(studio, line["do"])()
+        case "pause":
+            studio.pause()
+        case "unplug":  # {"gone": true}: it can't be opened again either
+            studio.mic_error = OSError("gone") if line.get("gone") else None
+            studio.unplug()
         case "loaded" | "listening":  # {"on": false}: takes until it is on again
             event = getattr(studio, line["do"])
             (event.set if line["on"] else event.clear)()
+        case "whisper":  # {"broken": true}: fails on every sentence
+            studio.whisper_error = RuntimeError("broken") if line["broken"] else None
         case "ollama":  # {"mode": "fail"} or {"remote_host": "ollama.com"}
             for key in ("mode", "remote_host"):
                 setattr(ollama, key, line.get(key, getattr(ollama, key)))
@@ -80,6 +85,7 @@ def main() -> None:
     args = parser.parse_args()
     folder = Path(tempfile.mkdtemp(prefix="mic2md-real-"))
     os.environ["MIC2MD_CONFIG_DIR"] = str(folder / "config")  # never the real lock and key
+    os.environ["MIC2MD_CACHE_DIR"] = str(folder / "cache")
     output_dir = args.output_dir or folder / "out"
     output_dir.mkdir(exist_ok=True)
 

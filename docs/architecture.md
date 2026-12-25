@@ -103,7 +103,9 @@ stdin and read stderr.
   static web UI. `auth.py` checks every request in one middleware, `sessions.py` reads the files (the
   list is cached per file by time and size), `markdown.py` makes harmless HTML. `recordings.py` owns the
   one recording: the engine's events go through `feed.py` to any number of browsers, and `jobs.py` runs
-  the LLM steps in threads after `cloud.py` has checked where the text goes. State is only kept in
+  the LLM steps from a queue, one job at a time, after `cloud.py` has checked where the text goes.
+  `downloads.py` fetches speech recognition models. A recording ends when its file is complete; its LLM
+  steps are then an ordinary job, so the next meeting can start at once. State is only kept in
   memory: Markdown files stay the source of truth. Imported only by that command.
 - **`settings.py`** — The user's config folder and the API key in it.
 

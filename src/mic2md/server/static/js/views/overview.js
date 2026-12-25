@@ -4,7 +4,7 @@ import { day, duration, failedText, listTitle, openActions, time } from "../form
 import { t } from "../i18n.js";
 import { retrySession } from "../process.js";
 import { overviewHash, sessionHash } from "../router.js";
-import { toast } from "../shell.js";
+import { jobOf, pageTitle, toast } from "../shell.js";
 
 const PAGE = 50;
 
@@ -12,7 +12,7 @@ export default {
   key: () => "",
 
   async mount(ctx, params) {
-    document.title = `${t("overview")} – mic2md`;
+    pageTitle(t("overview"));
     let filter = params;
     let items = [];
     let total = 0;
@@ -83,12 +83,12 @@ export default {
     function row(item) {
       const about = [day(item.started), item.duration !== null && duration(item.duration),
         item.type === "thoughts" && t("type_thoughts").toLowerCase(), item.participants.join(", ")].filter(Boolean).join(", ");
-      const retry = retries.get(item.id);
+      const retry = jobOf(item.id) ? { busy: true, message: t("process_running") } : retries.get(item.id);
       return h("li", { class: `t-${item.type}`, "data-id": item.id }, item.duplicate ? duplicate(item, about) : [h("a", { href: sessionHash(item.id), id: `s-${item.id}` },
           h("b", null, listTitle(item)), h("time", { datetime: item.started }, time(item.started)),
           h("p", null, about), item.tags.length > 0 && h("p", null, item.tags.join(", "))),
-        item.failed_steps.length > 0 && h("div", { class: "retry" },
-          h("p", null, failedText(item.failed_steps)),
+        (item.failed_steps.length > 0 || retry?.busy) && h("div", { class: "retry" },
+          !retry?.busy && h("p", null, failedText(item.failed_steps)),
           h("p", { class: "dim", role: "status" }, retry?.message),
           !retry?.busy && h("button", { type: "button", id: `retry-${item.id}`, "aria-describedby": `s-${item.id}`, onclick: () => again(item) }, t("retry")))]);
     }
@@ -127,6 +127,7 @@ export default {
         h("div", null, h("a", { class: "btn", href: "#spela-in" }, t("prepare")))));
     }
 
+    ctx.listen(window, "mic2md:jobs", () => keepFocus(draw));
     ctx.listen(window, "mic2md:sessions", () => load());
     await load();
     return {

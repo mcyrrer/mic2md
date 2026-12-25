@@ -49,7 +49,8 @@ No microphone, downloaded Whisper model, or running Ollama instance is required.
   "say this sentence". Every test has a server of its own. `python tests/ui/real_server.py --demo` prints a
   sign-in link, to click around in a recording by hand.
 - **`test_recordings.py`** — recording and jobs through a real server on a free port, with the same fakes:
-  events, consent, failures, and signals to a real process. **`test_server_parts.py`** — the event feed,
+  events, consent, failures, the job queue, a full disk, model downloads from a local server, and signals to a
+  real process. **`test_server_parts.py`** — the event feed,
   consent and error texts on their own.
 - **`test_server.py`**, **`test_server_process.py`**, **`test_settings.py`** — the web server through FastAPI's `TestClient`
   (access rules, hostile files and Markdown), the key file, and one test that starts the real command

@@ -147,7 +147,9 @@ tests, and the API is documented in `docs/api.md` and
   A second start gives 409.
 - [x] `GET /api/recordings/current`, `.../events` (SSE), `POST .../notes`, `POST .../stop`.
 - [x] `GET /api/calendar/current` and `GET /api/devices` for the form.
-- [x] After stop, the pipeline runs as a job whose state survives a page reload.
+- [x] After stop, the pipeline runs as a job whose state survives a page reload. Jobs wait in a queue, so
+  the next recording can start at once.
+- [x] The speech recognition model can be downloaded from the form, with progress and cancel.
 - [x] Stopping the server during a recording saves the text first.
 
 **Done when:** a script can start, follow, annotate and stop a recording, and a client that

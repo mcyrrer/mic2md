@@ -60,10 +60,11 @@ src/mic2md/
     lifecycle.py  Lifecycle: hooks and streams when the server stops; Server (uvicorn subclass)
     running.py    login_code(): sign in at a server that already runs on the port
     sessions.py   SessionStore (list with cache, one session) and its router
-    recordings.py RecordingManager (one recording: engine, then LLM steps) and its router
+    recordings.py RecordingManager (one recording; its LLM steps become a job) and its router
     feed.py       Feed: events from the recording thread to SSE listeners, with ids and replay
-    jobs.py       JobManager: LLM steps on a session in a thread, and its router
-    cloud.py      CloudGuard: agree() when the user asks, verify() just before sending
+    jobs.py       JobManager: a queue of LLM steps, one job at a time, and its router
+    downloads.py  Downloads: speech recognition models, one download per model, and its router
+    cloud.py      CloudGuard: agree() when the user asks, verify() before every send
     inputs.py     microphones and calendar for the form
     lifecycle.py  hooks when the server stops, and the end of streams
     schemas.py, errors.py, markdown.py; static/ is the UI
@@ -226,7 +227,12 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
 - **Recording in the server**: `RecordingManager` changes its state and publishes the event under one
   `feed.lock`, so that a snapshot and the events after it fit together; nothing slow may run under it.
   `state` only goes forward. The engine's `done`/`failed` isn't shown: `_follow` sets the last
-  state when the LLM steps are over. `partial`, `level` and step progress go through `publish_latest`.
+  state when the session is listed and its LLM steps are in the queue, so the next recording can start.
+  `partial`, `level` and `download` go through `publish_latest`. Lines that a full disk refused stay in
+  `_unsaved` and are written by `save_unsaved` (next start, `process`, shutdown); what is left is handed
+  to `rescue`, which shows text only in a real terminal.
+- **Errors from the LLM** reach the browser only as `errors.llm_problem`: a code (translated as `error_<code>` in
+  `i18n.js`) and a message from a list of harmless ones. A new message in `llm.py` needs a row there.
   Error texts to the browser or the log are fixed ones or go through `errors.public_text`.
   PortAudio is restarted to find new devices (`list_input_devices(refresh=True)`) only when nothing
   records, under `_sound`.

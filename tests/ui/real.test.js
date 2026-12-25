@@ -124,7 +124,7 @@ test("a failed step says why and can be run again", async (page, server) => {
   await server.say("Some words.");
   await see(page, "#live", "Some words.");
   await page.click("#stop");
-  await see(page, "#view .note", "Ollama returned 500");
+  await see(page, "#view .note", "answered with an error");
   assert.ok(!(await page.innerText("#view .note")).includes("secret"));
   await server.tell("ollama", { mode: "ok" });
   await page.click("#retry");
@@ -157,21 +157,60 @@ test("reload and a closed tab don't stop the recording; two tabs show the same",
   await see(page, "#panel", "The summary.");
 });
 
-test("a slow model: the note waits in its field, and is saved afterwards", async (page, server) => {
+test("a slow model: nothing looks like a recording, and the start can be cancelled", async (page, server) => {
   await server.tell("loaded", { on: false });
   await page.goto(`${server.url}/#spela-in`);
   await page.click("#start");
-  await see(page, "#stage", "Loading speech recognition");
-  await page.fill("#note", "early thought");
-  await page.keyboard.press("Enter");
-  await see(page, "#noteform", "once the recording has begun");
+  await see(page, "h1", "the recording hasn't started");
+  await see(page, "#waiting", "Loading speech recognition");
+  assert.equal(await page.locator("#stage").count(), 0);
+  await page.click("#cancel");
+  await see(page, "h1", "Cancelling");
   await server.tell("loaded", { on: true });
-  await eventually(async () => assert.equal((await server.api("/api/recordings/current")).state, "recording"));
-  await eventually(async () => assert.ok(!(await page.innerText("#noteform")).includes("has begun")));
-  assert.equal(await page.inputValue("#note"), "early thought"); // and not in the box of unsaved notes
-  assert.equal(await page.locator("#kept:visible").count(), 0);
-  await page.keyboard.press("Enter");
-  await see(page, "#notes", "early thought");
+  await see(page, "#recform [role=alert]", "Nothing was recorded");
+  assert.deepEqual(server.files(), {});
+  assert.ok(!server.stderr.includes("microphone"), server.stderr);
+  await page.click("#start");
+  await page.waitForSelector("#stage");
+  await eventually(() => assert.ok(server.stderr.includes("The microphone is on")));
+});
+
+test("back-to-back meetings: the next one is recorded while the first is processed", async (page, server) => {
+  await server.tell("ollama", { mode: "hang" });
+  await record(page, server, "First meeting");
+  await server.say("One.");
+  await see(page, "#live", "One.");
+  await page.click("#stop");
+  await see(page, "#job .running", "Polishing the text");
+  await record(page, server, "Second meeting");
+  await server.say("Two.");
+  await see(page, "#live", "Two.");
+  await page.click("#stop");
+  await see(page, "#view h1", "Second meeting");
+  await see(page, "#job", "Waiting for another recording");
+  await page.click("#cancel-job");
+  await see(page, "#view .note", "Processing was cancelled");
+  await server.tell("ollama", { mode: "ok" });
+  await page.click("#retry");
+  await see(page, "#panel", "The summary.");
+  await page.goto(`${server.url}/#oversikt`);
+  await see(page, ".line", "First meeting");
+  await eventually(async () => assert.equal((await page.innerText(".line")).includes("Processing"), false));
+});
+
+test("a microphone that comes back, and a sentence that failed", async (page, server) => {
+  await record(page, server);
+  await server.tell("unplug");
+  await see(page, "#view", "Trying to open it again");
+  await server.tell("whisper", { broken: true });
+  await eventually(async () => assert.ok(!(await page.innerText("#view")).includes("Trying to open")));
+  await server.say("Lost words.");
+  await see(page, "#view", "1 sentence could not be transcribed");
+  await server.tell("whisper", { broken: false });
+  await server.say("Found words.");
+  await see(page, "#live", "words.");
+  await page.click("#stop");
+  await see(page, "#view h1", "Testing");
 });
 
 test("nothing said gives a message and no file", async (page, server) => {
@@ -204,7 +243,7 @@ test("a lost microphone keeps the text", async (page, server) => {
   await record(page, server);
   await server.say("Before it broke.");
   await see(page, "#live", "Before it broke.");
-  await server.tell("unplug");
+  await server.tell("unplug", { gone: true });
   await eventually(() => see(page, "h1", "was interrupted"), 20000);
   await see(page, "#view", "Is it connected?");
   await page.click("text=Open what was saved");

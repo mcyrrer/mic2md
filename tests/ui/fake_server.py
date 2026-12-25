@@ -37,8 +37,9 @@ CSP = (
     "img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; "
     "frame-ancestors 'none'"
 )
-SETTABLE = {"signed_in", "sessions", "tags", "status", "calendar", "devices", "recording"}
-ACTIVE = {"loading", "recording", "finishing", "processing"}
+SETTABLE = {"signed_in", "sessions", "tags", "status", "calendar", "devices", "recording", "models"}
+ACTIVE = {"loading", "recording", "finishing"}
+BUSY = {"waiting", "running"}
 HOSTILE = '<img src=x onerror="window.pwned=1"><script>window.pwned=1</script>'
 
 
@@ -71,6 +72,7 @@ def session(id: str, title: str, **changes: Any) -> dict[str, Any]:
         "llm_model": "qwen3.5:9b",
         "summary_model": "qwen3.5:9b",
         "whisper_model": "large",
+        "missing": 0,
         "job": None,
     }
     return item | changes
@@ -198,7 +200,9 @@ def idle() -> dict[str, Any]:
         "lines": [],
         "notes": [],
         "partial": "",
-        "steps": [],
+        "missing": 0,
+        "use_llm": False,
+        "download": None,
         "error": None,
     }
 
@@ -232,8 +236,14 @@ class Fake:
             "model": "qwen3.5:9b",
             "cloud": False,
             "llm_ok": True,
+            "llm_code": "",
             "llm_message": "",
         }
+        self.models = [
+            {"language": "en", "name": "large-v3-turbo", "size_mb": 570, "downloaded": True},
+            {"language": "sv", "name": "large", "size_mb": 1080, "downloaded": True},
+        ]
+        self.models = [m | {"download": None, "error": None} for m in self.models]
         self.calendar: dict[str, Any] = {
             "items": [
                 {
@@ -280,8 +290,13 @@ class Fake:
             self.drop()
         elif name == "streams":
             return len(self.streams)
-        elif name == "job":  # finish the running job: {"status": "done"}
-            self.finish_job(data["status"], data.get("error"))
+        elif name == "finish":  # the recording ends, and its LLM steps are a job
+            self.finish()
+        elif name == "job":  # end the last job: {"status": "done"}; or {"step": {...}}
+            if "step" in data:
+                self.set_step(data["step"])
+            else:
+                self.finish_job(data["status"], data.get("error"))
         elif name == "jobs":
             return len(self.jobs)
         elif name == "requests":
@@ -309,8 +324,8 @@ class Fake:
             rec["notes"].append(data)
         elif name == "partial":
             rec["partial"] = data["text"]
-        elif name == "step":
-            rec["steps"] = [s | data if s["name"] == data["name"] else s for s in rec["steps"]]
+        elif name == "download":
+            rec["download"] = data
         elif name == "problem":
             rec["error"] = data
         self.events.append((len(self.events) + 1, name, data))
@@ -325,7 +340,7 @@ class Fake:
         self.recording |= {"state": state} | changes
         self.emit(
             "state",
-            {k: self.recording[k] for k in ("state", "session_id", "elapsed", "error")},
+            {k: self.recording[k] for k in ("state", "session_id", "elapsed", "missing", "error")},
         )
 
     def start(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -334,14 +349,9 @@ class Fake:
         self.check_cloud(body["sensitive"] and body["use_llm"], body)
         self.events = []
         id = datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
-        keys = ("title", "type", "language", "participants", "tags", "sensitive")
+        keys = ("title", "type", "language", "participants", "tags", "sensitive", "use_llm")
         self.recording = idle() | {k: body[k] for k in keys}
         self.next_id = id  # the recording has none until the microphone opens
-        self.recording["steps"] = [
-            {"name": name, "status": "waiting", "chars": 0}
-            for name in ("polish", "tags", "summary")
-            if body["use_llm"]
-        ]
         self.set_state("loading")
         if self.demo:
             threading.Thread(target=self.play, daemon=True).start()
@@ -369,7 +379,7 @@ class Fake:
         return note
 
     def finish(self) -> None:
-        """Save the recording as a session and report it as done."""
+        """Save the recording as a session, and put its LLM steps in the queue."""
         rec = self.recording
         text = " ".join(entry["text"] for entry in rec["lines"])
         self.sessions.insert(
@@ -379,7 +389,9 @@ class Fake:
                 rec["title"],
                 duration=rec["elapsed"],
                 **{k: rec[k] for k in ("type", "language", "participants", "tags", "sensitive")},
-                summary_html=f"<p>{text}</p>\n",
+                polished=False,
+                has_summary=False,
+                summary_html=None,
                 body_html=f"<p>{text}</p>\n",
                 original=[
                     {k: entry[k] for k in ("at", "text", "uncertain")} for entry in rec["lines"]
@@ -387,6 +399,8 @@ class Fake:
                 notes=rec["notes"],
             ),
         )
+        if rec["use_llm"] and text:
+            self.new_job(rec["session_id"], ["polish", "tags", "summary"])
         self.set_state("done")
 
     def play(self) -> None:
@@ -415,13 +429,6 @@ class Fake:
                     self.emit("line", entry | {"uncertain": ["erik"]})
         time.sleep(1)
         with self.lock:
-            self.set_state("processing")
-        for step in ("polish", "tags", "summary"):
-            for status, chars in (("running", 0), ("running", 900), ("done", 1800)):
-                with self.lock:
-                    self.emit("step", {"name": step, "status": status, "chars": chars})
-                time.sleep(0.6)
-        with self.lock:
             self.finish()
 
     # -- jobs -------------------------------------------------------------------------------
@@ -429,16 +436,47 @@ class Fake:
     def process(self, id: str, body: dict[str, Any]) -> dict[str, Any]:
         found = self.find(id)
         self.check_cloud(found["sensitive"], body)
-        steps = [{"name": s, "status": "waiting", "chars": 0} for s in body["steps"]]
+        return self.new_job(id, body["steps"])
+
+    def new_job(self, id: str, names: list[str]) -> dict[str, Any]:
+        steps = [{"name": s, "status": "waiting", "chars": 0} for s in names]
         number = str(len(self.jobs) + 1)
         job = {"id": number, "session_id": id, "status": "running", "steps": steps, "error": None}
-        self.jobs[number] = found["job"] = job
+        self.jobs[number] = self.find(id)["job"] = job
         if self.demo:
-            threading.Timer(3, lambda: self.finish_job("done")).start()
+            threading.Thread(target=self.work, args=(job,), daemon=True).start()
         return job
 
-    def finish_job(self, status: str, error: str | None = None) -> None:
-        job = list(self.jobs.values())[-1]
+    def work(self, job: dict[str, Any]) -> None:
+        """The steps of a job, for ``--demo``."""
+        for step in [s["name"] for s in job["steps"]]:
+            for status, chars in (("running", 0), ("running", 900), ("done", 1800)):
+                time.sleep(0.6)
+                with self.lock:
+                    if job["status"] != "running":
+                        return
+                    self.set_step({"name": step, "status": status, "chars": chars}, job)
+        with self.lock:
+            self.finish_job("done", None, job)
+
+    def set_step(self, step: dict[str, Any], job: dict[str, Any] | None = None) -> None:
+        job = job or list(self.jobs.values())[-1]
+        job["steps"] = [s | step if s["name"] == step["name"] else s for s in job["steps"]]
+
+    def cancel_job(self, number: str) -> dict[str, Any]:
+        job = self.jobs[number]
+        if job["status"] in BUSY:
+            self.finish_job("cancelled", None, job)
+            self.find(job["session_id"])["failed_steps"] = [s["name"] for s in job["steps"]]
+        return job
+
+    def download(self, language: str, progress: dict[str, Any] | None) -> dict[str, Any]:
+        model = next(m for m in self.models if m["language"] == language)
+        model["download"] = progress
+        return model
+
+    def finish_job(self, status: str, error: Any = None, job: dict[str, Any] | None = None) -> None:
+        job = job or list(self.jobs.values())[-1]
         job |= {"status": status, "error": error}
         found = self.find(job["session_id"])
         if status == "done":
@@ -494,13 +532,24 @@ def answer(fake: Fake, method: str, path: str, query: dict[str, str], body: Any)
         page = items[offset : offset + int(query.get("limit", 50))]
         return 200, {"total": len(items), "items": page}
     if m := re.fullmatch(r"/api/sessions/([^/]+)", path):
-        return 200, fake.find(m[1])
+        found = fake.find(m[1])
+        text = json.dumps({k: v for k, v in found.items() if k != "job"})
+        return 200, found | {"revision": str(hash(text))}
     if (m := re.fullmatch(r"/api/sessions/([^/]+)/process", path)) and method == "POST":
         return 202, fake.process(m[1], body)
     if (m := re.fullmatch(r"/api/sessions/([^/]+)/notes", path)) and method == "POST":
         note = {"at": body["at"], "text": body["text"]}
         fake.find(m[1])["notes"].append(note)
         return 201, note
+    if path == "/api/jobs":
+        return 200, {"items": [j for j in fake.jobs.values() if j["status"] in BUSY]}
+    if (m := re.fullmatch(r"/api/jobs/([^/]+)/cancel", path)) and method == "POST":
+        return 200, fake.cancel_job(m[1])
+    if path == "/api/models":
+        return 200, {"items": fake.models}
+    if (m := re.fullmatch(r"/api/models/(en|sv)/(download|cancel)", path)) and method == "POST":
+        begin = m[2] == "download"
+        return 202, fake.download(m[1], {"done": 0, "total": 1080000000} if begin else None)
     if m := re.fullmatch(r"/api/jobs/([^/]+)", path):
         if m[1] not in fake.jobs:
             raise Problem(404, "not_found", "No such job.")

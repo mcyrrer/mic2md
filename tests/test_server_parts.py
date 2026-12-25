@@ -1,17 +1,22 @@
 """Parts of the server on their own: the event feed, cloud consent, the calendar, error texts."""
 
 import asyncio
+import sys
+import threading
 import time
+from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 
-from mic2md import llm
+from mic2md import cli, engine, index, llm
 from mic2md.pipeline import LlmConfig
-from mic2md.server import inputs
+from mic2md.server import inputs, recordings
 from mic2md.server.cloud import CloudGuard, Refused
-from mic2md.server.errors import MAX_ERROR_CHARS, public_text
+from mic2md.server.errors import MAX_ERROR_CHARS, llm_problem, public_text
 from mic2md.server.feed import Feed, parse_id
-from mic2md.server.schemas import PartialEvent
+from mic2md.server.schemas import PartialEvent, Recording
+from mic2md.writer import SessionWriter
 
 
 def _text(value):
@@ -89,6 +94,9 @@ def test_feed_passes_on_only_the_latest_partial():
         assert "sentence" in await anext(stream)
         assert '"4"' in await anext(stream)
         assert await anext(stream) == ":\n\n"  # nothing more, so a heartbeat
+        feed.publish("line", _text("another"))
+        assert "another" in await anext(stream)
+        assert await anext(stream) == ":\n\n"  # the partial isn't sent again
         await stream.aclose()
 
     asyncio.run(run())
@@ -153,3 +161,68 @@ def test_public_text():
         assert "words" not in public_text(f"{kind}: the\nwords")
     assert len(public_text("x" * 9999)) == MAX_ERROR_CHARS
     assert all(public_text(t) == t for t in llm.CLI_INSTALL.values())
+
+
+@pytest.mark.parametrize(
+    "message, code, kept",
+    [
+        ("Ollama is not reachable at http://me:pw@localhost:1 (words).", "llm_unreachable", ":1. "),
+        ("Ollama model `x` is not installed. Run `ollama pull x`.", "llm_model_missing", "pull x"),
+        ("The model wasn't done after 60 minutes.", "llm_timeout", "60 minutes"),
+        ("Ollama returned HTTP 500: words", "llm_failed", "HTTP 500."),
+        ("Ollama request failed: words", "llm_failed", "The LLM failed"),
+        ("something new with words", "llm_failed", "The LLM failed"),
+        ("[Errno 28] No space left on device: '/words'", "disk", "full"),
+    ],
+)
+def test_llm_problems_have_a_code_and_never_the_text(message, code, kept):
+    problem = llm_problem(message)
+    assert problem.code == code and kept in problem.message
+    assert "words" not in problem.message and "pw" not in problem.message
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+def test_unsaved_lines_are_only_shown_in_a_terminal(monkeypatch, capsys, terminal):
+    monkeypatch.setenv("FORCE_COLOR", "1")  # Rich then takes a log file for a terminal
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: terminal, raising=False)
+    cli._rescue("2026-01-01T10-00-00", ["[00:00:01] Secret one.", "[00:00:02] Secret two."])
+    said = capsys.readouterr().err
+    assert ("Secret two." in said) is terminal and "2026-01-01T10-00-00" in said
+    assert terminal or "2 lines are missing" in said
+
+
+def test_two_index_updates_at_once_do_not_lose_a_session(tmp_path, monkeypatch):
+    """The one that read the files first must not write last."""
+    collect, begun, go = index.collect, threading.Event(), threading.Event()
+
+    def slow(output_dir):
+        found = collect(output_dir)
+        if not begun.is_set():
+            begun.set()
+            go.wait(5)
+        return found
+
+    monkeypatch.setattr(index, "collect", slow)
+    first = threading.Thread(target=index.update, args=(tmp_path,))
+    first.start()
+    begun.wait(5)
+    SessionWriter(tmp_path, datetime(2026, 1, 1, 10), "en", "m", {"meeting": "New"})
+    second = threading.Thread(target=index.update, args=(tmp_path,))
+    second.start()
+    second.join(0.3)
+    go.set()
+    first.join(5)
+    second.join(5)
+    assert "New" in (tmp_path / "index.md").read_text()
+
+
+def test_a_finished_sentence_takes_the_place_of_the_partial_one():
+    """In one step: a page that opens in between must not see the sentence twice."""
+    manager = recordings.RecordingManager(None, None, None, None, recordings.RecordingDeps())
+    manager._run = run = recordings._Run(Recording(state="recording"))
+    run.engine = SimpleNamespace(writer=SimpleNamespace(unsaved=[]), missing=0, elapsed=1.0)
+    manager._on_event(run, engine.Partial("Hello"))
+    assert manager.snapshot().partial == "Hello"
+    manager._on_event(run, engine.Line(1, 0.0, "Hello there.", ()))
+    now = manager.snapshot()
+    assert now.partial == "" and [line.text for line in now.lines] == ["Hello there."]

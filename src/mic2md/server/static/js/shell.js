@@ -1,18 +1,20 @@
 // Menu, the local/cloud sign, messages at the bottom, and what is known about the server's state:
-// its status and the current recording. Views hear about changes through events on window:
-// "mic2md:status", "mic2md:recording" (one has started; detail is the Recording) and
-// "mic2md:sessions" (the list may have changed).
-import { get } from "./api.js";
+// its status, the current recording and the jobs. Views hear about changes through events on window:
+// "mic2md:status", "mic2md:recording" (one has started; detail is the Recording), "mic2md:state"
+// (it has another state), "mic2md:jobs" (others run or wait) and "mic2md:sessions" (the list may
+// have changed).
+import { errorText, get } from "./api.js";
 import { fill, h, icon } from "./dom.js";
 import { destination } from "./format.js";
 import { lang, setLanguage, t } from "./i18n.js";
 import * as notes from "./notes.js";
 import { sessionHash } from "./router.js";
 
-export const ACTIVE = ["loading", "recording", "finishing", "processing"];
+export const ACTIVE = ["loading", "recording", "finishing"];
 export const LIVE = ["loading", "recording"];
 const RECORDING = "/api/recordings/current";
-const POLL_MS = 5000;
+const POLL_MS = 5000; // while something goes on
+const IDLE_MS = 15000; // a recording can start in another tab
 
 // Menu entries. Add one here when its view works.
 const MENU = [{ hash: "#oversikt", name: "overview", icon: "home" }];
@@ -20,6 +22,9 @@ const MENU = [{ hash: "#oversikt", name: "overview", icon: "home" }];
 let status = null; // null: not known (yet)
 let statusFailed = false;
 let recording = null; // the last Recording heard of
+let streaming = false; // the recording view hears about it as it happens
+let jobs = []; // that run or wait
+let pageName = "";
 let route = null;
 let on = null; // {languageChanged(), sameRoute()}
 let parts = null; // the menu's elements
@@ -27,6 +32,17 @@ let paused = false;
 
 /** The latest status, or null if it can't be read. */
 export const currentStatus = () => status;
+/** The recording's state and session, or null when there is none. */
+export const currentRecording = () => (ACTIVE.includes(recording?.state) ? recording : null);
+/** The job of a session that runs or waits, if any. */
+export const jobOf = (id) => jobs.find((job) => job.session_id === id);
+
+/** What the browser's tab says. A dot in front tells that the microphone is on. */
+export function pageTitle(text = pageName) {
+  pageName = text;
+  const title = [text, "mic2md"].filter(Boolean).join(" – ");
+  document.title = recording?.state === "recording" ? `● ${title}` : title;
+}
 
 // ---------------------------------------------------------------- menu
 
@@ -48,6 +64,7 @@ function build() {
   };
   parts = {
     record: h("a", { class: "btn rec", id: "recbtn", href: "#spela-in", onclick: again }),
+    work: h("a", { id: "work", hidden: true, onclick: again }),
     nav: h("nav"),
     items: MENU.map((item) => {
       const label = h("span");
@@ -64,14 +81,20 @@ function build() {
   parts.box = h("div", { id: "mode", hidden: true }, parts.mode, parts.where, parts.warning);
   parts.nav.append(...parts.items.map(({ el }) => el));
   fill(document.getElementById("side"), h("a", { class: "logo", href: "#oversikt", onclick: again }, "mic2md"),
-    parts.record, parts.nav, parts.box, parts.language);
+    parts.record, parts.work, parts.nav, parts.box, parts.language);
 }
 
 export function draw() {
   const state = recording?.state;
   const nav = route?.nav ?? route?.name;
-  setText(parts.record, t(LIVE.includes(state) ? "recording_now" : ACTIVE.includes(state) ? "processing_now" : "record"));
+  setText(parts.record, t({ loading: "starting", recording: "recording_now", finishing: "saving_now" }[state] ?? "record"));
   setCurrent(parts.record, nav === "record");
+  parts.work.hidden = !jobs.length;
+  if (jobs.length) {
+    setText(parts.work, t("process_running"));
+    parts.work.setAttribute("href", sessionHash(jobs[0].session_id));
+  }
+  pageTitle();
   parts.nav.setAttribute("aria-label", t("main_menu"));
   for (const item of parts.items) {
     setText(item.label, t(item.name));
@@ -81,10 +104,13 @@ export function draw() {
   parts.box.classList.toggle("cloud", !!status?.cloud);
   setText(parts.mode, t(!status ? "mode_unknown" : status.cloud ? "mode_cloud" : "mode_local"));
   setText(parts.where, status ? destination(status) : "");
-  setText(parts.warning, status && !status.llm_ok ? status.llm_message : "");
+  setText(parts.warning, status && !status.llm_ok ? llmText({ code: status.llm_code, message: status.llm_message }) : "");
   setText(parts.language, t("switch_language"));
   parts.language.lang = lang === "sv" ? "en" : "sv";
 }
+
+/** What went wrong with the LLM, with the name of the model. */
+export const llmText = (error) => errorText(error, { model: status?.model ?? "" });
 
 // ---------------------------------------------------------------- server state
 
@@ -119,10 +145,54 @@ export async function fetchRecording(options) {
   }
 }
 
+let jobsAsked = 0;
+
+/** Read which jobs run or wait, and tell about those that have ended. */
+export async function refreshJobs() {
+  const mine = ++jobsAsked;
+  const answer = await get("/api/jobs").catch(() => null);
+  if (!answer || mine !== jobsAsked) return; // an old answer would bring back a job that has ended
+  const old = jobs;
+  jobs = answer.items;
+  const key = (list) => list.map(({ id }) => id).join();
+  if (key(old) === key(jobs)) return;
+  draw();
+  dispatchEvent(new Event("mic2md:jobs"));
+  const ended = old.filter((job) => !jobs.some(({ id }) => id === job.id));
+  if (!ended.length) return;
+  dispatchEvent(new Event("mic2md:sessions"));
+  for (const { id, session_id } of ended) {
+    if (watching(session_id)) continue; // its page tells
+    const { status: how } = await get(`/api/jobs/${encodeURIComponent(id)}`).catch(() => ({}));
+    if (["done", "failed"].includes(how) && !watching(session_id)) toast(t(`process_${how}`), { href: sessionHash(session_id) });
+  }
+}
+
+const watching = (id) => route?.name === "session" && route.params?.id === id;
+
+/** For the recording view: whether it gets the events, so that there is no need to ask. */
+export function setStreaming(is) {
+  streaming = is;
+}
+
+function poll() {
+  clearTimeout(pollTimer);
+  if (paused) return;
+  const active = !!currentRecording();
+  pollTimer = setTimeout(async () => {
+    // A hidden tab asks only to take away the dot in its title when the recording has ended.
+    if (!document.hidden || active) {
+      await Promise.all([streaming || fetchRecording().catch(() => {}), document.hidden || refreshJobs()]);
+    }
+    poll();
+  }, active || jobs.length ? POLL_MS : IDLE_MS);
+}
+
 export function refresh() {
   if (document.hidden || paused) return;
   refreshStatus();
-  fetchRecording().catch(() => {});
+  if (!streaming) fetchRecording().catch(() => {});
+  refreshJobs().then(poll);
 }
 
 /** Take in a Recording, from here or from the recording view. */
@@ -131,17 +201,19 @@ export function heard(next) {
   const was = ACTIVE.includes(recording?.state);
   const now = ACTIVE.includes(next.state);
   const another = recording?.session_id !== next.session_id;
+  const changed = another || recording?.state !== next.state;
   notes.follow(next, LIVE.includes(next.state));
   recording = { ...next };
-  clearInterval(pollTimer);
-  if (now) pollTimer = setInterval(() => document.hidden || fetchRecording().catch(() => {}), POLL_MS);
   draw();
+  if (was !== now) poll();
+  if (changed) dispatchEvent(new Event("mic2md:state"));
   if (now && (!was || another)) dispatchEvent(new CustomEvent("mic2md:recording", { detail: next }));
   if (was && !now) {
     if (route?.name !== "record") {
       if (next.state === "failed") toast(t("recording_failed"), { href: "#spela-in" });
-      else if (next.session_id) toast(t("recording_done"), { href: sessionHash(next.session_id) });
+      else if (next.session_id) toast(t("recording_saved"), watching(next.session_id) ? {} : { href: sessionHash(next.session_id) });
     }
+    refreshJobs();
     dispatchEvent(new Event("mic2md:sessions"));
   }
 }
@@ -180,7 +252,9 @@ export function navigated(newRoute) {
 /** Stop asking, for when the browser is not signed in. */
 export function pause() {
   paused = true;
-  clearInterval(pollTimer);
+  recording = null; // not known any more
+  jobs = [];
+  clearTimeout(pollTimer);
   clearTimeout(statusTimer);
   notes.signedOut();
 }
