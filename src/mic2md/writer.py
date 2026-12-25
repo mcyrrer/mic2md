@@ -151,6 +151,54 @@ def parse_document(text: str) -> tuple[dict[str, str], str]:
     return meta, _TRANSCRIPT_HEADING.sub("", body).strip()
 
 
+RAW_SUFFIX = ".raw.md"
+
+
+def raw_path(path: Path) -> Path:
+    """Where the original transcript of the session file ``path`` is kept."""
+    return path.with_name(path.stem + RAW_SUFFIX)
+
+
+def is_raw_path(path: Path) -> bool:
+    return path.name.endswith(RAW_SUFFIX)
+
+
+def read_raw(path: Path) -> str | None:
+    """The kept original of the session file ``path``, or None if there is none."""
+    try:
+        return raw_path(path).read_text(encoding="utf-8").strip() or None
+    except FileNotFoundError:
+        return None
+
+
+def keep_raw(path: Path, raw: str) -> None:
+    """Save the original transcript beside the session file, unless one is already kept.
+
+    Call it before the polished text is written, so a crash in between leaves both the raw
+    session file and its copy.
+    """
+    target = raw_path(path)
+    if target.exists() or not raw.strip():
+        return
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(raw.strip() + "\n", encoding="utf-8")
+    tmp.replace(target)
+
+
+def polish_source(path: Path, text: str) -> tuple[str, bool]:
+    """(transcript to polish, whether it is the original) for the session file ``path``.
+
+    ``text`` is the file's content. The original is the kept ``.raw.md``, the raw section of
+    files from older versions, or the body of a session that was never polished. A polished body
+    (``llm_model`` in the front matter) is all that is left of some old files; it can be polished
+    again but must not be kept as the original.
+    """
+    if (original := read_raw(path)) is not None:
+        return original, True
+    meta, transcript = parse_document(text)
+    return transcript, not meta.get("llm_model") or bool(_RAW_SECTION.search(text))
+
+
 class SessionWriter:
     """Writes the raw transcript to disk as it is produced so nothing is lost on a crash."""
 
@@ -200,10 +248,20 @@ class SessionWriter:
         with self.path.open("a", encoding="utf-8") as fh:
             fh.write(f"[{stamp}] {NOTE_MARK} {text}\n\n")
 
-    def finalize(self, polished: str | None, llm_model: str | None, ended: datetime) -> None:
+    def finalize(
+        self,
+        polished: str | None,
+        llm_model: str | None,
+        ended: datetime,
+        keep_original: bool = True,
+    ) -> None:
+        """Rewrite the file with the polished text (the raw text goes to ``.raw.md`` first), or
+        with the raw text when there is no polished one."""
         self.meta["duration"] = format_duration(ended.astimezone() - self.started)
         if polished and llm_model:
             self.meta["llm_model"] = llm_model
+        if polished and keep_original:
+            keep_raw(self.path, self.raw_text)
         write_final(self.path, self.meta, self.raw_text, polished, notes=self.notes)
 
     def discard_if_empty(self) -> bool:
@@ -222,12 +280,12 @@ def extract_summary(text: str) -> str | None:
 def import_document(output_dir: Path, started: datetime, meta: dict[str, str], body: str) -> Path:
     """Copy an external text into ``transcripts/<type>/YYYY-MM/`` as a session file.
 
-    If a session already uses that second, the next free second is taken so the file name
-    keeps the session pattern (and shows up in the index).
+    If a session (or the original left by a deleted one) already uses that second, the next
+    free second is taken so the file name keeps the session pattern (and shows up in the index).
     """
     title, kind = meta.get("meeting", ""), session_type(meta)
     path = session_path(output_dir, started, title, kind)
-    while path.exists():
+    while path.exists() or raw_path(path).exists():
         started += timedelta(seconds=1)
         path = session_path(output_dir, started, title, kind)
     path.parent.mkdir(parents=True, exist_ok=True)

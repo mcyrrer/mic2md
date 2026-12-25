@@ -71,11 +71,11 @@ Today only `uv.lock` is checked. The refactoring in B needs a safety net.
 A successful polish replaces the raw text, so what the LLM changed can't be checked. This comes
 early because every recording until then loses its original.
 
-- [ ] Before the polished text is written, save the raw lines as `<name>.raw.md` beside the
+- [x] Before the polished text is written, save the raw lines as `<name>.raw.md` beside the
   session, with times and `word(?)` marks. `index._SESSION_NAME` already ignores that name.
-- [ ] `polish` reads the `.raw.md` file when there is one, so a re-run starts from the original.
-- [ ] `reindex` moves both files together.
-- [ ] Setting to turn it off (`--no-keep-raw`).
+- [x] `polish` reads the `.raw.md` file when there is one, so a re-run starts from the original.
+- [x] `reindex` moves both files together.
+- [x] Setting to turn it off (`--no-keep-raw`).
 
 **Done when:** the original is byte-for-byte the same after polishing twice, and a failure
 between the two writes loses nothing.

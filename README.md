@@ -40,8 +40,8 @@ Index updated: ~/Documents/mic2md/index.md
   claude` or `--backend copilot` only if you want cloud editing — even then, only the text is
   sent, never the audio.
 - **You never lose what you said.** Every finished sentence is written to disk the instant you
-  say it, so a crash or a closed terminal can't cost you the recording. The polish pass only
-  ever replaces text with a rewritten version of itself.
+  say it, so a crash or a closed terminal can't cost you the recording. The original transcript
+  is kept beside the polished document.
 - **It reads like someone took real notes.** Not a wall of transcript — a title, headings,
   bullet points, and (with `summarize`) an executive summary, decisions, action items with
   owners, and open questions.
@@ -101,7 +101,9 @@ Index updated: ~/Documents/mic2md/index.md
   talk. The LLM gets the same list and uses that spelling when polishing and summarizing.
 - **LLM polish at the end.** Fixes spelling, grammar and punctuation, removes filler words,
   adds a title, headings and lists, and keeps the original language. Once polishing succeeds,
-  the file holds only the polished text. Runs on local Ollama by default, or on Claude
+  the file holds only the polished text, and the original transcript is kept beside it as
+  `<name>.raw.md` (turn that off with `--no-keep-raw`). `polish FILE` starts from the original
+  again, so it also replaces edits you made by hand to the polished text. Runs on local Ollama by default, or on Claude
   (`claude -p`) or GitHub Copilot CLI (`copilot -p`) with `--backend`.
 - **Meeting notes on demand.** `mic2md summarize` records a meeting, polishes it and then
   adds meeting notes in one go; `mic2md summarize FILE` does the same for an existing file.
@@ -206,6 +208,7 @@ Without a command, `mic2md` records, polishes and summarizes. `p` and `s` are sh
 | `-b, --backend` | `MIC2MD_BACKEND` | `ollama` | `ollama` (local), `claude` (runs `claude -p`) or `copilot` (runs GitHub Copilot CLI `copilot -p`). The last two send the text to the cloud |
 | `--llm` | `MIC2MD_LLM` | `qwen3.5:9b` / `sonnet` / Copilot's default | Model for polishing, summaries and tags. With `claude`: `sonnet`, `opus`, `fable`, `haiku` or a full model ID. With `copilot`: e.g. `gpt-5.4` |
 | `--no-llm` | | off | Skip the LLM pass (polish and tags) and save the raw transcript |
+| `--keep-raw / --no-keep-raw` | `MIC2MD_KEEP_RAW` | on | Keep the original transcript as `<name>.raw.md` when the polished text replaces it. Also on `polish` |
 | `--glossary` | `MIC2MD_GLOSSARY` | `glossary.txt` in the output folder, if present | Names and terms, one per line, for Whisper and the LLM |
 | `-T, --type` | `MIC2MD_TYPE` | `meeting` | `meeting` or `thoughts`: picks the folder under `transcripts/`, the summary style, and (thoughts) skips the calendar. Also on `polish`/`summarize` for imports |
 | `--no-calendar` | `MIC2MD_NO_CALENDAR` | off | Skip the meeting lookup (Calendar, then a prompt if none is found) |
@@ -270,6 +273,10 @@ If the LLM isn't reachable, or you pass `--no-llm`, the file contains the front 
 sentence (`[00:00:03] First we need to fix the login bug.`) and `(?)` after uncertain words. You can polish it later with
 `mic2md polish FILE`.
 
+After a successful polish those raw lines are in `<name>.raw.md` in the same folder, without front
+matter or your typed notes. mic2md never changes that file once it exists. Files polished before
+this was added have no original.
+
 `mic2md summarize` adds `summary_model:` to the front matter and puts the meeting notes
 between `<!-- mic2md:summary -->` and `<!-- /mic2md:summary -->` right after it, followed by
 a `---` line and the transcript. Imported files also get `source:` with the original path.
@@ -280,7 +287,7 @@ a `---` line and the transcript. Imported files also get `source:` with the orig
 Calendar ─▶ meeting + participants (front matter)
 mic ─▶ 30 ms frames ─▶ Silero VAD ─┬─▶ in speech: fast pass on the buffer (~0.2 s) ─▶ grey partial line
                                    └─▶ pause ≥ 700 ms ─▶ final transcription ─▶ printed + appended to .md
-Ctrl+C ─▶ flush last words ─▶ LLM polish (streamed) ─▶ LLM tags ─▶ polished .md (raw replaced) ─▶ index.md
+Ctrl+C ─▶ flush last words ─▶ LLM polish (streamed) ─▶ LLM tags ─▶ polished .md (raw kept as .raw.md) ─▶ index.md
 ```
 
 1. **Capture.** `sounddevice` records 16 kHz mono audio in 30 ms frames.
@@ -306,8 +313,8 @@ Ctrl+C ─▶ flush last words ─▶ LLM polish (streamed) ─▶ LLM tags ─�
 - Partial text can change as more audio comes in. Only committed lines are saved.
 - Very long sessions (well over an hour) might exceed the Ollama context window
   (`num_ctx` 16k). The raw transcript is always saved regardless.
-- The LLM can occasionally rephrase more than you want. The raw transcript isn't kept after a
-  successful polish; use `--no-llm` if you want the verbatim text.
+- The LLM can occasionally rephrase more than you want. Compare with the original in
+  `<name>.raw.md`.
 - The calendar lookup only works on macOS. Elsewhere it's skipped with a warning and you're
   asked for the meeting instead.
 

@@ -15,8 +15,11 @@ without their knowledge.
 
 - **Audio**: raw mic input, only ever held in memory (`audio.py`), never written to disk.
 - **Transcripts**: full text of what was said, written to disk immediately
-  (`writer.SessionWriter.append`) and kept until a polish pass succeeds, per the
-  "never lose transcript text" invariant in `CLAUDE.md`.
+  (`writer.SessionWriter.append`), per the "never lose transcript text" invariant in
+  `CLAUDE.md`. A successful polish moves the verbatim text to `<name>.raw.md` instead of dropping
+  it, so what people actually said stays on disk, in plain text, next to the edited version. To
+  delete a session, delete both files. `--no-keep-raw` (`MIC2MD_KEEP_RAW=0`) keeps only the
+  polished text.
 - **Calendar metadata** (`meetings.py`): meeting title and attendee names/emails, read via
   EventKit and folded into front matter and into every LLM prompt (`llm.build_summary_messages`,
   `terms_rule`). This is personal data about people who are not the CLI's user and who have

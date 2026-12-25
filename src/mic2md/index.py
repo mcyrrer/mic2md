@@ -15,6 +15,7 @@ from mic2md.writer import (
     SessionType,
     parse_document,
     parse_tags,
+    raw_path,
     session_type,
 )
 
@@ -139,12 +140,35 @@ def update(output_dir: Path) -> Path:
     return path
 
 
+def _move_session(path: Path, target: Path) -> bool:
+    """Move a session file together with its original; False if either target is taken.
+
+    The original goes first: if this stops halfway, the next run moves the session file after
+    it. The other way around, the original would stay behind.
+    """
+    raw, raw_target = raw_path(path), raw_path(target)
+    if target.exists() or (raw.exists() and raw_target.exists()):
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    raw_moved = raw.exists()
+    if raw_moved:
+        raw.replace(raw_target)
+    try:
+        path.replace(target)
+    except OSError:
+        if raw_moved:
+            raw_target.replace(raw)
+        raise
+    return True
+
+
 def migrate_flat(output_dir: Path) -> list[Path]:
     """Move sessions saved by older versions into ``transcripts/meeting/YYYY-MM/``.
 
     Older layouts: files directly in the output folder, and ``transcripts/YYYY-MM/`` (from
     before session types; all of those were meetings). Files are moved, never rewritten, and
-    a file whose target already exists stays where it is.
+    a file whose target already exists stays where it is. A session's original
+    (``<id>.raw.md``) moves with it, and isn't listed in the result.
     """
     transcripts = output_dir / TRANSCRIPTS_DIR
     legacy_months = sorted(
@@ -160,11 +184,8 @@ def migrate_flat(output_dir: Path) -> list[Path]:
             continue
         started = datetime.strptime(m.group(1), "%Y-%m-%dT%H-%M-%S")
         target = transcripts / DEFAULT_TYPE.value / f"{started:%Y-%m}" / path.name
-        if target.exists():
-            continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        path.replace(target)
-        moved.append(target)
+        if _move_session(path, target):
+            moved.append(target)
     for d in legacy_months:
         if not any(d.iterdir()):
             d.rmdir()

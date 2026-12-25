@@ -66,7 +66,8 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
    utterance interrupted mid-transcription), drains the leftover frames and flushes the
    segmenter.
 5. `_run_polish` calls `llm.check`, then `llm.polish` (streamed to stderr). `writer.finalize`
-   atomically rewrites the file with the polished text only; the raw transcript is dropped.
+   first saves the raw transcript as `<name>.raw.md`, then atomically rewrites the file with the
+   polished text only.
 
 ## Conventions and invariants
 
@@ -75,6 +76,13 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
 - **Never lose transcript text.** Raw lines are appended to disk immediately. The final
   rewrite goes through a `.tmp` file and `replace`. If Ollama fails for any reason, keep
   the raw transcript and warn; don't crash. Raw text is only removed once a polish succeeded.
+- **Kept original**: `<name>.raw.md` beside the session (`writer.raw_path`/`read_raw`/`keep_raw`):
+  the raw lines, no front matter, no typed notes. Written before the polished file and never
+  overwritten. `polish` starts from it (`writer.polish_source`, which also decides whether the text
+  at hand *is* the original: a body with `llm_model` in the front matter isn't, so old polished
+  files get none). `index._SESSION_NAME` doesn't match the name, so it is never listed or served;
+  `migrate_flat` moves it with its session; commands refuse it as input
+  (`cli._refuse_original`). `--no-keep-raw` (`MIC2MD_KEEP_RAW=0`) turns it off.
 - **Output layout**: `<output_dir>/transcripts/<type>/YYYY-MM/<name>.md` (`writer.session_path`) and
   `<output_dir>/index.md`, which is always regenerated from all session files' front matter
   (never edited incrementally) after each recording and by `mic2md reindex`. It has a

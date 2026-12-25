@@ -260,3 +260,66 @@ def test_import_document_uses_type_folder(tmp_path):
     assert path.relative_to(tmp_path).as_posix() == (
         "transcripts/thoughts/2026-10/2026-10-02T09-00-00.md"
     )
+
+
+def test_finalize_keeps_original_before_polished_text(tmp_path, monkeypatch):
+    import pytest
+
+    from mic2md import writer
+
+    start = datetime(2026, 9, 23, 20, 0, 0)
+    w = SessionWriter(tmp_path, start, "en", "m")
+    w.append("we ship(?)", at=1.0)
+    w.append_note("mine", at=2.0)
+    w.append("ok", at=3.0)
+    on_disk = w.path.read_text()
+
+    def crash(*a, **k):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as m:
+        m.setattr(writer, "write_final", crash)
+        with pytest.raises(OSError):
+            w.finalize("# T", "llm", start)
+    assert w.path.read_text() == on_disk
+    assert writer.read_raw(w.path) == "[00:00:01] we ship(?)\n\n[00:00:03] ok" == w.raw_text
+
+    w.finalize("# T", "llm", start)
+    assert "# T" in w.path.read_text() and "mine" in w.path.read_text()
+    assert writer.read_raw(w.path) == w.raw_text
+
+
+def test_finalize_without_polish_or_when_turned_off_keeps_no_original(tmp_path):
+    from mic2md.writer import read_raw
+
+    start = datetime(2026, 9, 23, 20, 0, 0)
+    w = SessionWriter(tmp_path, start, "en", "m")
+    w.append("hi")
+    w.finalize(None, "llm", start)
+    assert read_raw(w.path) is None
+    w.finalize("# T", "llm", start, keep_original=False)
+    assert read_raw(w.path) is None
+
+
+def test_keep_raw_never_overwrites_and_skips_empty_text(tmp_path):
+    from mic2md.writer import keep_raw, raw_path, read_raw
+
+    session = tmp_path / "2026-09-23T20-00-00-x.md"
+    keep_raw(session, "  \n")
+    assert not raw_path(session).exists()
+    keep_raw(session, "first åäö")
+    keep_raw(session, "second")
+    assert raw_path(session).name == "2026-09-23T20-00-00-x.raw.md"
+    assert read_raw(session) == "first åäö"
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_import_never_adopts_the_original_of_a_deleted_session(tmp_path):
+    from mic2md.writer import import_document, keep_raw, read_raw
+
+    when = datetime(2026, 9, 1, 14, 0, 0)
+    gone = import_document(tmp_path, when, {}, "Old.")
+    keep_raw(gone, "Old.")
+    gone.unlink()
+    path = import_document(tmp_path, when, {}, "New.")
+    assert path.name == "2026-09-01T14-00-01.md" and read_raw(path) is None

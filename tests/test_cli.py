@@ -8,6 +8,11 @@ def test_normalize_participants():
     assert _normalize_participants("") == ""
 
 
+def _sessions(out):
+    """Session files under transcripts/, without the kept originals (`.raw.md`)."""
+    return [p for p in (out / "transcripts").rglob("*.md") if not p.name.endswith(".raw.md")]
+
+
 def test_line_streamer_prints_whole_lines_and_counts_characters(monkeypatch):
     from mic2md import cli
 
@@ -89,7 +94,7 @@ def test_polish_imports_external_file(tmp_path, monkeypatch):
     result = CliRunner().invoke(cli.app, ["polish", str(ext), "-o", str(out)], input="")
 
     assert result.exit_code == 0, result.output
-    (imported,) = (out / "transcripts").rglob("*.md")
+    (imported,) = _sessions(out)
     text = imported.read_text()
     assert "meeting: From file" in text
     assert f"source: {ext.resolve()}" in text
@@ -112,7 +117,7 @@ def test_polish_does_not_import_files_already_in_output_dir(tmp_path, monkeypatc
     result = CliRunner().invoke(cli.app, ["polish", str(f), "-o", str(tmp_path)], input="")
 
     assert result.exit_code == 0, result.output
-    assert list((tmp_path / "transcripts").rglob("*.md")) == [f]
+    assert _sessions(tmp_path) == [f]
     assert "Body." in f.read_text()
 
 
@@ -147,7 +152,7 @@ def test_summarize_without_file_records_polishes_then_summarizes(tmp_path, monke
     assert seen["opts"].model_size == "small" and seen["opts"].no_calendar
     assert seen["opts"].lang == cli.Lang.sv
     assert seen["opts"].beam_size == 5 and seen["opts"].vad == cli.Vad.silero
-    (session,) = (tmp_path / "transcripts").rglob("*.md")
+    (session,) = _sessions(tmp_path)
     text = session.read_text()
     assert text.index("Ship Friday.") < text.index("We ship on Friday.")
     assert "tags: [shipping, release-planning]" in text
@@ -917,7 +922,7 @@ def _stub_recording(tmp_path, monkeypatch):
 
 
 def _only_session(out):
-    (session,) = (out / "transcripts").rglob("*.md")
+    (session,) = _sessions(out)
     return session
 
 
@@ -1041,3 +1046,180 @@ def test_session_file_gets_the_absolute_path_as_soon_as_it_exists(tmp_path, monk
     assert written_during_run == [str(session.resolve()) + "\n"]
     assert target.read_text() == str(session.resolve()) + "\n"
     assert not (tmp_path / "session.txt.tmp").exists()
+
+
+RAW_BODY = "[00:00:01] um we ship(?) friday\n\n[00:00:04] ok"
+
+
+def _raw_session(out, meta="", body=RAW_BODY, name="2026-09-23T10-00-00.md"):
+    f = out / "transcripts" / "meeting" / "2026-09" / name
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(
+        f"---\ndate: 2026-09-23T10:00:00\nlanguage: en\n{meta}---\n\n"
+        f"# Transcript 2026-09-23 10:00\n\n{body}\n"
+    )
+    return f
+
+
+def _fake_polish(monkeypatch, *answers):
+    """Each polish returns the next answer (None = failed); returns the texts that were sent."""
+    from mic2md import cli
+
+    sent, replies = [], iter(answers)
+
+    def fake(transcript, *a, **k):
+        sent.append(transcript)
+        return next(replies)
+
+    monkeypatch.setattr(cli, "_run_polish", fake)
+    monkeypatch.setattr(cli, "_run_tags", lambda *a, **k: [])
+    monkeypatch.delenv("MIC2MD_KEEP_RAW", raising=False)
+    return sent
+
+
+def _invoke(*args, input=""):
+    from typer.testing import CliRunner
+
+    from mic2md import cli
+
+    return CliRunner().invoke(cli.app, [str(a) for a in args], input=input)
+
+
+def test_polishing_twice_starts_from_the_same_untouched_original(tmp_path, monkeypatch):
+    from mic2md.writer import extract_notes, raw_path
+
+    f = _raw_session(tmp_path, body=RAW_BODY + "\n\n[00:00:05] NOTE: ask Bo")
+    sent = _fake_polish(monkeypatch, "# One", "# Two")
+
+    assert _invoke("polish", f, "-o", tmp_path).exit_code == 0
+    first = raw_path(f).read_bytes()
+    assert _invoke("polish", f, "-o", tmp_path).exit_code == 0
+
+    assert sent == [RAW_BODY, RAW_BODY]
+    assert raw_path(f).read_bytes() == first == (RAW_BODY + "\n").encode()
+    text = f.read_text()
+    assert "# Two" in text and "# One" not in text
+    assert extract_notes(text) == ["[00:00:05] ask Bo"]
+
+
+def test_already_polished_file_without_original_gets_none(tmp_path, monkeypatch):
+    from mic2md.writer import raw_path
+
+    f = _raw_session(tmp_path, meta="llm_model: qwen\n", body="Polished long ago.")
+    sent = _fake_polish(monkeypatch, "# Again")
+    assert _invoke("polish", f, "-o", tmp_path).exit_code == 0
+    assert sent == ["Polished long ago."]
+    assert "# Again" in f.read_text() and not raw_path(f).exists()
+
+
+def test_legacy_raw_section_becomes_the_original(tmp_path, monkeypatch):
+    from mic2md.writer import raw_path
+
+    body = "# Title\n\n<details>\n<summary>Raw transcript</summary>\n\nraw words\n\n</details>\n"
+    f = _raw_session(tmp_path, meta="llm_model: qwen\n", body=body)
+    sent = _fake_polish(monkeypatch, "# New")
+    assert _invoke("polish", f, "-o", tmp_path).exit_code == 0
+    assert sent == ["raw words"]
+    assert raw_path(f).read_text() == "raw words\n"
+    assert "raw words" not in f.read_text()
+
+
+def test_first_polish_of_an_import_keeps_its_text(tmp_path, monkeypatch):
+    from mic2md.writer import raw_path
+
+    ext = tmp_path / "ext.md"
+    ext.write_text("um we ship friday\n")
+    out = tmp_path / "out"
+    _fake_polish(monkeypatch, "# T")
+    assert _invoke("polish", ext, "-o", out).exit_code == 0
+    (session,) = _sessions(out)
+    assert raw_path(session).read_text() == "um we ship friday\n"
+
+
+def test_crash_between_original_and_polished_text_loses_nothing(tmp_path, monkeypatch):
+    from mic2md import cli
+    from mic2md.writer import raw_path
+
+    f = _raw_session(tmp_path)
+    before = f.read_bytes()
+    sent = _fake_polish(monkeypatch, "# One", "# Two")
+    real = cli.write_final
+
+    def crash(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cli, "write_final", crash)
+    assert _invoke("polish", f, "-o", tmp_path).exit_code == 1
+    assert f.read_bytes() == before
+    assert raw_path(f).read_text() == RAW_BODY + "\n"
+
+    monkeypatch.setattr(cli, "write_final", real)
+    assert _invoke("polish", f, "-o", tmp_path).exit_code == 0
+    assert sent == [RAW_BODY, RAW_BODY]
+    assert "# Two" in f.read_text()
+
+
+def test_original_that_cannot_be_saved_leaves_the_session_alone(tmp_path, monkeypatch):
+    from mic2md import cli
+
+    f = _raw_session(tmp_path)
+    before = f.read_bytes()
+    _fake_polish(monkeypatch, "# One")
+
+    def fail(*a):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cli, "save_original", fail)
+    assert _invoke("polish", f, "-o", tmp_path).exit_code == 1
+    assert f.read_bytes() == before
+
+
+def test_failed_polish_keeps_no_original(tmp_path, monkeypatch):
+    from mic2md.writer import raw_path
+
+    f = _raw_session(tmp_path)
+    before = f.read_bytes()
+    _fake_polish(monkeypatch, None)
+    assert _invoke("polish", f, "-o", tmp_path).exit_code == 1
+    assert f.read_bytes() == before and not raw_path(f).exists()
+
+
+@pytest.mark.parametrize("how", ["after", "before", "env"])
+def test_no_keep_raw_on_polish(tmp_path, monkeypatch, how):
+    from mic2md.writer import raw_path
+
+    f = _raw_session(tmp_path)
+    _fake_polish(monkeypatch, "# One")
+    args = ["polish", f, "-o", tmp_path]
+    if how == "after":
+        args.append("--no-keep-raw")
+    elif how == "before":
+        args.insert(0, "--no-keep-raw")
+    else:
+        monkeypatch.setenv("MIC2MD_KEEP_RAW", "0")
+    assert _invoke(*args).exit_code == 0
+    assert "# One" in f.read_text() and not raw_path(f).exists()
+
+
+@pytest.mark.parametrize("command", ["polish", "summarize", "tag"])
+def test_commands_refuse_a_kept_original(tmp_path, monkeypatch, command):
+    from mic2md import cli
+
+    f = _raw_session(tmp_path, name="2026-09-23T10-00-00.raw.md")
+    before = f.read_bytes()
+    monkeypatch.setattr(cli, "_stream_llm", lambda *a, **k: pytest.fail("LLM called"))
+    result = _invoke(command, f, "-o", tmp_path)
+    assert result.exit_code == 2 and "kept original" in result.output
+    assert f.read_bytes() == before
+
+
+def test_recording_keeps_the_original_unless_turned_off(tmp_path, monkeypatch):
+    from mic2md.writer import raw_path
+
+    _stub_recording(tmp_path, monkeypatch)
+    monkeypatch.delenv("MIC2MD_KEEP_RAW", raising=False)
+    base = ["--no-calendar", "-o"]
+    assert _invoke(*base, tmp_path / "a").exit_code == 0
+    assert raw_path(_only_session(tmp_path / "a")).read_text() == "We ship on Friday.\n"
+    assert _invoke("--no-keep-raw", *base, tmp_path / "b", "summarize").exit_code == 0
+    assert not raw_path(_only_session(tmp_path / "b")).exists()

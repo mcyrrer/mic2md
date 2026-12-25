@@ -17,6 +17,7 @@ Markdown file per recording session, plus a derived, fully-regenerated `index.md
 | **Transcript text (line)** | `str`, cleaned (`clean_text`), optionally with `word(?)` uncertainty markers | `Transcriber.transcribe` + `mark_uncertain` | `SessionWriter.append`, terminal echo (`--transcript`) |
 | **Token confidence** | `list[tuple[bytes, float]]` (token bytes, probability) | `Transcriber._text_tokens` | `uncertain_words` → `Transcriber.last_uncertain` |
 | **Session Markdown file** | `<output_dir>/transcripts/<type>/YYYY-MM/<ISO-timestamp>[-slug].md` (`<type>` = `meeting` or `thoughts`, also the `type:` front matter): flat `key: value` front matter, then either raw `[HH:MM:SS] text` lines (mid-recording / no-LLM) or a polished body, plus an optional `<!-- mic2md:summary -->…<!-- /mic2md:summary -->` block | `SessionWriter` (raw), `write_final`/`insert_summary` (final) | `parse_document`, `index.collect`, re-`polish`/`summarize` |
+| **Original transcript** | `<name>.raw.md` beside the session file: the raw `[HH:MM:SS] text` lines with `word(?)` marks; no front matter, no typed notes. Not listed in `index.md`. Off with `--no-keep-raw` | `writer.keep_raw`, just before the first polished rewrite; never overwritten | `writer.polish_source` (re-`polish`), humans |
 | **Front matter** | `dict[str, str]`: `date`, `language`, `whisper_model`, `llm_model`/`summary_model`, `meeting`, `participants`, `tags`, `duration`, `source` (imports) | `SessionWriter.__init__`, `_meeting_meta`, `_import_external` | `render_front_matter`/`split_front_matter`, `index.py` |
 | **Tags** | `list[str]`, lowercase-hyphenated, max 8, front matter as one-line YAML flow list `[a, b-c]` | `llm.extract_tags` + `normalize_tag` | `writer.format_tags`/`parse_tags`, `index.known_tags`, `index.render` (Tags section) |
 | **Summary block** | Markdown (exec summary, decisions, action-item table, open questions, risks) wrapped in HTML comment markers | `llm.summarize` | `writer.insert_summary`/`extract_summary` |
@@ -39,6 +40,10 @@ Markdown file per recording session, plus a derived, fully-regenerated `index.md
   (`writer.write_final`, `insert_summary`, `update_front_matter`, `import_document`,
   `index.update`, `models.download`) writes to a `<name>.tmp` sibling first and then calls
   `Path.replace()`, so a crash mid-write can never leave a half-written file live.
+- **Original first, then polished.** `writer.keep_raw` writes `<name>.raw.md` (also `.tmp` +
+  `replace`) before the session file is rewritten. If the run stops in between, the session file
+  still has its raw lines and the next `polish` starts from the same original. `migrate_flat` moves
+  the pair together, the original first, so a stopped run can be completed by the next one.
 - **Read-scan for index rebuild.** `index.collect` walks `transcripts/**/*.md` with
   `rglob`, reads only the first 4 KB of each file (front matter lives at the top) via
   `parse_document`, and rebuilds the whole `index.md` in memory (`render`) before the
@@ -62,7 +67,7 @@ read as logical components, each owning a slice of the data flow:
 | Subcommand | Input | Output |
 |---|---|---|
 | `mic2md` (record, default) | Microphone audio, glossary.txt, calendar meeting metadata | New session `.md` (polished + tagged), updated `index.md` |
-| `mic2md polish FILE` (`p`) | Existing session `.md` (or external file, imported first) | Same `.md` rewritten in place with polished body + tags; updated `index.md`; stdout gets the polished text if piped |
+| `mic2md polish FILE` (`p`) | Existing session `.md` (or external file, imported first) | Same `.md` rewritten in place with polished body + tags; `<name>.raw.md` if there was none; updated `index.md`; stdout gets the polished text if piped |
 | `mic2md summarize [FILE]` (`s`) | Existing `.md`, or (no FILE) records first like the default command | `.md` with a summary block inserted at the top + tags; updated `index.md` |
 | `mic2md tag [FILES...] \| --all` | Existing session `.md` file(s) | Same file(s) with `tags:` front matter updated; updated `index.md` |
 | `mic2md reindex` | All files under `transcripts/` (and any flat or pre-type `transcripts/YYYY-MM/` legacy files, moved to `transcripts/meeting/`) | Migrated file layout + regenerated `index.md` |
@@ -100,6 +105,8 @@ flowchart TD
     Polish -->|polished Markdown| Finalize["SessionWriter.finalize()\n/ writer.write_final()\n.tmp + os.replace atomic rewrite"]
     RawMd -->|raw_text| Tag["llm.extract_tags()"]
     Tag -->|tags list| Finalize
+    Finalize -->|first| Original[("session .raw.md\nraw lines, never overwritten")]
+    Original -.->|re-polish| Polish
     Finalize -->|overwrites| FinalMd[("session .md\nfront matter + polished body\n+ optional summary block")]
 
     FinalMd -->|transcript| Summarize["llm.summarize()"]
@@ -113,4 +120,4 @@ flowchart TD
     FinalMd -.->|front matter scanned| Scan
 ```
 
-A static rendering of this diagram is in `docs/data-flow.svg`.
+A static rendering of this diagram is in `docs/data-flow.svg` (from before the `.raw.md` file).

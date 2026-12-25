@@ -33,12 +33,15 @@ from mic2md.writer import (
     format_tags,
     import_document,
     insert_summary,
+    is_raw_path,
     parse_document,
+    polish_source,
     session_type,
     split_front_matter,
     update_front_matter,
     write_final,
 )
+from mic2md.writer import keep_raw as save_original
 
 # The UI goes to stderr so stdout can be piped (e.g. `mic2md | pbcopy`).
 console = Console(stderr=True)
@@ -100,6 +103,15 @@ TypeOpt = Annotated[
         "thoughts (no calendar, ideas and next steps). Sets the folder under transcripts/.",
     ),
 ]
+KeepRawOpt = Annotated[
+    bool,
+    typer.Option(
+        "--keep-raw/--no-keep-raw",
+        envvar="MIC2MD_KEEP_RAW",
+        help="Keep the original transcript as <name>.raw.md beside the session file when the "
+        "polished text replaces it.",
+    ),
+]
 GLOSSARY_FILE = "glossary.txt"
 GlossaryOpt = Annotated[
     Path | None,
@@ -155,6 +167,7 @@ SHARED_OPTIONS = (
     "output_dir",
     "glossary",
     "session_type",
+    "keep_raw",
 )
 
 
@@ -802,6 +815,7 @@ def main(
         bool, typer.Option("--list-devices", help="List microphones and exit.")
     ] = False,
     session_type: TypeOpt = None,
+    keep_raw: KeepRawOpt = True,
     version: Annotated[
         bool | None, typer.Option("--version", callback=_version, is_eager=True)
     ] = None,
@@ -824,6 +838,7 @@ def main(
         beam_size=beam_size,
         show_transcript=show_transcript,
         fullscreen=fullscreen,
+        keep_raw=keep_raw,
     )
     if ctx.invoked_subcommand is not None:
         # The converted values (Path, enums), not the raw strings in ctx.params.
@@ -835,6 +850,7 @@ def main(
             "output_dir": output_dir,
             "glossary": glossary,
             "session_type": session_type,
+            "keep_raw": keep_raw,
         }
         ctx.obj = {n: values[n] for n in SHARED_OPTIONS if _from_command_line(ctx, n)}
         # For `summarize` without a file, which records first.
@@ -893,6 +909,7 @@ class RecordOptions:
     show_transcript: bool = False
     fullscreen: bool = True
     session_type: SessionType = DEFAULT_TYPE
+    keep_raw: bool = True
 
 
 def _done() -> None:
@@ -1031,11 +1048,24 @@ def _record(
         )
     ):
         writer.meta["tags"] = format_tags(tags)
-    writer.finalize(polished, llm.describe(backend.value, llm_model), ended)
+    writer.finalize(
+        polished, llm.describe(backend.value, llm_model), ended, keep_original=opts.keep_raw
+    )
     _update_index(output_dir)
     _later(Rule(style="green"))
     _say(f"[green]✔ Saved[/] [link=file://{writer.path}]{writer.path}[/link]")
     return writer, polished
+
+
+def _refuse_original(file: Path, output_dir: Path) -> None:
+    """Stop before a command rewrites a kept original (``.raw.md``) as if it were a session."""
+    if is_raw_path(file) and file.resolve().is_relative_to(output_dir.resolve()):
+        console.print(
+            f"[red]{escape(file.name)} is a kept original.[/] Use the session file beside it "
+            "(the same name without `.raw`).",
+            soft_wrap=True,
+        )
+        raise typer.Exit(2)
 
 
 @app.command()
@@ -1069,8 +1099,12 @@ def polish(
     ] = llm.DEFAULT_URL,
     glossary: GlossaryOpt = None,
     session_type: TypeOpt = None,
+    keep_raw: KeepRawOpt = True,
 ) -> None:
-    """Re-run the LLM polish on a session file (on the raw transcript if present).
+    """Re-run the LLM polish on a session file, from the original transcript if it was kept.
+
+    The first polish of a raw transcript saves it as <name>.raw.md. Later runs start from that
+    file and never change it, so edits made by hand to the polished text are replaced.
 
     A file from outside the output folder is copied into transcripts/<type>/YYYY-MM/ first,
     with front matter you are asked for (--type sets the default type); the original is left
@@ -1082,12 +1116,15 @@ def polish(
     ollama_url = _inherit(ctx, "ollama_url", ollama_url)
     output_dir = _inherit(ctx, "output_dir", output_dir).expanduser().resolve()
     terms = _glossary_terms(_inherit(ctx, "glossary", glossary), output_dir)
+    keep_raw = _inherit(ctx, "keep_raw", keep_raw)
+    _refuse_original(file, output_dir)
     imported = not file.resolve().is_relative_to(output_dir)
     if imported:
         file = _import_external(file, output_dir, lang, _inherit(ctx, "session_type", session_type))
         _update_index(output_dir)
     text = file.read_text(encoding="utf-8")
-    meta, raw = parse_document(text)
+    meta, _ = parse_document(text)
+    raw, is_original = polish_source(file, text)
     if not raw:
         console.print("[red]No transcript found in file.[/]")
         raise typer.Exit(1)
@@ -1101,6 +1138,8 @@ def polish(
     meta["llm_model"] = llm.describe(backend.value, llm_model)
     if tags := _run_tags(raw, language, backend, llm_model, ollama_url, output_dir):
         meta["tags"] = format_tags(tags)
+    if keep_raw and is_original:
+        save_original(file, raw)
     write_final(file, meta, raw, polished, summary=extract_summary(text), notes=extract_notes(text))
     _update_index(output_dir)
     console.print(f"[green]✔ Updated[/] {file}", soft_wrap=True)
@@ -1293,6 +1332,8 @@ def _summarize(
 ) -> str:
     """The body of `summarize`; returns the summary that was inserted."""
     imported = False
+    if file is not None:
+        _refuse_original(file, output_dir)
     if file is None:
         file = _record_for_summary(
             ctx, lang, backend, llm_model, ollama_url, output_dir, terms, stack, kind
@@ -1417,6 +1458,8 @@ def tag(
     ollama_url = _inherit(ctx, "ollama_url", ollama_url)
     output_dir = _inherit(ctx, "output_dir", output_dir).expanduser()
     targets = list(files or [])
+    for path in targets:
+        _refuse_original(path, output_dir)
     if all_untagged:
         targets += [
             output_dir / e.path

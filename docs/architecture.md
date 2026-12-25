@@ -129,8 +129,9 @@ reader/writer threads per external CLI call, joined before returning.
   raw transcript is kept as the file's body and a warning is printed — the code path
   never crashes or discards it (`_run_polish` returns `None` on any `LLMError` or
   `KeyboardInterrupt`).
-- **Raw text is dropped only after a successful polish.** `write_final`/`finalize`
-  only replace the raw body with the polished text when `polished` is truthy;
+- **Raw text is replaced only after a successful polish, and kept.** The original goes to
+  `<name>.raw.md` first (`writer.keep_raw`, never overwritten; `--no-keep-raw` skips it), and a
+  re-run of `polish` starts from it. `write_final`/`finalize` only replace the raw body with the polished text when `polished` is truthy;
   otherwise the raw text (with a synthesized `# Transcript …` heading) becomes the
   final content.
 - **Atomic rewrites everywhere a file is finalized or rebuilt.** Every place that
