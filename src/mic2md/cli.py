@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -224,14 +224,27 @@ def _emit_stdout(text: str) -> None:
 
 # The signal that asked this program to end (SIGTERM, SIGHUP) while it was busy; 0 if none did.
 _ended_by = 0
+# What such a signal does now; None when it isn't handled here.
+_on_end: Callable[[], None] | None = None
 
 
 @contextmanager
 def _saves_when_ended(stop: Callable[[], None]) -> Iterator[None]:
     """Inside this, a logout, `kill` or a closed terminal calls ``stop`` instead of ending the
-    program at once. The caller saves what there is and calls ``_exit_if_ended``."""
-    global _ended_by
-    _ended_by = 0
+    program at once. The caller saves what there is and calls ``_exit_if_ended``.
+
+    Inside another one it only changes what is called, also if the signal has come already."""
+    global _ended_by, _on_end
+    if _on_end is not None:
+        outer, _on_end = _on_end, stop
+        try:
+            if _ended_by:
+                stop()
+            yield
+        finally:
+            _on_end = outer
+        return
+    _ended_by, _on_end = 0, stop
     terminal = console.is_terminal  # asked now: one that is gone says no
 
     def handler(signum: int, frame: object) -> None:
@@ -245,16 +258,14 @@ def _saves_when_ended(stop: Callable[[], None]) -> Iterator[None]:
                 null = os.open(os.devnull, os.O_WRONLY)
                 os.dup2(null, 2)
                 os.close(null)
-        stop()
+        _on_end()
 
     before = []
     if threading.current_thread() is threading.main_thread():
         # One that is ignored (nohup) stays ignored.
-        before = {
-            s: h
-            for s in (signal.SIGTERM, signal.SIGHUP)
-            if (h := signal.getsignal(s)) is signal.SIG_DFL
-        }
+        before = [
+            s for s in (signal.SIGTERM, signal.SIGHUP) if signal.getsignal(s) is signal.SIG_DFL
+        ]
     for signum in before:
         signal.signal(signum, handler)
     try:
@@ -262,6 +273,21 @@ def _saves_when_ended(stop: Callable[[], None]) -> Iterator[None]:
     finally:
         for signum in before:
             signal.signal(signum, signal.SIG_DFL)
+        _on_end = None
+
+
+@contextmanager
+def _whole_run() -> Iterator[None]:
+    """From the start of a recording to the last LLM step, so that no moment between the two ends
+    the program with the terminal as the fullscreen view had it. What runs then goes on to the next
+    ``_exit_if_ended``."""
+    with _saves_when_ended(lambda: None):
+        yield
+        _exit_if_ended()
+
+
+def _exit_now() -> None:
+    raise SystemExit(128 + _ended_by)
 
 
 def _exit_if_ended() -> None:
@@ -273,7 +299,8 @@ def _ask(question: str, default: str = "") -> str:
     """Prompt on stderr (stdout is reserved for the document); Enter or EOF keeps the default."""
     hint = f"[{default}]" if default else "(Enter for none)"
     try:
-        answer = console.input(f"{question} [dim]{escape(hint)}[/]: ")
+        with _saves_when_ended(_exit_now) if _on_end else nullcontext():
+            answer = console.input(f"{question} [dim]{escape(hint)}[/]: ")
     except EOFError:
         return default
     return clean_line(answer) or default
@@ -581,7 +608,9 @@ def _process(
             )
         except pipeline.ConsentRequired as e:
             _say_not_sent(e)
-            return None
+        except pipeline.NoTranscript as e:
+            _say(f"[yellow]⚠ {escape(str(e))}[/]", soft_wrap=True)
+        return None
 
 
 def _may_send(
@@ -688,17 +717,17 @@ class RecordingScreen:
 
     def _ended(self) -> None:
         if self.engine.state in ("idle", "loading"):
-            raise SystemExit(128 + _ended_by)  # nothing to save, and it may be waiting for input
+            _exit_now()  # nothing to save, and it may be waiting for input
         self.engine.stop()
 
     def _say_how_to_give_up(self) -> None:
-        text = "Press Ctrl+C once more to give up on the last words."
+        text = "If this hangs: Ctrl+C again in 3 seconds gives up on the last words."
         if self.fullscreen and self.view is not None:
             self.view.stage = text
         else:
             console.print(f"[yellow]{text}[/]")
 
-    def _give_up(self) -> None:
+    def _give_up(self, signum: int) -> None:
         """End the program while Whisper hangs. Nothing here may wait for the main thread."""
         if self._reader is not None:
             self._reader.__exit__()
@@ -714,7 +743,7 @@ class RecordingScreen:
         message = f"{start}Gave up on the last words; they were not transcribed.\n{where}\n"
         with suppress(OSError):
             os.write(2, message.encode())
-        os._exit(130)
+        os._exit(128 + signum)
 
     def _on_loaded(self) -> None:
         self._status.close()
@@ -810,7 +839,7 @@ class RecordingScreen:
                 "[yellow]⚠ Whisper failed on a sentence. It is marked in the text and tried again "
                 f"at the end:[/] {escape(problem.message)}"
             )
-        elif problem.code == "mic":
+        elif problem.code in ("mic", "edited"):
             _say(f"[yellow]⚠ {escape(problem.message)}[/]")
         elif problem.code == "disk" and self.view is not None and not self._disk_warned:
             self._disk_warned = True
@@ -850,16 +879,18 @@ class RecordingScreen:
 
 
 class _CtrlCWatch:
-    """Counts Ctrl+C while the last words are saved: the second says how to give up, a third
-    within a few seconds does it.
+    """Watches Ctrl+C while the last words are saved: the second says how to give up, and one more
+    does it, but only when there has been time to read that. A key that is held down, or pressed
+    many times, does nothing. A second SIGTERM does it as well, as late after the first.
 
     In a thread that reads the signals from a pipe: Python runs its own signal handlers in the main
     thread, but never while that hangs inside Whisper."""
 
-    WITHIN_S = 5.0
+    AFTER_S = 3.0  # since the message
+    PAUSE_S = 1.0  # since the press before; a key that is held repeats much faster
 
     def __init__(
-        self, engine: RecordingEngine, hint: Callable[[], None], give_up: Callable[[], None]
+        self, engine: RecordingEngine, hint: Callable[[], None], give_up: Callable[[int], None]
     ) -> None:
         self._engine, self._hint, self._give_up = engine, hint, give_up
         self._write: int | None = None
@@ -878,17 +909,24 @@ class _CtrlCWatch:
             os.close(self._write)
 
     def _watch(self, read: int) -> None:
-        pressed, last = 0, 0.0
+        pressed, last, told, asked = 0, 0.0, None, None
         with os.fdopen(read, "rb", buffering=0) as signals:
             while signum := signals.read(1):
+                if signum[0] == signal.SIGTERM:
+                    asked = asked or time.monotonic()
+                    if time.monotonic() - asked >= self.AFTER_S:
+                        self._give_up(signum[0])
                 if signum[0] != signal.SIGINT or self._engine.state in ("idle", "loading"):
                     continue
                 pressed, before, last = pressed + 1, last, time.monotonic()
-                if pressed > 2 and last - before <= self.WITHIN_S:
-                    self._give_up()
-                elif pressed > 1:
+                if pressed < 2:
+                    continue
+                if told is None:
                     with suppress(Exception):
                         self._hint()
+                    told = time.monotonic()
+                elif last - told >= self.AFTER_S and last - before >= self.PAUSE_S:
+                    self._give_up(signum[0])
 
 
 @app.callback(invoke_without_command=True)
@@ -1233,6 +1271,7 @@ def _record(
         keep_raw=opts.keep_raw,
         session_file=opts.session_file,
     )
+    stack.enter_context(_whole_run())  # below the view, so it lasts until that is closed
     screen = RecordingScreen(opts, config, output_dir, stack=stack)
     engine = screen.engine
     try:
@@ -1283,6 +1322,14 @@ def _record(
     _say(f"[green]✔ Saved[/] [link=file://{writer.path}]{writer.path}[/link]")
     _exit_if_ended()
     return writer, result.polished if result else None
+
+
+def _read_session(file: Path) -> str:
+    try:
+        return file.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        _say(f"[red]{escape(file.name)} is not UTF-8 text.[/] Save it as UTF-8 first.")
+        raise typer.Exit(1) from None
 
 
 def _refuse_original(file: Path) -> None:
@@ -1375,7 +1422,7 @@ def polish(
     else:
         _refuse_sensitive_flag(sensitive)
         _refuse_own_tags(ctx, tags)
-    text = file.read_text(encoding="utf-8")
+    text = _read_session(file)
     meta = split_front_matter(text)[0]
     if not drop_gaps(polish_source(file, text).text):
         console.print("[red]No transcript found in file.[/]")
@@ -1412,7 +1459,7 @@ def _import_external(
     tags: str = "",
 ) -> Path:
     """Copy a file from outside the output folder into it, asking for the front matter."""
-    text = file.read_text(encoding="utf-8")
+    text = _read_session(file)
     if not split_front_matter(text)[1].strip():
         console.print("[red]The file is empty.[/]")
         raise typer.Exit(1)
@@ -1685,7 +1732,7 @@ def _summarize(
     else:
         _refuse_sensitive_flag(sensitive)
         _refuse_own_tags(ctx, tags)
-    text = file.read_text(encoding="utf-8")
+    text = _read_session(file)
     meta, transcript = parse_document(text)
     if not drop_gaps(transcript):
         _say("[red]No transcript found in file.[/]")
@@ -1823,7 +1870,7 @@ def tag(
     failed = 0
     for path in targets:
         console.print(f"[bold]{escape(path.name)}[/]", highlight=False)
-        meta, transcript = parse_document(path.read_text(encoding="utf-8"))
+        meta, transcript = parse_document(_read_session(path))
         if not drop_gaps(transcript):
             console.print("[yellow]⚠ No transcript, skipped.[/]")
             continue

@@ -140,6 +140,9 @@ class _StepFailed(Exception):
 _CHANGED = "The file was changed in the meantime, so nothing in it was replaced. Run it again."
 
 
+_NOT_TEXT = "The file is not UTF-8 text. Save it as UTF-8 in your editor, and run it again."
+
+
 def _set_failed(meta: dict[str, str], *, add: Iterable[str] = (), remove: str = "") -> None:
     now = {*failed_steps(meta), *add} - {remove}
     meta.pop("failed", None)
@@ -197,7 +200,14 @@ def process_session(
     steps = list(dict.fromkeys(steps))
     run = _Run(path, output_dir, cfg, terms, on_event, cancel, allow_cloud, language, keep_original)
     run.before_send = before_send
-    text = path.read_text(encoding="utf-8")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        for step in steps:
+            run.result.errors[step] = _NOT_TEXT
+            run.emit("failed", step, _NOT_TEXT)
+        run.result.failed = steps
+        return run.result
     if not drop_gaps(run.transcript(steps[0] if steps else "summary", text)):
         raise NoTranscript(f"There is no transcript in {path.name}.")
     check_consent(split_front_matter(text)[0], cfg, allow_cloud)
@@ -308,7 +318,8 @@ class _Run:
             self.emit("cancelled", step)
             return False
         except Exception as e:  # LLMError, _StepFailed, a full disk: the transcript is still there
-            self.result.errors[step] = llm.short_reason(str(e)) or type(e).__name__
+            reason = _NOT_TEXT if isinstance(e, UnicodeDecodeError) else str(e)
+            self.result.errors[step] = llm.short_reason(reason) or type(e).__name__
             self.emit("failed", step, self.result.errors[step])
             return False
         self.result.done.append(step)

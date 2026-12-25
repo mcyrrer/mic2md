@@ -865,8 +865,9 @@ _MAX_STDERR_CHARS = 100_000
 
 
 class _Limits:
-    """How much a model may answer, and how long it may take. Without them a model that repeats
-    itself for ever fills the memory, and holds the session's lock."""
+    """How much a model may answer, and how long it may go without sending any text.
+    Without them a model that repeats itself for ever fills the memory, and holds the session's
+    lock."""
 
     def __init__(self, chars: int, seconds: float) -> None:
         self.chars = chars
@@ -882,11 +883,12 @@ class _Limits:
     def left(self) -> float:
         """Seconds left; raises LLMError when there are none."""
         if (left := self._until - time.monotonic()) <= 0:
-            raise LLMError(f"The model wasn't done after {self.seconds / 60:.0f} minutes.")
+            raise LLMError(f"The model sent no text for {self.seconds / 60:.0f} minutes.")
         return left
 
     def count(self, text: str) -> None:
         self._seen += len(text)
+        self._until = time.monotonic() + self.seconds
         if self._seen > self.chars:
             raise LLMError(f"The model's answer got too long (over {self.chars} characters).")
 

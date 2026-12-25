@@ -465,3 +465,15 @@ def test_before_send_is_asked_after_waiting_and_reading(tmp_path, session, model
         session, tmp_path, CFG, ["tags"], before_send=lambda: order_at_ask.extend(order)
     )
     assert order_at_ask == ["consent", "check", "consent"]
+
+
+def test_a_file_that_is_not_utf8_is_a_failed_step(tmp_path, session, model, monkeypatch):
+    good = session.read_bytes()
+    session.write_bytes(good + b"r\xe5\n")
+    result = process_session(session, tmp_path, CFG, ALL)
+    assert result.failed == ALL and "UTF-8" in result.errors["polish"] and model.sent == []
+    # Also when it happens while the model is looked up.
+    session.write_bytes(good)
+    monkeypatch.setattr(llm, "check", lambda *a, **k: session.write_bytes(good + b"r\xe5\n"))
+    result = process_session(session, tmp_path, CFG, ["polish"])
+    assert "UTF-8" in result.errors["polish"] and session.read_bytes() == good + b"r\xe5\n"

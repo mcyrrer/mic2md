@@ -653,7 +653,7 @@ def test_the_sensitive_mark_survives_an_editor_that_dropped_it(tmp_path):
         w.path.write_text(text)
         w.finalize(WHEN)
         meta, body = split_front_matter(w.path.read_text())
-        assert is_sensitive(meta) and body.strip() == "edited" and meta["duration"]
+        assert is_sensitive(meta) and body.strip().startswith("edited") and meta["duration"]
     # Said in so many words, it is your decision.
     w = _recorded(tmp_path / "no", sensitive="true")
     w.path.write_text(w.path.read_text().replace("sensitive: true", "sensitive: false"))
@@ -748,3 +748,151 @@ def test_control_characters_stay_out_of_front_matter():
     assert render_front_matter({"meeting": "A\x1b[2J\x07\x9bB å\tc"}) == (
         "---\nmeeting: A[2JB å\tc\n---\n"
     )
+
+
+def _stale(w):
+    """An editor or a sync tool saves what the file was before the last line and note."""
+    old = w.path.read_text()
+    w.append("Second.", at=3.0)
+    w.append_note("another", at=4.0)
+    w.path.write_text(old.replace("type: meeting", "type: meeting\nproject: x"))
+
+
+def test_lines_and_notes_lost_to_an_older_version_are_kept(tmp_path):
+    from mic2md.writer import extract_notes, read_raw
+
+    w = _recorded(tmp_path)
+    _stale(w)
+    w.append("Third.", at=5.0)
+    w.finalize(WHEN)
+    meta, transcript = parse_document(w.path.read_text())
+    assert meta["project"] == "x"
+    assert transcript == "[00:00:01] First.\n\n[00:00:05] Third."
+    assert extract_notes(w.path.read_text()) == ["[00:00:02] a note", "[00:00:04] another"]
+    assert read_raw(w.path) == w.raw_text and "Second." in w.raw_text
+    assert w.path.stem + ".raw.md" in w.recovered
+
+
+@pytest.mark.parametrize("emptied", [False, True])
+def test_a_file_without_any_text_left_gets_its_lines_back(tmp_path, emptied):
+    from mic2md.writer import extract_notes, read_raw
+
+    w = _recorded(tmp_path)
+    w.path.write_text("" if emptied else w.path.read_text().split("[00:")[0] + "\n")
+    w.finalize(WHEN)
+    meta, transcript = parse_document(w.path.read_text())
+    assert transcript == "[00:00:01] First." and meta["duration"]
+    assert extract_notes(w.path.read_text()) == ["[00:00:02] a note"]
+    assert read_raw(w.path) is None and bool(w.recovered) is not emptied
+
+
+def test_an_edited_note_is_not_added_again(tmp_path):
+    from mic2md.writer import extract_notes
+
+    w = _recorded(tmp_path)
+    w.path.write_text(w.path.read_text().replace("a note", "a better note"))
+    w.finalize(WHEN)
+    assert extract_notes(w.path.read_text()) == ["[00:00:02] a better note"]
+    assert w.recovered == ""
+
+
+def _with_gap(tmp_path):
+    from mic2md.writer import gap_line
+
+    w = SessionWriter(tmp_path, WHEN, "en", "m")
+    return w, w.append(gap_line("not transcribed", 3), at=1.0)
+
+
+@pytest.mark.parametrize(
+    ("change", "want"),
+    [
+        (lambda b: b.rstrip() + b"\n", b"[00:00:01] Words.\n"),
+        (lambda b: b.rstrip(), b"[00:00:01] Words."),
+        (lambda b: b.replace(b" s)\n", b" s)\nmine\n"), b"[00:00:01] Words.\nmine\n"),
+        (lambda b: b.replace(b" s)", b" s) mine"), b"[00:00:01] Words. mine\n"),
+        (lambda b: b.replace(b"\n", b"\r\n"), b"[00:00:01] Words.\r\n"),
+        (lambda b: b + b"r\xe5\n", b"[00:00:01] Words.\n\nr\xe5\n"),
+    ],
+    ids=["one line end", "no line end", "text below", "text beside", "crlf", "latin-1"],
+)
+def test_a_gap_is_filled_in_an_edited_file(tmp_path, change, want):
+    w, gap = _with_gap(tmp_path)
+    w.path.write_bytes(change(w.path.read_bytes()))
+    w.replace(gap, "Words.", at=1.0)
+    data = w.path.read_bytes()
+    assert want in data and b"not transcribed" not in data and data.count(b"Words.") == 1
+    w.finalize(WHEN)
+    assert w.path.read_bytes().count(b"Words.") == 1
+
+
+def test_removing_a_gap_leaves_what_is_typed_beside_it(tmp_path):
+    w, gap = _with_gap(tmp_path)
+    w.path.write_text(w.path.read_text().replace(gap, f"{gap} mine"))
+    w.replace(gap, "")
+    assert "not transcribed" not in w.path.read_text() and "mine" in w.path.read_text()
+
+
+def test_words_that_could_not_replace_a_gap_are_not_lost(tmp_path, monkeypatch):
+    from mic2md import writer
+
+    for i, edited in enumerate((False, True)):
+        w, gap = _with_gap(tmp_path / str(i))
+        if edited:
+            w.path.write_text(w.path.read_text() + "mine\n\n")
+
+        def full(*args, **kwargs):
+            raise OSError(28, "No space left on device")
+
+        with monkeypatch.context() as m:
+            m.setattr(writer, "atomic_write", full)
+            with pytest.raises(OSError):
+                w.replace(gap, "Words.", at=1.0)
+        assert w.unsaved == ["[00:00:01] Words."]
+        w.finalize(WHEN)
+        assert w.path.read_text().count("[00:00:01] Words.") == 1
+        assert w.unsaved == []
+
+
+def test_only_the_duration_is_changed_in_front_matter_someone_wrote(tmp_path):
+    front = (
+        "---\n# mine\nabout: >-\n  long\n  text\nnested:\n  duration: 1\n"
+        'tags:\n  - a\nmeeting: "Plan"\n{}---\n'
+    )
+    body = "\n# Transcript\n\n[00:00:01] First.\n\n[00:00:02] NOTE: a note\n"
+    for i, (old, eol) in enumerate((("", "\n"), ("duration: x\n", "\n"), ("", "\r\n"))):
+        w = _recorded(tmp_path / str(i))
+        w.path.write_bytes((front.format(old) + body).replace("\n", eol).encode())
+        w.finalize(WHEN + timedelta(seconds=9))
+        want = (front.format("duration: 00:00:09\n") + body).replace("\n", eol)
+        assert w.path.read_bytes().decode() == want
+
+
+def test_only_a_silent_microphone_is_not_worth_a_file(tmp_path):
+    from mic2md.writer import gap_line
+
+    def new(name, *gaps):
+        w = SessionWriter(tmp_path / name, WHEN, "en", "m")
+        for gap in gaps:
+            w.append(gap_line(gap, 3), at=1.0)
+        return w
+
+    silent, failed = "no sound from the microphone", "not transcribed"
+    assert new("a", silent, silent).discard_if_empty()
+    assert not new("b", silent, failed).discard_if_empty()
+    noted = new("c", silent)
+    noted.append_note("x")
+    assert not noted.discard_if_empty()
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["### {}", "> {}", "`{}`", "**{}**", "text {} text", "\\{}", "- *{}*"],
+)
+def test_a_gap_inside_formatting_is_not_added_again(line):
+    from mic2md.writer import keep_gaps
+
+    gap = "[00:01:05] (not transcribed, 4 s)"
+    polished = "# T\n\n" + line.format(gap)
+    assert keep_gaps(gap, polished) == polished
+    italic = "[00:01:05] *(not transcribed, 4 s)*"
+    assert keep_gaps(gap, italic) == italic
