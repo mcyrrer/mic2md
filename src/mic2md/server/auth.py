@@ -8,18 +8,22 @@ import logging
 import secrets
 import threading
 import time
+from typing import Annotated
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query, Request
 from fastapi.responses import PlainTextResponse, RedirectResponse, Response
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from mic2md.server.errors import error_response, status_response
+from mic2md.server.errors import ApiError, error_response, status_response
+from mic2md.server.schemas import LoginCode
 
 COOKIE = "mic2md_session"
 WRITE_HEADER = "x-mic2md"
+BY_COOKIE = "mic2md.by_cookie"  # in the scope of an allowed request under /api
 CODE_TTL_S = 60.0
+PRINTED_CODE_TTL_S = 300.0  # for a link that a person copies
 _READ_METHODS = {"GET", "HEAD", "OPTIONS"}
 _HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; "
@@ -27,6 +31,7 @@ _HEADERS = {
     "form-action 'self'; frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
+    "Cross-Origin-Resource-Policy": "same-origin",
 }
 log = logging.getLogger("mic2md.server")
 
@@ -45,10 +50,28 @@ class Auth:
         self._codes: dict[str, float] = {}  # one-time code → when it expires
         self._lock = threading.Lock()
 
+        self._start = secrets.token_hex(32)
+
+    def _mac(self, purpose: str, value: str) -> str:
+        """Each purpose has its own prefix, so a MAC made for one is worthless for another."""
+        message = f"mic2md {purpose}\0{value}".encode()
+        return hmac.new(self.key.encode(), message, hashlib.sha256).hexdigest()
+
     @property
     def cookie(self) -> str:
-        """The browser's cookie: survives a restart, changes with the key, doesn't reveal it."""
-        return hmac.new(self.key.encode(), b"mic2md browser session", hashlib.sha256).hexdigest()
+        """The browser's cookie. Changes with the key and with every start of the server, so one
+        that was picked up elsewhere stops working. Doesn't reveal the key."""
+        return self._mac("browser session", self._start)
+
+    def proof(self, port: int, nonce: str) -> str:
+        """Shows a client that this server knows the key, before the client sends it.
+
+        The port is included, so another program can't pass off this server's answer as its own.
+        """
+        return self._mac("server proof", f"{port}\0{nonce}")
+
+    def proof_ok(self, proof: str, port: int, nonce: str) -> bool:
+        return _same(proof, self.proof(port, nonce))
 
     def new_code(self, ttl: float = CODE_TTL_S) -> str:
         """A one-time code for ``/login?code=``."""
@@ -97,6 +120,9 @@ class AccessMiddleware:
             return error_response(403, "forbidden", "Requests from other sites are not allowed.")
         if not is_api(scope["path"]):
             return None
+        # Browsers send no Origin with e.g. <img>, and pages on other ports count as same-site.
+        if headers.get("sec-fetch-site", "").lower() in ("cross-site", "same-site"):
+            return error_response(403, "forbidden", "Requests from other sites are not allowed.")
         if (bearer := headers.get("authorization")) is not None:
             allowed, by_cookie = self.auth.bearer_ok(bearer), False
         else:
@@ -106,6 +132,7 @@ class AccessMiddleware:
             return status_response(401, {"WWW-Authenticate": "Bearer"})
         if by_cookie and scope["method"] not in _READ_METHODS and headers.get(WRITE_HEADER) != "1":
             return error_response(403, "forbidden", "The X-Mic2md header is missing.")
+        scope[BY_COOKIE] = by_cookie
         return None
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -142,19 +169,41 @@ class AccessMiddleware:
             await status_response(500)(scope, receive, send_with_headers)
 
 
-def create_router(auth: Auth) -> APIRouter:
+def create_router(auth: Auth, port: int) -> APIRouter:
     router = APIRouter()
+
+    @router.get("/identify", include_in_schema=False)
+    def identify(nonce: Annotated[str, Query(pattern=r"\A[0-9a-f]{64}\z")]) -> dict[str, str]:
+        """For `mic2md web` when the port is taken: is it us? Needs no key, and gives nothing
+        away: the answer is only good for this nonce, port and purpose."""
+        return {"proof": auth.proof(port, nonce)}
 
     @router.get("/login", include_in_schema=False)
     def login(code: str = "") -> Response:
         if not auth.redeem(code):
             return PlainTextResponse(
                 "This sign-in link has already been used or is too old. "
-                "Stop `mic2md web` and start it again to get a new one.",
+                "Run `mic2md web` again to get a new one.",
                 status_code=403,
             )
         response = RedirectResponse("/", status_code=303)
         response.set_cookie(COOKIE, auth.cookie, httponly=True, samesite="strict", path="/")
         return response
+
+    return router
+
+
+def create_code_router(auth: Auth) -> APIRouter:
+    router = APIRouter(prefix="/api")
+
+    @router.post("/login-code", status_code=201)
+    def login_code(
+        request: Request, ttl: Annotated[int, Query(ge=1, le=int(PRINTED_CODE_TTL_S))] = 60
+    ) -> LoginCode:
+        """A one-time code for `/login?code=`, to sign in a browser. Only with the key itself: a
+        browser session can't create others."""
+        if request.scope[BY_COOKIE]:
+            raise ApiError(403, "forbidden", "This needs the API key.")
+        return LoginCode(code=auth.new_code(ttl))
 
     return router

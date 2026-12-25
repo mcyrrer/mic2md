@@ -24,17 +24,20 @@ mic2md_api '/api/tags?q=bud'
 mic2md_api /api/openapi.json
 ```
 
-To get a new key, stop the server, delete the file and start again. That also signs out every
-browser.
+To get a new key, stop the server, delete the file and start again.
 
 The browser signs in with `GET /login?code=…`, a link that works once and for a short time.
-`mic2md web` opens it, or prints it with `--no-open`. The answer sets the cookie `mic2md_session`.
-With the cookie, writing calls also need the header `X-Mic2md: 1`.
+`mic2md web` opens it, or prints it with `--no-open`. The answer sets the cookie `mic2md_session`,
+which works until the server stops. With the cookie, writing calls also need the header
+`X-Mic2md: 1`. If the browser is signed out, run `mic2md web` again, also while the server runs: it
+finds the server, checks that it is yours and opens a new link.
 
 Refused with 403, also with a valid key:
 - a `Host` other than `127.0.0.1:<port>` or `localhost:<port>`;
 - an `Origin` other than the address in `Host`. There are no CORS headers, so web pages from other
-  sites can't use the API.
+  sites can't use the API;
+- under `/api`, a `Sec-Fetch-Site` of `cross-site` or `same-site`, which browsers send for requests
+  from other pages.
 
 ## Errors
 
@@ -47,6 +50,7 @@ Refused with 403, also with a valid key:
 | `unauthorized` | 401 | No key or cookie, or a wrong one. Also for addresses that don't exist |
 | `forbidden` | 403 | Wrong `Host` or `Origin`, or `X-Mic2md` is missing |
 | `not_found` | 404 | No such session or address |
+| `duplicate_id` | 409 | Two files have this id. The message says what to do; `mic2md reindex` doesn't solve it |
 | `method_not_allowed` | 405 | The address exists but doesn't support the method |
 | `invalid` | 422 | A parameter is wrong; the message says which |
 | `internal` | 500 | E.g. a session file that can't be read |
@@ -67,15 +71,16 @@ Newest first: `{"total": 2, "items": [...]}`. `total` counts everything that mat
 
 | Parameter | |
 |---|---|
-| `type` | `meeting` or `thoughts` |
+| `type` | `meeting` or `thoughts`; empty means all |
 | `tag` | One tag, exact after normalizing (`Q4 Budget` finds `q4-budget`) |
 | `limit`, `offset` | Default 50 and 0; `limit` is at most 500 |
 
 Each item: `id`, `title`, `type`, `started`, `duration`, `language`, `participants`, `tags`,
-`sensitive`, `polished`, `has_summary`, `failed_steps`, `open_actions` (always 0 so far).
+`sensitive`, `polished`, `has_summary`, `failed_steps`, `open_actions` (always 0 so far) and `duplicate` (another file has the same id, so
+neither can be opened until one is renamed).
 
-**Sensitive sessions** have an empty `title` and no `tags` in the list, and can't be found by tag.
-Their participants are included. `GET /api/sessions/{id}` has the real title and tags.
+**Sensitive sessions** have an empty `title`, no `tags` and no `participants` in the list, and can't be
+found by tag. `GET /api/sessions/{id}` has the real ones.
 
 ### `GET /api/sessions/{id}`
 
@@ -85,10 +90,10 @@ The id is the file name without `.md`. Everything in the list item, plus:
 |---|---|
 | `body_markdown`, `body_html` | The polished text, or the raw one if it was never polished |
 | `summary`, `summary_html` | `null` without a summary |
-| `original` | What was said, as `[{at, text, uncertain}]`: the kept `.raw.md`, or the session's own lines if it was never polished. `null` if the original is gone |
+| `original` | What was said, as `[{at, text, uncertain}]`: the session's own lines if it was never polished, else the kept `.raw.md`. `null` if the original is gone |
 | `notes` | Your typed notes, `[{at, text}]` |
 | `user_tags` | The tags you chose yourself |
-| `revision` | Changes whenever the file does |
+| `revision` | Changes whenever the session file does. It doesn't cover the `.raw.md` file behind `original` |
 | `llm_model`, `summary_model`, `whisper_model` | `null` when unknown |
 | `actions`, `decisions`, `job` | Always empty so far |
 
@@ -98,4 +103,9 @@ The HTML contains no raw HTML or images from the file, and only `http`, `https`,
 ### `GET /api/tags`
 
 `{"items": [{"tag": "q4-budget", "count": 3}]}`. With `q`, tags that contain it: those that start with
-it first, then most used. `limit` is 8 by default and at most 100.
+it first, then most used, then alphabetical with å, ä, ö last. `limit` is 8 by default and at most 100.
+
+### `POST /api/login-code`
+
+`{"code": "…"}` for `/login?code=…`, to sign in a browser from a program that has the key. It works
+once, for `ttl` seconds (60 by default, at most 300). A browser's cookie isn't enough for this call.
