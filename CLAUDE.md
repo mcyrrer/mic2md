@@ -183,7 +183,8 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
 - **Web UI**: the page's CSP blocks inline scripts, `<style>` and `style=""` (setting `el.style` from
   JS is fine), and nothing may come from another host. User text goes in through `h(...)`, never
   `innerHTML`. A view registers timers, listeners and event sources on its `ctx` (`router.js`), so
-  they stop when the user leaves.
+  they stop when the user leaves. `js/tags.js` `normalizeTag` must match `llm.normalize_tag`:
+  `tests/ui/normalize_cases.json` is checked against both.
 - **Heavy imports** (`pywhispercpp`, `sounddevice`) are imported lazily, so `--help`,
   `models` and the tests stay fast and work without audio hardware.
 - Style: ruff (line length 100, rules E/F/I/B/UP/SIM), type hints, `from __future__ import

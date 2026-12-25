@@ -4,6 +4,7 @@ import { hasStoredLanguage, lang, setLanguage, t } from "./i18n.js";
 import { focusHeading, Router } from "./router.js";
 import * as shell from "./shell.js";
 import overview from "./views/overview.js";
+import record from "./views/record.js";
 
 // Add a view: one entry here and, for the menu, one in shell.js.
 const ROUTES = [
@@ -11,6 +12,7 @@ const ROUTES = [
     name: "overview", view: overview,
     match: (path, query) => (path === "" || path === "oversikt") && { type: query.get("type") ?? "", tag: query.get("tag") ?? "" },
   },
+  { name: "record", view: record, match: (path) => path === "spela-in" && {} },
 ];
 
 const notFound = {

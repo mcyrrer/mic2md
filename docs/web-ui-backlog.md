@@ -161,11 +161,11 @@ reconnects gets the lines it missed.
 
 ### 10. UI: new recording with tag autocomplete (M)
 
-- [ ] Form filled in from the calendar, with a choice when several meetings overlap.
-- [ ] Tag field: suggests used tags with counts, most used first and prefix matches on top.
+- [x] Form filled in from the calendar, with a choice when several meetings overlap.
+- [x] Tag field: suggests used tags with counts, most used first and prefix matches on top.
   Arrow keys, Enter, comma, Escape and Backspace work. New tags can be created. At most eight.
-- [ ] Tags are normalized exactly as in `llm.normalize_tag`.
-- [ ] Live view with text, level, your own notes, stop, and the progress of each step.
+- [x] Tags are normalized exactly as in `llm.normalize_tag`.
+- [x] Live view with text, level, your own notes, stop, and the progress of each step.
 
 **Done when:** a meeting can be recorded and summarized without a terminal other than the one
 running the server.

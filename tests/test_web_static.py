@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
-from mic2md import server
+from mic2md import llm, server
 
 STATIC = Path(server.__file__).parent / "static"
+CASES = Path(__file__).parent / "ui" / "normalize_cases.json"
 SVG_NAMESPACE = "http://www.w3.org/2000/svg"
 
 
@@ -36,3 +38,9 @@ def test_files_named_by_the_page_exist():
     for path in (STATIC / "js").rglob("*.js"):
         for name in re.findall(r'^import .*?from "([^"]+)";', path.read_text("utf-8"), re.M):
             assert (path.parent / name).is_file(), f"{path}: {name}"
+
+
+def test_normalize_cases_are_what_python_gives():
+    """``ui.test.js`` checks the JavaScript version against the same file."""
+    cases = json.loads(CASES.read_text(encoding="utf-8"))
+    assert {text: llm.normalize_tag(text) for text in cases} == cases
