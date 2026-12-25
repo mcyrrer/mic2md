@@ -640,6 +640,7 @@ def test_old_file_with_raw_section(out, client):
         "raw words\n\n</details>"
     )
     path = _session(out, datetime(2026, 9, 5, 9), polished=body, llm_model="qwen")
+    path.write_text(path.read_text().replace("<details >", "<details>"))
     s = client.get(f"/api/sessions/{path.stem}").json()
     assert s["body_markdown"] == "# Title\n\nPolished."
     assert [line["text"] for line in s["original"]] == ["raw words"]

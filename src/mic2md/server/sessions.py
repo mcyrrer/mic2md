@@ -16,11 +16,13 @@ from typing import Annotated, Literal, get_args
 
 from fastapi import APIRouter, Query
 
-from mic2md import index
+from mic2md import actions, index
 from mic2md.content import decode, original_text
 from mic2md.server import markdown
 from mic2md.server.errors import ApiError
 from mic2md.server.schemas import (
+    Action,
+    Decision,
     ErrorBody,
     Line,
     Note,
@@ -76,6 +78,27 @@ def _note(text: str) -> Note:
     return Note(at=at, text=words)
 
 
+def action_of(n: int, item: actions.Item) -> Action:
+    return Action(
+        n=n,
+        text=item.text,
+        done=item.done,
+        owner=item.owner,
+        owner_confirmed=item.confirmed,
+        due=item.deadline,
+        at=item.at,
+    )
+
+
+def read_actions(text: str) -> tuple[list[Action], list[Decision]]:
+    """The decisions and actions in a session file, numbered from 1."""
+    found, decided = actions.read(text)
+    return (
+        [action_of(n, f.item) for n, f in enumerate(found, 1)],
+        [Decision(n=n, text=f.item.text, at=f.item.at) for n, f in enumerate(decided, 1)],
+    )
+
+
 def _split(value: str) -> list[str]:
     return [part for p in value.split(",") if (part := p.strip())]
 
@@ -105,7 +128,7 @@ def _describe(path: Path, text: str) -> tuple[datetime, SessionItem] | None:
         polished=bool(meta.get("llm_model")),
         has_summary=bool(extract_summary(text)),
         failed_steps=[s for s in _split(meta.get("failed", "")) if s in get_args(StepName)],
-        open_actions=0,  # item 14
+        open_actions=sum(not f.item.done for f in actions.read(text)[0]),
     )
     return started.replace(tzinfo=None), item
 
@@ -229,6 +252,7 @@ class SessionStore:
         summary = extract_summary(text) or None
         body = readable_body(text)
         original = original_text(self.output_dir, path, text)
+        found_actions, decisions = read_actions(text)
         return Session(
             **described[1].model_dump(),
             user_tags=normalize_tags(user_tags(meta)),
@@ -241,8 +265,8 @@ class SessionStore:
             if original is None
             else [_line(line) for line in original.splitlines() if line.strip()],
             notes=[_note(n) for n in extract_notes(text)],
-            actions=[],
-            decisions=[],
+            actions=found_actions,
+            decisions=decisions,
             llm_model=meta.get("llm_model") or None,
             summary_model=meta.get("summary_model") or None,
             whisper_model=meta.get("whisper_model") or None,

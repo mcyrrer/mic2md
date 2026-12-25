@@ -104,10 +104,10 @@ between the two writes loses nothing.
 
 Polish, tags and summary live in `cli.py`, mixed with spinners and `typer.Exit`.
 
-- [ ] `pipeline.py` with polish, tag and summarize steps that report events (started, text,
+- [x] `pipeline.py` with polish, tag and summarize steps that report events (started, text,
   done, failed) and return results.
-- [ ] A step can be cancelled without Ctrl+C.
-- [ ] The CLI shows those events. Its output stays the same.
+- [x] A step can be cancelled without Ctrl+C.
+- [x] The CLI shows those events. Its output stays the same.
 
 **Done when:** the whole chain runs in a test with a fake LLM and no console.
 
@@ -115,14 +115,17 @@ Polish, tags and summary live in `cli.py`, mixed with spinners and `typer.Exit`.
 
 `Recorder` is stopped by `KeyboardInterrupt` and draws in `LiveView`. The riskiest item.
 
-- [ ] `engine.py`: `start(options)`, `stop()`, `add_note(text)` and events for partial text,
+- [x] `engine.py`: `start(options)`, `stop()`, `add_note(text)` and events for partial text,
   finished line, level and state.
-- [ ] `stop()` finishes the sentence in progress, as Ctrl+C does today.
-- [ ] A lock so the CLI and the server can't record at the same time.
-- [ ] The CLI uses the engine. Fullscreen view, `n` for notes and Ctrl+C work as before.
+- [x] `stop()` finishes the sentence in progress, as Ctrl+C does today.
+- [x] A lock so the CLI and the server can't record at the same time.
+- [x] The CLI uses the engine. Fullscreen view, `n` for notes and Ctrl+C work as before.
 
 **Done when:** a test records synthetic audio from a thread and stops it without losing the last
 sentence, and a manual recording on macOS works from the terminal.
+
+*Still to do by hand: the recording on macOS. Tried so far on Linux in a pseudo-terminal, with a fake
+mic and a fake Whisper.*
 
 ## C. First usable version
 
@@ -208,12 +211,12 @@ running the server.
 
 Today they are free text in the summary. The status you set must live in the Markdown file.
 
-- [ ] An LLM call that returns decisions and actions as JSON (text, owner, deadline, time), with
+- [x] An LLM call that returns decisions and actions as JSON (text, owner, deadline, time), with
   validation. A bad answer only warns.
-- [ ] Stored in the session as an Obsidian-friendly task list between `mic2md:actions` markers.
-- [ ] Owners suggested by the LLM are marked as unconfirmed.
-- [ ] A re-run keeps what you ticked off, confirmed or edited.
-- [ ] `GET` and `PATCH /api/actions`.
+- [x] Stored in the session as an Obsidian-friendly task list between `mic2md:actions` markers.
+- [x] Owners suggested by the LLM are marked as unconfirmed.
+- [x] A re-run keeps what you ticked off, confirmed or edited.
+- [x] `GET /api/actions` and `PATCH /api/sessions/{id}/actions/{n}`. Ticking in the web UI is item 15.
 
 **Done when:** an action ticked in Obsidian shows as done in the app, and the reverse.
 

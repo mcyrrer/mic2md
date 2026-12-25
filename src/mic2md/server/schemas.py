@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from mic2md.writer import SessionType
 
@@ -166,3 +166,48 @@ class ImportRequest(BaseModel):
     tags: Annotated[list[Name], Field(max_length=50)] = []
     sensitive: bool = False
     source_name: Annotated[str, Field(max_length=1000)] = ""
+
+
+class ActionChange(BaseModel):
+    """What to change; ``null`` or left out means no change."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    revision: Annotated[str, Field(max_length=100)]
+    done: StrictBool | None = None
+    text: Annotated[str, Field(max_length=500)] | None = None
+    owner: Annotated[str, Field(max_length=100)] | None = None
+    owner_confirmed: StrictBool | None = None
+    due: Annotated[str, Field(max_length=100)] | None = None
+
+
+class ActionChanged(BaseModel):
+    revision: str
+    action: Action
+
+
+class ActionCounts(BaseModel):
+    open: int
+    done: int
+    unconfirmed: int
+    decisions: int
+
+
+class ActionItem(BaseModel):
+    session: SessionItem
+    revision: str
+    action: Action
+
+
+class ActionList(BaseModel):
+    counts: ActionCounts
+    items: list[ActionItem]
+
+
+class DecisionItem(BaseModel):
+    session: SessionItem
+    decision: Decision
+
+
+class DecisionList(BaseModel):
+    items: list[DecisionItem]

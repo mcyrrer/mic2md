@@ -31,7 +31,10 @@ uv tool install --reinstall .         # install/update the global `mic2md` comma
 src/mic2md/
   cli.py          Typer app. `main` (record + summarize, via `ctx.invoke(summarize)`),
                   `polish FILE` (alias `p`), `summarize [FILE]` (alias `s`), `notes` (alias
-                  `n`), `tag`, `reindex`, `models`. Recorder class = main loop.
+                  `n`), `tag`, `reindex`, `models`. RecordingScreen shows a
+                  recording, StepPrinter the LLM steps.
+  engine.py       RecordingEngine: mic → sentences → file, with events. No typer or rich.
+                  recording_lock(): one recording per computer
   audio.py        MicStream (sounddevice → queue of 30 ms float32 frames) + Segmenter (utterances;
                   speech decided by a detector, or an energy threshold without one)
   vad.py          SileroDetector (pysilero-vad): 30 ms frames → 512-sample chunks, hysteresis
@@ -39,7 +42,14 @@ src/mic2md/
   models.py       REGISTRY of ggml models per language, cache dir, httpx downloader
   llm.py          chat() → Ollama /api/chat, `claude -p` (stream-json) or `copilot -p`
                   (text; all CLIs via _run_cli from an empty temp dir), SYSTEM_PROMPT
-                  (polish), SUMMARY_PROMPT (summarize), check(), strip_wrapping()
+                  (polish), SUMMARY_PROMPT (summarize), check(), strip_wrapping(). Every call
+                  takes a `cancel` event
+  longtext.py     Token estimate, cutting a text in parts and joining polished parts (no model calls)
+  actions.py      The list of decisions and actions: read(), edit(), merge() (re-run), suggest() (LLM)
+  deadlines.py    resolve(): "on Friday" / "8 januari" → a date, or None if it isn't certain
+  pipeline.py     process_session(): the LLM steps polish, tags, actions, summary on a session file,
+                  with events and a Result. No typer, rich or printing
+  locks.py        file_lock() (threads + processes), try_flock()
   meetings.py     EventKit lookup of the meetings in progress (title + attendees) for front
                   matter; several at once → `cli._choose_meeting` asks which one
   index.py        index.md builder (scans transcripts/**/ front matter), migrate_flat()
@@ -74,21 +84,25 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
 ## Data flow
 
 1. `MicStream` callback puts frames on a `queue.Queue` (audio thread; do no work there).
-2. `Recorder.run` (main thread) drains the queue and calls `Segmenter.feed`. A returned array
-   is a finished utterance, which goes to `commit()`: transcribe, print, `writer.append`.
-3. While in speech, `maybe_partial()` re-transcribes the in-progress buffer with
+2. `RecordingEngine.run` (main thread in the CLI; `start()` gives it a thread of its own) loads
+   the model, opens the mic, makes the session file, then drains the queue and calls
+   `Segmenter.feed`. A returned array is a finished utterance, which goes to `_commit()`:
+   transcribe (twice if it fails), `writer.append`, `Line` event.
+3. While in speech, `_maybe_partial()` re-transcribes the in-progress buffer with
    `partial=True` (small `audio_ctx`, greedy best_of 1, no temperature fallback) and shows it
-   in `LiveView.partial`. The next partial waits max(0.3 s, 2 × the last one's duration).
+   through a `Partial` event. The next partial waits max(0.3 s, 2 × the last one's duration).
    Partials are never saved. Finished utterances use the full context and beam search
    (`--beam-size`, default 5; ~8% slower than greedy, measured). `decode_params` returns the
    strategy as "greedy"/"beam" and `Transcriber` maps it to the whisper.cpp enum, which is
    settable per call.
-4. Ctrl+C raises `KeyboardInterrupt` in `run()`. `finish()` re-commits `pending` (an
-   utterance interrupted mid-transcription), drains the leftover frames and flushes the
-   segmenter.
-5. `_run_polish` calls `llm.check`, then `llm.polish` (streamed to stderr). `writer.finalize`
-   first saves the raw transcript as `<name>.raw.md`, then atomically rewrites the file with the
-   polished text only.
+4. `stop()` only sets flags: `mic.muted` drops all later sound, and a helper thread closes the mic,
+   also while Whisper works. In `run()` Ctrl+C does the same, through a signal handler, so it never
+   interrupts Whisper. `_finish()` retries `pending` (an utterance whose transcription failed or
+   was interrupted), drains the leftover frames, flushes the segmenter and tries failed sentences again.
+5. `_save()` completes the raw file (`writer.finalize(ended)`). `cli._process` then runs
+   `pipeline.process_session` on it: `llm.check`, `llm.polish`, save, and so on per step.
+   Polish first saves the raw transcript as `<name>.raw.md`, then replaces the text.
+   `cli.StepPrinter` shows the events (spinner and streamed text on stderr, or the fullscreen view).
 
 ## Conventions and invariants
 
@@ -98,6 +112,47 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   rewrite goes through `writer.atomic_write` (temp file + `replace`; removes the temp file on
   failure, new files are 0600, rewrites keep the mode). Use it for every whole-file write. If Ollama fails for any reason, keep
   the raw transcript and warn; don't crash. Raw text is only removed once a polish succeeded.
+- **LLM steps only go through `pipeline.process_session`**, for the CLI and the server alike. It
+  - raises `ConsentRequired` before sending a sensitive session to a cloud (`check_consent`; the CLI's
+    `_may_send` asks first and then passes `allow_cloud=True`);
+  - saves every finished step at once, and re-reads the file first: if it was edited while the model
+    worked, tags, actions and summary go into the new text and polish fails, since it would replace the
+    edit (but not for a change in the actions block, which it carries over as it is by then);
+  - keeps the steps that didn't finish in `failed:` (front matter), also those never run because an
+    earlier one failed, until they succeed. Only `tags` and `actions` may fail without stopping it;
+  - runs `llm.check` first and reads the file after it: nothing slow between the consent check and the
+    sending. `before_send` is called last of all, before every step; if it raises, nothing more is sent;
+  - returns a `Result`; it never raises for a failed step. A callback that raises is ignored.
+- **Recording** (`engine.py`): one thread loads, uses and closes the model. The mic callback only
+  enqueues. Every line is on disk before its event is sent. A callback that raises is ignored, and
+  must not be able to block for long. A `Problem` event alone doesn't end the recording; the state
+  `failed` does, with everything kept. A sentence Whisper fails on twice becomes a gap line, its sound
+  is kept in memory (`MAX_KEPT_S`, never on disk) for `_retry_missed`, and only `MAX_FAILED_IN_ROW` of
+  them end it (`engine.missing` counts what is left). A mic that is gone or silent (counted in empty
+  reads, not by the clock: Ctrl+Z) is opened again for ~10 s (`_reopen_mic`, `MicStream.again`: same
+  device only). A full disk doesn't end it; `SessionWriter.unsaved` is written with the next line. `done`/`failed`
+  is sent last, when the file is complete and the lock is free.
+- **Gap lines**: `[t] (not transcribed, N s)` and `[t] (no sound from the microphone, N s)`
+  (`writer.gap_line`). Not speech: `drop_gaps` before tags, "is there any text" (`has_speech`) and
+  Whisper's context. `keep_gaps` puts back those a polish dropped.
+- **The file may be edited while recording**: `finalize` then keeps the front matter and body as they
+  are, and adds only `duration` and unsaved lines. A sensitive mark never gets lost there.
+- **Ending signals** (`cli._saves_when_ended`): SIGTERM and SIGHUP stop and save the recording, or cancel
+  the LLM step; no further step starts (`_exit_if_ended`, exit code 128 + signal). `cli._CtrlCWatch`:
+  the third Ctrl+C while saving ends the program, from a thread, since Whisper may hang in C.
+- **One recording per computer**: `flock` on `<config_dir>/recording.lock` (`AlreadyRecording`),
+  released by the system after a crash. Where files can't be locked it holds within the process.
+- **Cancelling**: a `threading.Event` stops the whole run, also before the first token
+  (`llm._pump` reads in a thread; the Ollama socket is shut down, a CLI's process group is ended and
+  reaped). Ctrl+C stops the step it hits.
+- **Model output is untrusted**: `llm.chat` strips control characters (`writer.strip_control`),
+  `writer.safe_markdown` breaks up our own markers in `write_final`/`insert_summary`, and `llm._Limits`
+  bounds size and time for every backend. An answer that was cut off is an error, never saved.
+- **LLM errors** are one line of at most ~300 characters (`llm.short_reason`), and never hold a URL's
+  password (`_shown`, `_http_reason`), a CLI's stdout (`_known_problem`) or text of the session.
+- **Locks** (`locks.file_lock`): `run` = one LLM run per file, `write` = read, change, write back.
+  Take `write` around any change to a session file. Lock files are in `<config_dir>/locks`, never
+  beside the notes.
 - **Kept original**: `<name>.raw.md` beside the session (`writer.raw_path`/`read_raw`/`keep_raw`):
   the raw lines, no front matter, no typed notes. Written (and fsynced) before the polished file
   and never overwritten, unless it is empty. `polish` starts from it (`writer.polish_source`, which
@@ -134,13 +189,25 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   accepts the older `voice2text:summary` markers from before the rename.
   `parse_document` strips that block so it is never fed back to the LLM as transcript;
   `insert_summary` replaces it in place; `polish` carries it over via `extract_summary`.
-- **Typed notes**: `n` while recording opens an editor (`Recorder.handle_keys`, keys from
-  `keys.KeyReader`, which uses cbreak so Ctrl+C still raises). `SessionWriter.append_note` writes
+- **Actions block** (`actions.py`): between `<!-- mic2md:actions -->` markers after the summary block, a
+  task list with `(owner: X?; due: YYYY-MM-DD; at: HH:MM:SS)`; `?` = not confirmed by the user. It is
+  the only store: Obsidian and `PATCH /api/sessions/{id}/actions/{n}` edit the same lines. The comment
+  `mic2md:suggested` holds hashes of what the LLM wrote. A line that still matches is the LLM's and
+  `merge()` may replace it; any other line is the user's and is never changed, dropped or doubled, and
+  what the user edited or removed isn't suggested again. `writer.find_actions` also finds a block that
+  has lost a marker. `parse_document` strips it, so it never reaches a model. Text from outside goes
+  through `clean_text`/`clean_owner`. The model gives deadlines as they were said; only
+  `deadlines.resolve` makes dates. A summary of a session that has been through this step
+  (`actions_model:`) gets a prompt without decisions and actions (`llm.summary_prompt`).
+- **Typed notes**: `n` while recording opens an editor (`RecordingScreen.handle_keys`, keys from
+  `keys.KeyReader`, which uses cbreak so Ctrl+C still works) and saves with
+  `RecordingEngine.add_note` (any thread). `SessionWriter.append_note` writes
   `[HH:MM:SS] NOTE: text` to disk immediately but keeps notes out of `lines`/`raw_text`, so
   polish and tags never see them. `write_final(notes=)` puts them between
   `<!-- mic2md:notes -->` markers as `## Notes` at the end. `parse_document` strips both forms;
   `extract_notes` reads either; `polish` carries them over; `summarize` sends them as `<notes>`
-  (`llm.notes_block`). A note still open at Ctrl+C is saved in `finish()`.
+  (`llm.notes_block`). A note still open at Ctrl+C is saved when the
+  state becomes `finishing`.
 - **Tags**: `tags: [a, b-c]` (one-line YAML flow list, so the front matter stays flat and
   Obsidian reads it). Written by `writer.format_tags`, read by `writer.parse_tags`. Produced by
   a separate quiet LLM call (`llm.extract_tags`, `TAGS_PROMPT`) after polish, in `polish`,
@@ -166,15 +233,16 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   everything under `/api` needs the key. Raise `errors.ApiError(status, code, message)`; never put
   request input or paths in a message. Turn an id into a path only with `index.find_session`.
   HTML comes only from `server.markdown.render`. List items of sensitive sessions have no title,
-  tags or participants. Every `StreamingResponse` goes through `app.state.lifecycle.stream(...)`, or
+  tags or participants, and their actions and decisions no text or owner. Every `StreamingResponse` goes through `app.state.lifecycle.stream(...)`, or
   Ctrl+C hangs; work before stopping goes in `lifecycle.on_stop(...)`. Never send the key to a
   server that hasn't proved that it knows it (`running.login_code`). FastAPI's docs pages (CDN), telemetry and uvicorn's access log stay off. A new part of the
   API is a module with `create_router(...)`, included in `create_app`.
-- **Cloud consent**: every command that calls the LLM must first ask `cli._may_send`. For a
-  sensitive session whose text would leave the computer (`llm.leaves_machine`: claude, copilot,
+- **Cloud consent**: `pipeline.check_consent` decides, inside `process_session`; the commands
+  ask `cli._may_send` first, so that you can say yes. For a sensitive session whose text would leave the computer (`llm.leaves_machine`: claude, copilot,
   Ollama on another host or an Ollama `*cloud` model; else `llm.is_remote_model` asks the server
   whether it passes the model on, and no answer means nothing is sent) it needs `--allow-cloud` or a yes in the
-  terminal, for that run only. Otherwise there is no LLM pass and the text stays as it is.
+  terminal, for that run only (`_may_send` returns True only then; a local model is no consent).
+  Otherwise there is no LLM pass and the text stays as it is.
   Recording asks before it starts; `tag --all` skips such sessions without asking.
 - **Session id** = file name without `.md`. `index.find_session` is the only lookup by id; it
   accepts nothing but names in the session format, only files under `transcripts/`, and no id that
@@ -202,15 +270,15 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   gets participants + terms via `llm.terms_rule` (polish and summarize).
 - **pywhispercpp keeps params between calls** (`Model.transcribe(**params)` sets them on a
   shared struct). Set every param a call relies on each time, e.g. `initial_prompt=""`.
-- **Timestamps**: `Segmenter.last_start_s` (sample count incl. preroll) → `Recorder.commit(audio,
+- **Timestamps**: `Segmenter.last_start_s` (sample count incl. preroll) → `RecordingEngine._commit(audio,
   start)` → `SessionWriter.append(text, at=)` writes `[HH:MM:SS] text`. Only the file gets the
   prefix; the terminal line and Whisper's prompt stay plain. `SYSTEM_PROMPT` turns them into
   `## Heading (HH:MM:SS)`; `llm.drop_title_time` removes the one models put on the `# ` title.
 - **Uncertain words**: after a non-partial decode, `Transcriber._text_tokens` reads token bytes +
   probabilities from `model._ctx` (ids ≥ `whisper_token_eot` are special, skipped);
   `uncertain_words` groups them into words (min p of word-bearing tokens, < `UNCERTAIN_P` 0.4)
-  → `Transcriber.last_uncertain`. `Recorder.commit` underlines them (`ui.highlight_uncertain`)
-  and writes `word(?)` (`mark_uncertain`); `SYSTEM_PROMPT` tells the LLM to fix and drop it.
+  → `Transcriber.last_uncertain`. `RecordingEngine._commit` writes `word(?)`
+  (`mark_uncertain`) and the terminal underlines them (`ui.highlight_uncertain`); `SYSTEM_PROMPT` tells the LLM to fix and drop it.
 - **Exporting**: Word files are built from `markdown.parse` tokens. External relationships are only
   added in `docx_export._Writer._link`, after `safe_url`. An answer that needs another content security
   policy sets `request.scope[auth.OWN_CSP]`. `Document.outer_title` is the title for file names and
@@ -249,13 +317,24 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   No `--model` unless `--llm` is given, so Copilot picks its default.
 - **Ollama calls** set `think: false`, so reasoning models like qwen3.5 answer directly.
   `strip_wrapping` still removes `<think>` blocks and code fences as a fallback.
+- **Long texts are never cut off** (`llm.Calls`). Every step estimates its tokens
+  (`longtext.estimate_tokens`, rather too many; checked against Qwen's tokenizers) and splits a text
+  that doesn't fit: polish in parts with some preceding text in `<before>`, joined by
+  `longtext.join`; summary from detailed notes of each part (`DIGEST_PROMPT`); tags per part,
+  combined. A text that fits gets the same prompt as ever. Ollama gets `num_ctx` 16,384, or 32,768
+  if the text needs it, the model has it (`/api/show`) and the computer has ~24 GB of memory. It drops
+  what doesn't fit without a word, so we send `truncate: false, shift: false`, and check the token
+  counts of its last message for versions that don't know those. `TooLong` makes the step start again
+  with shorter parts, at most twice. One failed part fails the step. `before_part` asks for consent
+  again before each further part. A new step must go through `Calls` too.
 - **Fullscreen view** (default; `--no-fullscreen`, or stderr not a TTY, gives the inline
   status line): `cli.Screen` (KeyReader + `Live(screen=True)`) on the alternate screen.
   `_record` puts it on the caller's `ExitStack`, so it stays up from recording through
-  `finish()`, polish, tags and, in `summarize` without FILE, the summary. While it is up
+  the last words, polish, tags and, in `summarize` without FILE, the summary. While it is up
   (module global `cli._screen`) nothing may print: use `_say` (logged in the sidebar and
-  replayed after close) or `_later` (replay only); `_stream_llm` hands off to
-  `Screen.run_llm`, which streams into `LiveView.output` and adds an `LlmProgress` step.
+  replayed after close) or `_later` (replay only); `StepPrinter` hands off to
+  `Screen.start_step`/`step_text`/`end_step`, which stream into `LiveView.output` and add an
+  `LlmProgress` step.
   `LiveView.stop()` freezes the clock when recording ends. `--transcript` prints
   `view.lines` after it closes.
   `ui.BottomAligned` renders the tail of the transcript that fits the panel height.
@@ -280,7 +359,7 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
 - Without a `detector`, the Segmenter calibrates the noise floor from the first 500 ms. Tests
   must feed quiet frames first, or pass `threshold=` or `detector=`.
 - Silero is stateful: each `SileroDetector` must see the audio once and in order. `--vad`
-  defaults to silero; `cli._detector` falls back to the energy threshold (with a warning) if
+  defaults to silero; `RecordingEngine._segmenter` falls back to the energy threshold (with a warning) if
   it can't load, and `--threshold` implies energy.
 - pywhispercpp 1.5.1's own `whisper_vad_*` bindings are broken ("Unregistered type:
   whisper_vad_context_wrapper"), which is why Silero comes from pysilero-vad.
@@ -292,7 +371,7 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   ignored. Restore it first, e.g. `perl -e '$SIG{INT}="DEFAULT"; exec @ARGV' mic2md …`.
 - Manual end-to-end test without talking: generate speech with
   `say -o x.aiff "…"; sox x.aiff -r 16000 -c 1 -b 16 x.wav` and feed the frames to
-  `Recorder.process` through a fake mic queue.
+  a `RecordingEngine` through a fake `mic_factory`.
 - **Debugging resource usage of a running session**: find the pid with
   `ps aux | grep -E "mic2md|ollama"`, then `ps -o pid,%cpu,%mem,rss,vsz,etime,command -p <pid>`
   for CPU/RSS (VSZ is inflated by Metal's address-space reservation — ignore it). Ollama
@@ -301,4 +380,4 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   needs a real TTY for the password; without one, read
   `ioreg -l | grep PerformanceStatistics` for `Device Utilization %` and in-use GPU memory
   instead — no sudo required. High (~80-90%) GPU utilization while dictating is expected:
-  `maybe_partial()` re-runs the Metal encoder every ≥0.3 s during speech.
+  `_maybe_partial()` re-runs the Metal encoder every ≥0.3 s during speech.

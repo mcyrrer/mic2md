@@ -6,7 +6,7 @@ import re
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 from mic2md import REPO_URL
@@ -50,6 +50,14 @@ def _started(meta: dict[str, str], path: Path) -> datetime:
         return datetime.fromisoformat(meta["date"])
     except (KeyError, ValueError):
         return datetime.strptime(_SESSION_NAME.match(path.name).group(1), "%Y-%m-%dT%H-%M-%S")
+
+
+def session_date(meta: dict[str, str], path: Path) -> date | None:
+    """The day of the session, where it was recorded."""
+    try:
+        return _started(meta, path).date()
+    except (AttributeError, ValueError):  # neither the front matter nor the name has one
+        return None
 
 
 def _needs_tags(meta: dict[str, str]) -> bool:

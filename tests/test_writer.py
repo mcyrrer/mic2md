@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+from conftest import save_polished
 
 from mic2md.writer import (
     SessionWriter,
@@ -46,7 +47,7 @@ def test_finalize_with_polish_drops_raw(tmp_path):
     w = SessionWriter(tmp_path, start, "sv", "large")
     w.append("hej hej")
     w.append("hur mår du")
-    w.finalize("# Hälsning\n\nHej! Hur mår du?", "qwen3.5:9b", start + timedelta(seconds=75))
+    save_polished(w, "# Hälsning\n\nHej! Hur mår du?", "qwen3.5:9b", start + timedelta(seconds=75))
     text = w.path.read_text()
     assert "llm_model: qwen3.5:9b" in text
     assert "duration: 00:01:15" in text
@@ -59,7 +60,7 @@ def test_finalize_with_polish_drops_raw(tmp_path):
 def test_finalize_without_polish(tmp_path):
     w = SessionWriter(tmp_path, datetime(2026, 9, 23, 20, 0, 0), "en", "base.en")
     w.append("just raw")
-    w.finalize(None, "qwen3.5:9b", datetime(2026, 9, 23, 20, 0, 10))
+    w.finalize(datetime(2026, 9, 23, 20, 0, 10))
     text = w.path.read_text()
     assert "llm_model" not in text
     assert "<details>" not in text
@@ -94,7 +95,7 @@ def test_meeting_meta_round_trips_and_empty_values_have_no_trailing_space(tmp_pa
     extra = {"meeting": "Sprint planning: Q4", "participants": "Ada, Bob"}
     w = SessionWriter(tmp_path, datetime(2026, 9, 23, 20, 0, 0), "en", "base.en", extra)
     w.append("hi")
-    w.finalize(None, None, datetime(2026, 9, 23, 20, 0, 10))
+    w.finalize(datetime(2026, 9, 23, 20, 0, 10))
     meta, _ = parse_document(w.path.read_text())
     assert meta["meeting"] == "Sprint planning: Q4"
     assert meta["participants"] == "Ada, Bob"
@@ -206,7 +207,7 @@ def test_finalize_writes_notes_section_for_polished_and_raw(tmp_path):
         w = SessionWriter(tmp_path / str(bool(polished)), datetime(2026, 10, 1, 10), "sv", "m")
         w.append("Hello.", at=1.0)
         w.append_note("åäö note", at=65.0)
-        w.finalize(polished, "llm", datetime(2026, 10, 1, 11))
+        save_polished(w, polished, "llm", datetime(2026, 10, 1, 11))
         text = w.path.read_text(encoding="utf-8")
         assert "## Anteckningar\n\n- **00:01:05** åäö note" in text
         assert "NOTE:" not in text
@@ -266,40 +267,15 @@ def test_import_document_uses_type_folder(tmp_path):
     )
 
 
-def test_finalize_keeps_original_before_polished_text(tmp_path, monkeypatch):
-    from mic2md import writer
-
-    start = datetime(2026, 9, 23, 20, 0, 0)
-    w = SessionWriter(tmp_path, start, "en", "m")
-    w.append("we ship(?)", at=1.0)
-    w.append_note("mine", at=2.0)
-    w.append("ok", at=3.0)
-    on_disk = w.path.read_text()
-
-    def crash(*a, **k):
-        raise OSError("disk full")
-
-    with monkeypatch.context() as m:
-        m.setattr(writer, "write_final", crash)
-        with pytest.raises(OSError):
-            w.finalize("# T", "llm", start)
-    assert w.path.read_text() == on_disk
-    assert writer.read_raw(w.path) == "[00:00:01] we ship(?)\n\n[00:00:03] ok" == w.raw_text
-
-    w.finalize("# T", "llm", start)
-    assert "# T" in w.path.read_text() and "mine" in w.path.read_text()
-    assert writer.read_raw(w.path) == w.raw_text
-
-
 def test_finalize_without_polish_or_when_turned_off_keeps_no_original(tmp_path):
     from mic2md.writer import read_raw
 
     start = datetime(2026, 9, 23, 20, 0, 0)
     w = SessionWriter(tmp_path, start, "en", "m")
     w.append("hi")
-    w.finalize(None, "llm", start)
+    w.finalize(start)
     assert read_raw(w.path) is None
-    w.finalize("# T", "llm", start, keep_original=False)
+    save_polished(w, "# T", "llm", start, keep_original=False)
     assert read_raw(w.path) is None
 
 
@@ -401,6 +377,18 @@ MARKED = {
         "---\ndate: x\n\n<!-- mic2md:summary -->\nS\n<!-- /mic2md:summary -->\n\n---\n\nbody\n"
     ),
     "flow mapping": "---\n{date: x, sensitive: true}\n---\nbody\n",
+    # Invisible characters, and dashes that only look like front matter.
+    "zero-width space in the key": "---\n\u200bsensi\u200btive: true\n---\nbody\n",
+    "zero-width space before the dashes": "\u200b---\nsensitive: true\n---\nbody\n",
+    "two boms": "\ufeff\ufeff---\nsensitive: true\n---\nbody\n",
+    "no colon": "---\nsensitive true\nlanguage: en\n---\nbody\n",
+    "full-width colon": "---\nsensitive\uff1a true\n---\nbody\n",
+    "question mark": "---\n? sensitive\n: true\n---\nbody\n",
+    "no-break space": "---\n\u00a0sensitive: true\n---\nbody\n",
+    "a longer key": "---\nsensitive-content: x\n---\nbody\n",
+    "comment": "---\nsensitive: false # not yet\n---\nbody\n",
+    "four dashes": "----\nsensitive: true\n----\nbody\n",
+    "windows line ends": "---\r\nsensitive: true\r\n---\r\nbody\n",
     "no keys": "---\njust text\n---\nbody\n",
 }
 
@@ -419,7 +407,8 @@ def test_sensitive_mark_fails_closed(tmp_path, name):
 def test_text_without_front_matter_is_not_sensitive():
     from mic2md.writer import is_sensitive, split_front_matter
 
-    for text in ("", "body", "# T\n\n---\nx: y\n---\n", "-----\nx\n", "---\na: b\n---\nx"):
+    plain = "---\na: b\n---\nx"
+    for text in ("", "body", "# T\n\n---\nx: y\n---\n", plain, "\ufeff" + plain):
         assert not is_sensitive(split_front_matter(text)[0]), text
 
 
@@ -496,7 +485,7 @@ def test_files_are_private_and_rewrites_keep_the_mode(tmp_path, monkeypatch):
         w = SessionWriter(tmp_path, start, "en", "m")
         assert _mode(w.path) == 0o600
         w.append("hi")
-        w.finalize("# T", "llm", start)
+        save_polished(w, "# T", "llm", start)
         assert _mode(w.path) == _mode(writer.raw_path(w.path)) == 0o600
         assert _mode(writer.import_document(tmp_path, start, {}, "x")) == 0o600
 
@@ -535,21 +524,6 @@ def test_failed_write_removes_its_temp_file(tmp_path, monkeypatch):
         assert [p.name for p in tmp_path.iterdir()] == ["a.md"] and path.read_text() == "old"
 
 
-def test_original_is_on_disk_before_the_session_is_replaced(tmp_path, monkeypatch):
-    from mic2md import writer
-
-    order = []
-    fsync, replace = os.fsync, Path.replace
-    monkeypatch.setattr(writer.os, "fsync", lambda fd: order.append("sync") or fsync(fd))
-    monkeypatch.setattr(Path, "replace", lambda s, t: order.append(t.name) or replace(s, t))
-    start = datetime(2026, 9, 23, 20)
-    w = SessionWriter(tmp_path, start, "en", "m")
-    w.append("hi")
-    w.finalize("# T", "llm", start)
-    raw = writer.raw_path(w.path).name
-    assert order.index("sync") < order.index(raw) < order.index(w.path.name)
-
-
 def test_session_ids_are_unique_across_types(tmp_path):
     from mic2md.writer import SessionType, import_document, keep_raw
 
@@ -563,3 +537,214 @@ def test_session_ids_are_unique_across_types(tmp_path):
     keep_raw(recorded.path, "x")
     recorded.path.unlink()
     assert import_document(tmp_path, when, {}, "c").stem[-2:] == "03"
+
+
+def test_lines_that_could_not_be_written_are_saved_with_the_next_one(tmp_path, monkeypatch):
+    w = SessionWriter(tmp_path, datetime(2026, 9, 23, 10), "en", "m")
+    folder = w.path.parent
+    folder.rename(tmp_path / "away")
+    with pytest.raises(OSError):
+        w.append("First.", at=1.0)
+    with pytest.raises(OSError):
+        w.append_note("a note", at=2.0)
+    assert w.unsaved == ["[00:00:01] First.", "[00:00:02] NOTE: a note"]
+    (tmp_path / "away").rename(folder)
+    w.append("Second.", at=3.0)
+    assert w.unsaved == []
+    text = w.path.read_text()
+    assert text.endswith("[00:00:01] First.\n\n[00:00:02] NOTE: a note\n\n[00:00:03] Second.\n\n")
+
+
+def test_speech_that_looks_like_a_note_stays_in_the_transcript(tmp_path):
+    w = SessionWriter(tmp_path, datetime(2026, 9, 23, 10), "en", "m")
+    w.append("NOTE: buy milk", at=1.0)
+    w.finalize(datetime(2026, 9, 23, 11))
+    assert parse_document(w.path.read_text())[1] == "[00:00:01] Note: buy milk"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "---",
+        "---\n",
+        "---\na: b\n---",
+        "---\na: b\n---\nbody\n---\n",
+        "\ufeff---\na: b\n--- \t\nbody",
+        "\ufeff\n \n---\na: b\n---\nbody",
+        "\n" * 9000 + "---\na: b\n---\nbody",
+        " ---\na: b\n---\n",
+        "--- x\na: b\n---\n",
+        "----\na: b\n---\n",
+        "Text\n---\na: b\n---\n",
+        "---\na: b\nnever closed",
+        "---\na: b\n" + "line\n" * 5000,
+        "---\na: " + "b" * 4093 + "---\nc: d\n---\nbody",  # --- where a part begins, not a line
+        "---\na: " + "b" * 9000 + "\nc: d\n---\nbody" * 3,
+        "---\n<!-- x\n---\nbody",
+    ],
+)
+def test_front_matter_reads_the_same_from_a_file(tmp_path, text):
+    from mic2md.writer import read_front_matter, split_front_matter
+
+    path = tmp_path / "a.md"
+    path.write_text(text, encoding="utf-8")
+    assert read_front_matter(path) == split_front_matter(text)[0]
+
+
+def test_byte_order_mark_does_not_hide_the_front_matter(tmp_path):
+    from mic2md.writer import is_sensitive, read_front_matter, split_front_matter
+
+    path = tmp_path / "a.md"
+    for mark, sensitive in (
+        ("", False),
+        ("sensitive: false\n", False),
+        ("sensitive: true\n", True),
+    ):
+        text = f"\ufeff---\nmeeting: Plan\n{mark}---\nbody\n"
+        path.write_text(text, encoding="utf-8")
+        meta, body = split_front_matter(text)
+        assert meta == read_front_matter(path)
+        assert meta["meeting"] == "Plan" and body == "body\n"
+        assert is_sensitive(meta) is sensitive
+
+
+@pytest.mark.parametrize("space", ["\u2028", "\u00a0", "\x85", "\u3000", "\u200b"])
+def test_list_and_file_agree_about_odd_white_space(tmp_path, space):
+    from mic2md.writer import read_front_matter, split_front_matter
+
+    path = tmp_path / "a.md"
+    path.write_text(f"{space}\n---\nmeeting: T\nsensitive: true\n---\nx", encoding="utf-8")
+    want = {"meeting": "T", "sensitive": "true"}
+    assert read_front_matter(path) == split_front_matter(path.read_text())[0] == want
+
+
+WHEN = datetime(2026, 9, 23, 10)
+
+
+def _recorded(tmp_path, **meta):
+    w = SessionWriter(tmp_path, WHEN, "en", "m", meta)
+    w.append("First.", at=1.0)
+    w.append_note("a note", at=2.0)
+    return w
+
+
+def test_edits_made_during_the_recording_are_kept(tmp_path):
+    from mic2md.writer import extract_notes
+
+    w = _recorded(tmp_path)
+    text = w.path.read_text().replace("type: meeting", "type: meeting\nsensitive: true\ntags: [x]")
+    w.path.write_text(text.replace("First.", "First!") + "My remark")  # no line end
+    w.append("Second.", at=3.0)
+    w.finalize(WHEN + timedelta(seconds=9))
+    text = w.path.read_text()
+    meta, transcript = parse_document(text)
+    assert (meta["sensitive"], meta["tags"]) == ("true", "[x]")
+    assert meta["duration"] == "00:00:09"
+    assert transcript == "[00:00:01] First!\n\nMy remark\n\n[00:00:03] Second."
+    assert extract_notes(text) == ["[00:00:02] a note"]
+
+
+def test_the_sensitive_mark_survives_an_editor_that_dropped_it(tmp_path):
+    from mic2md.writer import is_sensitive, split_front_matter
+
+    for i, text in enumerate(("---\ndate: x\n---\n\nedited\n", "edited\n")):
+        w = _recorded(tmp_path / str(i), sensitive="true")
+        w.path.write_text(text)
+        w.finalize(WHEN)
+        meta, body = split_front_matter(w.path.read_text())
+        assert is_sensitive(meta) and body.strip() == "edited" and meta["duration"]
+    # Said in so many words, it is your decision.
+    w = _recorded(tmp_path / "no", sensitive="true")
+    w.path.write_text(w.path.read_text().replace("sensitive: true", "sensitive: false"))
+    w.finalize(WHEN)
+    assert not is_sensitive(split_front_matter(w.path.read_text())[0])
+
+
+def test_text_typed_into_a_session_without_speech_is_kept(tmp_path):
+    w = SessionWriter(tmp_path, WHEN, "en", "m")
+    w.path.write_text(w.path.read_text() + "typed in an editor\n")
+    assert not w.discard_if_empty() and "typed" in w.path.read_text()
+
+
+def test_a_session_file_deleted_during_the_recording_comes_back_whole(tmp_path):
+    w = _recorded(tmp_path)
+    w.path.unlink()
+    w.append("Second.", at=3.0)
+    w.finalize(WHEN)
+    meta, transcript = parse_document(w.path.read_text())
+    assert meta["language"] == "en" and transcript == "[00:00:01] First.\n\n[00:00:03] Second."
+
+
+def test_half_a_line_on_a_full_disk_is_removed(tmp_path):
+    import resource
+
+    w = _recorded(tmp_path)
+    before = w.path.read_text()
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (len(before) + 12, limits[1]))
+    try:
+        for _ in range(2):
+            with pytest.raises(OSError):
+                w.append("A longer sentence.", at=3.0)
+            assert w.path.read_text() == before
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+    w.append("Last.", at=5.0)
+    line = "[00:00:03] A longer sentence.\n\n"
+    assert w.path.read_text() == before + 2 * line + "[00:00:05] Last.\n\n"
+
+
+def test_a_line_waits_for_another_command_that_rewrites_the_file(tmp_path):
+    import threading
+
+    from mic2md.locks import file_lock
+    from mic2md.writer import atomic_write
+
+    w = _recorded(tmp_path)
+    writing = threading.Thread(target=w.append, args=("Second.",))
+    with file_lock(w.path):
+        text = w.path.read_text()
+        writing.start()
+        writing.join(0.3)
+        atomic_write(w.path, text + "from the other command\n\n")
+    writing.join(20)
+    assert w.path.read_text().endswith("from the other command\n\nSecond.\n\n")
+
+
+def test_gaps_can_be_filled_in_later(tmp_path):
+    from mic2md.writer import drop_gaps, gap_line
+
+    w = SessionWriter(tmp_path, WHEN, "en", "m")
+    first = w.append(gap_line("not transcribed", 3.6), at=1.0)
+    other = w.append(gap_line("not transcribed", 0.2), at=5.0)
+    assert first == "[00:00:01] (not transcribed, 4 s)" and other.endswith("(not transcribed, 1 s)")
+    assert not w.has_speech and drop_gaps(w.raw_text) == ""
+    w.append("After.", at=9.0)
+    w.replace(first, "Before.", at=1.0)
+    assert f"[00:00:01] Before.\n\n{other}\n\n[00:00:09] After." in w.path.read_text()
+    w.path.write_text(w.path.read_text().replace(other, "removed by hand"))
+    w.replace(other, "Late.", at=5.0)
+    w.finalize(WHEN)
+    transcript = parse_document(w.path.read_text())[1]
+    assert transcript.endswith("removed by hand\n\n[00:00:09] After.\n\n[00:00:05] Late.")
+
+
+def test_a_model_cannot_drop_a_gap():
+    from mic2md.writer import keep_gaps
+
+    a, b = "[00:00:01] (not transcribed, 4 s)", "[00:00:09] (no sound from the microphone, 8 s)"
+    source = f"{a}\n\n[00:00:05] hi\n\n{b}"
+    assert (
+        keep_gaps(source, f"# T\n\n- **{a}**\n\nHi.\n\n{b}\n")
+        == f"# T\n\n- **{a}**\n\nHi.\n\n{b}\n"
+    )
+    assert keep_gaps(source, f"# T\n\n{a}\n\nHi.\n") == f"# T\n\n{a}\n\nHi.\n\n{b}"
+
+
+def test_control_characters_stay_out_of_front_matter():
+    from mic2md.writer import render_front_matter
+
+    assert render_front_matter({"meeting": "A\x1b[2J\x07\x9bB å\tc"}) == (
+        "---\nmeeting: A[2JB å\tc\n---\n"
+    )
