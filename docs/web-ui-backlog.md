@@ -242,11 +242,15 @@ print view for PDF and copying to the clipboard remain.
 
 ### 17. Glossary, templates and settings (M)
 
-- [ ] Edit `glossary.txt` and a summary template per session type. Built-in ones can be restored.
-- [ ] Settings file for language, model, mic, LLM and privacy. Order: flag, environment variable,
-  settings file, default.
-- [ ] Status for Ollama, models and microphone, with what to do when something is missing.
-- [ ] Create a new API key.
+- [ ] Edit `glossary.txt` and a summary template per session type. Built-in ones can be restored. (The API
+  is done.)
+- [x] Settings file for language, model, mic, LLM and privacy. Order: flag, environment variable,
+  settings file, default. Also `mic2md settings`.
+- [ ] Status for Ollama, models and microphone, with what to do when something is missing. (The API
+  is done.)
+- [ ] Create a new API key. (The API is done.)
+- [ ] The settings page.
+- [ ] Recordings and jobs from the web (item 8) use `LiveSettings`, not values copied at the start.
 
 **Done when:** the CLI and the UI use the same settings.
 

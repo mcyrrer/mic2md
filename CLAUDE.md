@@ -58,12 +58,18 @@ src/mic2md/
   search.py       SearchIndex: SQLite FTS5 over all sessions, for `GET /api/search`
   yaml_values.py  read_values(): front matter by other programs, for imports
   content.py      decode() and original_text(): tolerant reading, shared by server and search
-  settings.py     config_dir() (`MIC2MD_CONFIG_DIR`, else XDG, else ~/.config/mic2md) and api_key()
+  settings.py     config_dir() (`MIC2MD_CONFIG_DIR`, else XDG, else ~/.config/mic2md), api_key(),
+                  rotate_key()
+  preferences.py  settings.json: SETTINGS (every key, its default and check), load(), change()
+  templates.py    Your own summary instructions per session type, in <config_dir>/templates
   server/         `mic2md web` (alias `w`): FastAPI on 127.0.0.1, see docs/api.md
     app.py        create_app(output_dir, port=, deps=), Deps, LlmStatus, bind(), make_server()
     auth.py       AccessMiddleware (Host, Origin, key or cookie, headers), Auth, /login
     lifecycle.py  Lifecycle: hooks and streams when the server stops; Server (uvicorn subclass)
     running.py    login_code(): sign in at a server that already runs on the port
+    preferences.py  LiveSettings (what applies now) and /api/settings
+    texts.py      /api/glossary and /api/templates
+    readiness.py  `problems` in the status: what is missing, as codes
     sessions.py   SessionStore (list with cache, one session) and its router
     search.py     GET /api/search
     limits.py     BodyLimitMiddleware: 1 MB per request body, 2 MB for an import
@@ -240,6 +246,23 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   Ctrl+C hangs; work before stopping goes in `lifecycle.on_stop(...)`. Never send the key to a
   server that hasn't proved that it knows it (`running.login_code`). FastAPI's docs pages (CDN), telemetry and uvicorn's access log stay off. A new part of the
   API is a module with `create_router(...)`, included in `create_app`.
+- **Saved settings** (`preferences.py`): flag, variable, `settings.json`, default. `cli.SettingsGroup` gives
+  the file to Click as `default_map`, for each command only the options that have an envvar, so
+  `polish --lang` never gets a default that overrides the file's language. Values that depend on another
+  one are looked up afterwards: `Saved.whisper_models()` per language and `Saved.llm_model(backend)`, so
+  `-b ollama` never gets the name of a Claude model. Don't call `llm.default_model` in a command. Reading never
+  raises, writes or creates the folder; `change()` refuses to replace a damaged file. A new setting is a
+  `Setting` in `_ALL`, a field in `schemas.SettingsChange` and a line in `tests/test_preferences.py`
+  `MATRIX`; `api=False` for anything that names a file, folder or program.
+- **Settings in the server**: always through `deps.llm_config()` / `LiveSettings.value(...)`, at the moment they are
+  used; never copy them at the start. Work that sends text takes one `LlmConfig`, compares it with what
+  the user was shown and sends nothing if they differ. Show an Ollama address only with `llm.shown_url` or
+  `preferences.shown_url`.
+- **A new API key**: `Auth.rotate` sets `revoked`, which ends every `lifecycle.stream(...)` of a request
+  that came with the old key or cookie (`lifecycle.REVOKED`).
+- **Summary templates**: `llm.summary_template(type)` is the part you can replace, `llm.summary_prompt(...,
+  template=)` puts yours between the fixed first lines and rules. Decisions and actions are never in it. Without
+  a template the prompt is exactly the built-in one.
 - **Cloud consent**: `pipeline.check_consent` decides, inside `process_session`; the commands
   ask `cli._may_send` first, so that you can say yes. For a sensitive session whose text would leave the computer (`llm.leaves_machine`: claude, copilot,
   Ollama on another host or an Ollama `*cloud` model; else `llm.is_remote_model` asks the server

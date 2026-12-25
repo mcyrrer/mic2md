@@ -217,6 +217,7 @@ Without a command, `mic2md` records, polishes and summarizes. `p` and `s` are sh
 | `tag [FILE...] [--all]` | Add topic tags. Named files are always re-tagged; `--all` picks every session without LLM tags. Your own tags are kept |
 | `reindex` | Rebuild `index.md`, move sessions saved by older versions into `transcripts/meeting/YYYY-MM/` and clear the search index |
 | `web` (`w`) | Serve a web page and an [API](docs/api.md) for your sessions on `127.0.0.1` (`--port/-p`, default 8765). Opens the browser signed in; `--no-open` prints the sign-in link instead. Run it again to sign in once more while it runs. Ctrl+C stops it |
+| `settings` | Show your settings and where each comes from. `settings set NAME VALUE` saves one, `settings unset NAME` goes back to the default |
 | `models` | List Whisper models and which are downloaded |
 
 ### Options
@@ -252,8 +253,40 @@ Without a command, `mic2md` records, polishes and summarizes. `p` and `s` are sh
 | `--list-devices` | | | List microphones and exit |
 | `--version` | | | Show the version and exit |
 
-Put your preferred defaults in your shell profile, for example
-`export MIC2MD_LANG=sv`.
+### Saved settings
+
+```bash
+mic2md settings set language sv
+mic2md settings set llm_model_ollama qwen3.5:27b
+mic2md settings                                  # all of them, and where each comes from
+```
+
+They are saved in `~/.config/mic2md/settings.json` (or in `$XDG_CONFIG_HOME/mic2md/`, or
+`$MIC2MD_CONFIG_DIR`) and used by every command and by `mic2md web`. An option goes before an environment variable, which goes before
+a saved setting. A variable in your shell profile, such as `export MIC2MD_LANG=sv`, therefore still works, but
+can't be changed in the web page.
+
+| Setting | Same as | Values |
+|---|---|---|
+| `language` | `--lang` | `en`, `sv`. For recordings |
+| `type` | `--type` | `meeting`, `thoughts` |
+| `whisper_model_en`, `whisper_model_sv` | `--model-size` | See Models |
+| `device` | `--device` | A name is safer than an ID, which can change |
+| `vad`, `threshold` | `--vad`, `--threshold` | A `threshold` implies `energy`, unless you give `--vad` |
+| `silence_ms`, `beam_size` | the same | 100–10000, 1–20 |
+| `calendar` | `--no-calendar` | `true`, `false` |
+| `backend` | `--backend` | `ollama`, `claude`, `copilot` |
+| `llm_model_ollama`, `llm_model_claude`, `llm_model_copilot` | `--llm` | The model to use with that backend |
+| `ollama_url` | `--ollama-url` | |
+| `keep_raw` | `--keep-raw` | `true`, `false` |
+| `output_dir` | `--output-dir` | A whole path, from `/` or `~` |
+| `ui_language` | | `sv`, `en`: the language of the web page |
+
+### Your own summary
+
+Write which sections you want in `templates/meeting.md` or `templates/thoughts.md` in the same folder. The
+file replaces the built-in sections. Decisions and actions are always listed separately, and the rules
+(the language, nothing invented) stay. Delete the file to get the built-in ones back.
 
 ### Models
 

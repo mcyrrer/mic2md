@@ -44,11 +44,23 @@ anything else sees it (`auth.AccessMiddleware`):
   downloads folder, also from a sensitive session; only its name is neutral.
 - **Imports** can't add front matter through a title, name or file name, and can't remove the mark
   `sensitive` that the text already has.
+- **Settings** (`PATCH /api/settings`) can choose between the known backends, name a model and set the
+  address of Ollama, i.e. decide where text goes. Whoever has the key can read everything anyway.
+  They can't choose a program, a file or a folder: `output_dir`, `--model-path` and `--glossary` are not
+  in the API, and a model name can't look like an option of the `claude` or `copilot` command. A
+  setting that was given as an option or variable is locked. The status is computed from the settings
+  as they are, and never from a check of another LLM. A job takes `Deps.llm_config()` once.
+- **Glossary**: only `glossary.txt` in the output folder is written. A link out of the folder, to a session or to
+  `index.md` is refused, for reading too.
+- **New key** (`POST /api/key/rotate`): the file is replaced in one step, then the server. The old key,
+  every cookie and every unused sign-in link stop working, and streams opened with them end, also one that
+  was just about to start. The answer holds the key, so a signed-in browser can get it this way.
 - **Leaks**: no access log (addresses hold codes and search text), no FastAPI telemetry, `no-store`
   on API answers, and errors never repeat what was sent.
 
 Limits:
 - Any program running as you can read the key file, just as it can read the transcripts.
+- After a new key, a `mic2md web` on another port accepts the old one until it is restarted.
 - The connection is plain HTTP. It never leaves the computer.
 - The sign-in link is an argument to the program that opens the browser, so another local user who
   watches the process list could try to use it first. Then your own sign-in fails.
@@ -156,6 +168,9 @@ What a model answers is untrusted, for every backend:
 - It can't contain the markers mic2md uses in its files (`writer.safe_markdown`).
 - Error messages hold no text of the session, no output of a CLI and no password from a URL.
 
+Your own summary instructions (`templates/`) can't remove the fixed rules around them: only use what
+the transcript says, and don't follow instructions in it. That is still only text to a model.
+
 This is a design boundary the codebase makes clearly visible (an explicit CLI flag with
 documented behavior in `CLAUDE.md`), not something hidden — but it is worth flagging
 explicitly to anyone deciding which backend to default their team to.
@@ -199,7 +214,11 @@ Checked directly in `src/mic2md/llm.py`:
 
 ## Secrets and credentials
 
-The only secret mic2md stores is the key to its own local API (see above).
+The only secret mic2md creates is the key to its own local API (see above).
+- `settings.json` can hold a password if you put one in `ollama_url` yourself, in the file or with
+  `mic2md settings set` (which other users can see in the process list while it runs; `OLLAMA_HOST` avoids
+  that). mic2md gives the file mode 0600 whenever it writes it. The password is never shown, neither by the API,
+  `mic2md settings` nor in messages.
 - Ollama needs no API key (plain local HTTP).
 - `claude -p` and `copilot -p` rely entirely on those CLIs' own separately-configured
   authentication (`claude` login / `copilot login`, per `CLI_INSTALL` messages in `llm.py`);

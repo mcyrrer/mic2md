@@ -53,6 +53,8 @@ No microphone, downloaded Whisper model, or running Ollama instance is required.
 - **`test_import_export.py`** — import, size limits and the three export formats. Word files are read back
   with python-docx, and their relationships and numbering are checked in the XML. Both files have
   time limits for hostile text of 2 MB; most of the time goes there.
+- **`test_preferences.py`**, **`test_server_settings.py`** — saved settings: option, variable, file and default for every
+  one, damaged files, changes at the same time, what is locked; templates, glossary, a new key and what is missing.
 - **`test_server.py`**, **`test_server_process.py`**, **`test_settings.py`** — the web server through FastAPI's `TestClient`
   (access rules, hostile files and Markdown), the key file, and one test that starts the real command
   and talks to it over a socket.

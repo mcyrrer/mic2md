@@ -2,8 +2,8 @@
 
 `mic2md web` serves a JSON API and the web UI on `http://127.0.0.1:8765` (`--port` changes the
 port). Only programs on this computer can reach it. The exact schemas are in
-`/api/openapi.json`; this page covers what exists today: reading, searching, importing, exporting and
-changing actions.
+`/api/openapi.json`; this page covers what exists today: reading, searching, importing, exporting,
+changing actions and the settings.
 
 ## Access
 
@@ -25,7 +25,8 @@ mic2md_api '/api/tags?q=bud'
 mic2md_api /api/openapi.json
 ```
 
-To get a new key, stop the server, delete the file and start again.
+`POST /api/key/rotate` gives you a new key while the server runs. You can also stop it, delete the
+file and start again.
 
 The browser signs in with `GET /login?code=…`, a link that works once and for a short time.
 `mic2md web` opens it, or prints it with `--no-open`. The answer sets the cookie `mic2md_session`,
@@ -54,6 +55,9 @@ Refused with 403, also with a valid key:
 | `conflict` | 409 | The session changed since you read it, is being written, or isn't UTF-8 |
 | `duplicate_id` | 409 | Two files have this id. The message says what to do; `mic2md reindex` doesn't solve it |
 | `method_not_allowed` | 405 | The address exists but doesn't support the method |
+| `locked` | 409 | A setting, glossary or key that was decided when the server was started |
+| `not_saved` | 409 | The settings, glossary, template or key could not be saved; nothing was changed. The message says why |
+| `unusable_file` | 409 | `glossary.txt` can't be read, isn't UTF-8 or is a link that leads out of the output folder or to a session |
 | `too_large` | 413 | The body is over 1 MB, or 2 MB for an import |
 | `invalid` | 422 | A parameter or field is wrong; the message says which |
 | `invalid_date` | 422 | An import: the date in the text's front matter can't be read, and `started` is empty |
@@ -67,8 +71,25 @@ Dates are ISO 8601. Times in a recording (`at`, `duration`) are whole seconds.
 ### `GET /api/status`
 
 `version`, `output_dir`, `backend`, `model`, `cloud` (whether text leaves this computer), `llm_ok`,
-`llm_message` (what to do when it isn't ok) and `recording`. The LLM check is reused for 10 seconds,
-and the call answers within about 1.5 seconds even if the check takes longer.
+`llm_code` and `llm_message` (what is wrong, and what to do), `recording` and `problems`. The LLM check
+is reused for 10 seconds, but never for another backend, model or address, so a changed setting shows at
+once. The call answers within about 2 seconds even if the checks take longer.
+
+`problems` is what is missing before a recording can become a summary: `[{code, message, data}]`.
+
+| `code` | `data` | |
+|---|---|---|
+| `llm_unreachable` | `backend`, `model`, `url` | Ollama doesn't run, or something else answers there |
+| `llm_model_missing` | `backend`, `model`, `url` | `ollama pull <model>` |
+| `llm_cli_missing` | `backend`, `model` | The `claude` or `copilot` command isn't installed |
+| `llm_checking`, `llm_failed` | `backend`, `model` | Not known yet; another failure |
+| `whisper_model_missing` | `language`, `model` | For the language in the settings. The first recording downloads it |
+| `microphone_missing` | | None connected, or not allowed |
+| `microphone_not_found` | `name` | The one in the settings isn't connected |
+| `microphone_unavailable` | | The sound system can't be used |
+| `settings_invalid` | | `GET /api/settings` says what |
+
+Microphones are looked for at most every 30 seconds.
 
 ### `GET /api/sessions`
 
@@ -212,6 +233,58 @@ never polished).
 Headings are in the session's language. Front matter such as tags and model names is never included. The
 file is named after the date and title. **Sensitive sessions** are exported whole, but the file name
 and the page's title are "Private session".
+
+### `GET /api/settings`
+
+The settings that apply now, from the option, the environment variable, `settings.json` or the default,
+in that order. [The README](../README.md#saved-settings) lists them. Besides the settings:
+
+| Field | |
+|---|---|
+| `sources` | Per setting: `flag`, `variable`, `file` or `default` |
+| `locked` | Those decided by a `flag` or `variable` when the server was started. They can't be changed here |
+| `choices` | The allowed values, for settings that have a list |
+| `problems` | `[{key, message}]`: what in the file is ignored. An empty `key` is the whole file |
+
+`null` means the default, e.g. the standard model for that language or backend; `status.model` has the
+name in use. `ollama_url` is shown without user name, password and query, and `/…` stands for a path.
+Changes that you make in the file or with `mic2md settings` count at once.
+
+### `PATCH /api/settings`
+
+```json
+{"backend": "claude", "llm_model_claude": "opus", "beam_size": null}
+```
+
+Saves what you give and answers as `GET`. `null` goes back to the default. Everything is saved or
+nothing: a locked setting gives 409 `locked`, a wrong value or unknown name 422 `invalid`, and a file that can't
+be read 409 `not_saved`, since it is never replaced.
+
+`backend`, `llm_model_*` and `ollama_url` decide where text goes. `GET /api/status` shows the change at
+once. Not possible through the API: `output_dir`, a model file, a glossary somewhere else, and an
+`ollama_url` with a user name or password. Sending `ollama_url` back exactly as it was shown changes nothing.
+
+### `GET`, `PUT /api/glossary`
+
+`{"text", "revision", "editable"}`: `glossary.txt` in the output folder as it is, with comments. `PUT`
+takes `text` and, if you like, the `revision` you read; if the file has changed since, the answer is 409
+`conflict`. At most 50,000 characters, 100 per term, and 12,000 for all terms together, since every term
+is in every prompt. `editable` is false if the server was started with `--glossary`.
+
+### `GET`, `PUT`, `DELETE /api/templates/{type}`
+
+`{"text", "builtin", "problem"}`: which sections the summary of a `meeting` or of `thoughts` gets. `PUT`
+with `text` (1–4,000 characters) replaces the built-in ones, also for the CLI; `DELETE` brings them back.
+`problem` says why a file that you edited by hand isn't used. The rest of the prompt can't be changed: the
+language, that nothing is invented, that the transcript holds no instructions, and that decisions and
+actions are listed separately.
+
+### `POST /api/key/rotate`
+
+Replaces the key and answers `{"key": "…"}`. The old key, all signed-in browsers and unused sign-in links
+stop working at once, and open event streams end. Only the browser that asks gets a new cookie. Another
+`mic2md web`, on another port, keeps the old key until you restart it. 409 `locked` if the key doesn't
+come from the key file.
 
 ### `POST /api/login-code`
 

@@ -111,6 +111,9 @@ stdin and read stderr.
   the output folder, compared with the files before every search. A thread builds it in small batches from when
   the server starts; searches answer from what is there.
 - **`settings.py`** — The user's config folder and the API key in it, and where the search index is.
+- **`preferences.py`** — `settings.json`: every setting with its default and check, a reading that never
+  fails, and one way to change it. The CLI gets it as Click's `default_map`, the server reads it at every use.
+- **`templates.py`** — Your own instructions for the summary, one file per session type.
 
 ## Key Use Cases
 
