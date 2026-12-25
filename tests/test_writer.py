@@ -563,3 +563,26 @@ def test_session_ids_are_unique_across_types(tmp_path):
     keep_raw(recorded.path, "x")
     recorded.path.unlink()
     assert import_document(tmp_path, when, {}, "c").stem[-2:] == "03"
+
+
+def test_lines_that_could_not_be_written_are_saved_with_the_next_one(tmp_path, monkeypatch):
+    w = SessionWriter(tmp_path, datetime(2026, 9, 23, 10), "en", "m")
+    folder = w.path.parent
+    folder.rename(tmp_path / "away")
+    with pytest.raises(OSError):
+        w.append("First.", at=1.0)
+    with pytest.raises(OSError):
+        w.append_note("a note", at=2.0)
+    assert w.unsaved == ["[00:00:01] First.", "[00:00:02] NOTE: a note"]
+    (tmp_path / "away").rename(folder)
+    w.append("Second.", at=3.0)
+    assert w.unsaved == []
+    text = w.path.read_text()
+    assert text.endswith("[00:00:01] First.\n\n[00:00:02] NOTE: a note\n\n[00:00:03] Second.\n\n")
+
+
+def test_speech_that_looks_like_a_note_stays_in_the_transcript(tmp_path):
+    w = SessionWriter(tmp_path, datetime(2026, 9, 23, 10), "en", "m")
+    w.append("NOTE: buy milk", at=1.0)
+    w.finalize(None, None, datetime(2026, 9, 23, 11))
+    assert parse_document(w.path.read_text())[1] == "[00:00:01] Note: buy milk"

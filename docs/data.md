@@ -18,7 +18,7 @@ Markdown file per recording session, plus a derived, fully-regenerated `index.md
 | **Token confidence** | `list[tuple[bytes, float]]` (token bytes, probability) | `Transcriber._text_tokens` | `uncertain_words` → `Transcriber.last_uncertain` |
 | **Session Markdown file** | `<output_dir>/transcripts/<type>/YYYY-MM/<ISO-timestamp>[-slug].md` (`<type>` = `meeting` or `thoughts`, also the `type:` front matter): flat `key: value` front matter, then either raw `[HH:MM:SS] text` lines (mid-recording / no-LLM) or a polished body, plus an optional `<!-- mic2md:summary -->…<!-- /mic2md:summary -->` block | `SessionWriter` (raw), `write_final`/`insert_summary` (final) | `parse_document`, `index.collect`, re-`polish`/`summarize` |
 | **Original transcript** | `<name>.raw.md` beside the session file: the raw `[HH:MM:SS] text` lines with `word(?)` marks; no front matter, no typed notes. Not listed in `index.md`. Off with `--no-keep-raw` | `writer.keep_raw`, just before the first polished rewrite; never overwritten. One that no longer matches an unpolished session is renamed to `<name>.raw.1.md` (`writer.set_aside_raw`) | `writer.polish_source` (re-`polish`), humans |
-| **Front matter** | `dict[str, str]`: `date`, `language`, `whisper_model`, `llm_model`/`summary_model`/`tags_model` (which LLM did each pass), `meeting`, `participants`, `tags`, `user_tags`, `sensitive`, `duration`, `source` (imports) | `SessionWriter.__init__`, `_meeting_meta`, `_import_external` | `render_front_matter`/`split_front_matter`, `index.py` |
+| **Front matter** | `dict[str, str]`: `date`, `language`, `whisper_model`, `llm_model`/`summary_model`/`tags_model` (which LLM did each pass), `meeting`, `participants`, `tags`, `user_tags`, `sensitive`, `duration`, `source` (imports), `failed` (LLM steps that didn't finish, e.g. `polish, tags`; removed when they succeed) | `SessionWriter.__init__`, `_meeting_meta`, `_import_external` | `render_front_matter`/`split_front_matter`, `index.py` |
 | **Tags** | `list[str]`, lowercase-hyphenated, max 8, front matter as one-line YAML flow list `[a, b-c]` | `--tags` (yours, also saved in `user_tags:`) and `llm.extract_tags`, joined by `writer.merge_tags`: yours first, and only the LLM's are replaced by a re-run | `writer.format_tags`/`parse_tags`, `index.tag_counts`/`known_tags`, `index.render` (Tags section) |
 | **Summary block** | Markdown (exec summary, decisions, action-item table, open questions, risks) wrapped in HTML comment markers | `llm.summarize` | `writer.insert_summary`/`extract_summary` |
 | **index.md** | `<output_dir>/index.md`: one table per `YYYY-MM` (date, time, type, title, tags) + a `## Tags` section + footer. Sensitive sessions are listed as "Private session" without tags | `index.render` from `index.collect` (scans front matter) | Humans / Obsidian; `index.tag_counts` counts tags from the same scan, not from this file |
@@ -43,6 +43,13 @@ Markdown file per recording session, plus a derived, fully-regenerated `index.md
   `Path.replace()`, so a crash mid-write can never leave a half-written file live.
   All but `models.download` share `writer.atomic_write`: temp files and new files are 0600, a
   rewrite keeps the file's mode, and a failed write removes its temp file.
+- **Read again before writing back.** An LLM step takes minutes, so the file may have been edited in
+  the meantime. Under `file_lock(path)` the pipeline reads it again: tags and a summary go into the
+  text as it is now, and a polish is given up if anything changed. `SessionWriter` takes the same
+  lock for every line, so a command that rewrites the file during a recording can't drop one.
+- **A line that can't be written is kept** in memory (`SessionWriter.unsaved`) and written together
+  with the next one.
+- **Lock files** are in `<config_dir>/locks` and are deleted when released.
 - **One value, one line.** `writer.render_front_matter` turns line breaks in a value into spaces
   and `<!--` into `<! --`, so a title from the calendar, an option or a pasted text can't add
   front matter keys or document markers.
@@ -114,9 +121,9 @@ flowchart TD
     CtrlC{{"Ctrl+C\n(KeyboardInterrupt)"}} --> Finish["Recorder.finish()\nre-commit pending + flush"]
     Finish --> Append
 
-    RawMd -->|raw_text| Polish["llm.polish()\nOllama / claude -p / copilot -p"]
+    RawMd -->|"pipeline.process_session()"| Polish["llm.polish()\nOllama / claude -p / copilot -p"]
     Vocabulary -.->|terms_rule| Polish
-    Polish -->|polished Markdown| Finalize["SessionWriter.finalize()\n/ writer.write_final()\n.tmp + os.replace atomic rewrite"]
+    Polish -->|polished Markdown| Finalize["writer.write_final()\n.tmp + os.replace atomic rewrite"]
     RawMd -->|raw_text| Tag["llm.extract_tags()"]
     Tag -->|tags list| Finalize
     Finalize -->|first| Original[("session .raw.md\nraw lines, never overwritten")]

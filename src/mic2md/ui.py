@@ -224,6 +224,9 @@ class LlmProgress:
     def end(self, status: str) -> None:
         self.status, self.ended = status, time.monotonic()
 
+    def summary(self) -> str:
+        return f"[dim]Done in {self.elapsed():.0f}s ({self.chars:,} characters).[/]"
+
     def __rich__(self) -> Text:
         elapsed = int(self.elapsed())
         if self.chars == 0:

@@ -104,10 +104,10 @@ between the two writes loses nothing.
 
 Polish, tags and summary live in `cli.py`, mixed with spinners and `typer.Exit`.
 
-- [ ] `pipeline.py` with polish, tag and summarize steps that report events (started, text,
+- [x] `pipeline.py` with polish, tag and summarize steps that report events (started, text,
   done, failed) and return results.
-- [ ] A step can be cancelled without Ctrl+C.
-- [ ] The CLI shows those events. Its output stays the same.
+- [x] A step can be cancelled without Ctrl+C.
+- [x] The CLI shows those events. Its output stays the same.
 
 **Done when:** the whole chain runs in a test with a fake LLM and no console.
 

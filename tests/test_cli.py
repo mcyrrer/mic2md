@@ -18,24 +18,36 @@ def test_line_streamer_prints_whole_lines_and_counts_characters(monkeypatch):
 
     printed = []
     monkeypatch.setattr(cli.console, "print", lambda line, **kw: printed.append(line))
-    progress = cli.LlmProgress("summarizing", "m")
-    stream = cli.LineStreamer(progress)
+    stream = cli.LineStreamer()
     for token in ["## Ti", "tle\n", "\nBo", "dy"]:
         stream(token)
     assert printed == ["## Title", ""]
     stream.flush()
     assert printed == ["## Title", "", "Body"]
-    assert progress.chars == len("## Title\n\nBody")
-    assert "14 characters" in str(progress.__rich__())
 
 
-def _fake_llm(summary: str, tags=("shipping", "release-planning")):
-    """Stand-in for cli._stream_llm: a summary for summaries, a tag list for tagging."""
+def _fake_llm(monkeypatch, text, tags=("shipping", "release-planning")):
+    """Stand-in for the model: ``text`` for polish and summary, ``tags`` for tagging; None fails.
 
-    def fake(task, *args, quiet=False, **kwargs):
-        return list(tags) if task == "tagging" else summary
+    Returns the calls: (step, transcript, the other arguments)."""
+    from mic2md import llm
 
-    return fake
+    calls = []
+
+    def answer(step, value):
+        def fake(transcript, **kwargs):
+            calls.append((step, transcript, kwargs))
+            if value is None:
+                raise llm.LLMError("no answer")
+            return value
+
+        return fake
+
+    monkeypatch.setattr(llm, "check", lambda *a, **k: None)
+    monkeypatch.setattr(llm, "polish", answer("polish", text))
+    monkeypatch.setattr(llm, "summarize", answer("summary", text))
+    monkeypatch.setattr(llm, "extract_tags", answer("tags", tags and list(tags)))
+    return calls
 
 
 def test_summarize_imports_external_file(tmp_path, monkeypatch):
@@ -47,7 +59,7 @@ def test_summarize_imports_external_file(tmp_path, monkeypatch):
     ext.parent.mkdir()
     ext.write_text("---\nmeeting: From file\n---\n\nWe agreed to ship on Friday.\n")
     out = tmp_path / "out"
-    monkeypatch.setattr(cli, "_stream_llm", _fake_llm("## Executive summary\n\nShip Friday."))
+    _fake_llm(monkeypatch, "## Executive summary\n\nShip Friday.")
 
     result = CliRunner().invoke(cli.app, ["summarize", str(ext), "-o", str(out)], input="")
 
@@ -71,7 +83,7 @@ def test_summarize_does_not_import_files_already_in_output_dir(tmp_path, monkeyp
     f = tmp_path / "transcripts" / "2026-09" / "2026-09-23T10-00-00.md"
     f.parent.mkdir(parents=True)
     f.write_text("---\nlanguage: en\n---\n\n# T\n\nBody.\n")
-    monkeypatch.setattr(cli, "_stream_llm", _fake_llm("## S"))
+    _fake_llm(monkeypatch, "## S")
 
     result = CliRunner().invoke(cli.app, ["summarize", str(f), "-o", str(tmp_path)], input="")
 
@@ -89,7 +101,7 @@ def test_polish_imports_external_file(tmp_path, monkeypatch):
     ext.parent.mkdir()
     ext.write_text("---\nmeeting: From file\n---\n\num we ship friday\n")
     out = tmp_path / "out"
-    monkeypatch.setattr(cli, "_stream_llm", _fake_llm("# Shipping\n\nWe ship on Friday."))
+    _fake_llm(monkeypatch, "# Shipping\n\nWe ship on Friday.")
 
     result = CliRunner().invoke(cli.app, ["polish", str(ext), "-o", str(out)], input="")
 
@@ -112,7 +124,7 @@ def test_polish_does_not_import_files_already_in_output_dir(tmp_path, monkeypatc
     f = tmp_path / "transcripts" / "2026-09" / "2026-09-23T10-00-00.md"
     f.parent.mkdir(parents=True)
     f.write_text("---\nlanguage: en\n---\n\n# Transcript 2026-09-23 10:00\n\nbody\n")
-    monkeypatch.setattr(cli, "_stream_llm", _fake_llm("# T\n\nBody."))
+    _fake_llm(monkeypatch, "# T\n\nBody.")
 
     result = CliRunner().invoke(cli.app, ["polish", str(f), "-o", str(tmp_path)], input="")
 
@@ -140,7 +152,7 @@ def test_summarize_without_file_records_polishes_then_summarizes(tmp_path, monke
         return writer, "# Shipping\n\nWe ship on Friday."
 
     monkeypatch.setattr(cli, "_record", fake_record)
-    monkeypatch.setattr(cli, "_stream_llm", _fake_llm("## Executive summary\n\nShip Friday."))
+    _fake_llm(monkeypatch, "## Executive summary\n\nShip Friday.")
     args = ["-m", "small", "--no-calendar", "summarize", "-l", "sv", "-o", str(tmp_path)]
     monkeypatch.delenv("MIC2MD_BEAM_SIZE", raising=False)
 
@@ -176,32 +188,24 @@ def test_short_names_run_polish_and_summarize(tmp_path, monkeypatch):
     f = tmp_path / "transcripts" / "2026-09" / "2026-09-23T10-00-00.md"
     f.parent.mkdir(parents=True)
     f.write_text("---\nlanguage: en\n---\n\n# Transcript 2026-09-23 10:00\n\nbody\n")
-    monkeypatch.setattr(cli, "_stream_llm", _fake_llm("# T\n\nPolished."))
+    _fake_llm(monkeypatch, "# T\n\nPolished.")
     assert CliRunner().invoke(cli.app, ["p", str(f), "-o", str(tmp_path)]).exit_code == 0
     assert "Polished." in f.read_text()
 
-    monkeypatch.setattr(cli, "_stream_llm", _fake_llm("## Summary here"))
+    _fake_llm(monkeypatch, "## Summary here")
     assert CliRunner().invoke(cli.app, ["s", str(f), "-o", str(tmp_path)]).exit_code == 0
     assert "## Summary here" in f.read_text()
 
 
 def _capture_summarize(tmp_path, monkeypatch):
-    """Session file in tmp_path plus a fake LLM pass that records its backend and model."""
+    """Session file in tmp_path plus a fake model that records its backend and name."""
     from mic2md import cli
 
     f = tmp_path / "transcripts" / "2026-09" / "2026-09-23T10-00-00.md"
     f.parent.mkdir(parents=True)
     f.write_text("---\nlanguage: en\n---\n\n# T\n\nBody.\n")
-    seen = {}
-
-    def fake(task, backend, model, url, call, fallback, quiet=False):
-        if task == "tagging":
-            return ["q4-budget"]
-        seen.update(backend=backend, model=model)
-        return "## S"
-
-    monkeypatch.setattr(cli, "_stream_llm", fake)
-    return cli, f, seen
+    calls = _fake_llm(monkeypatch, "## S", ["q4-budget"])
+    return cli, f, lambda: (calls[-2][2]["backend"], calls[-2][2]["model"])
 
 
 def test_options_before_subcommand_are_used(tmp_path, monkeypatch):
@@ -211,7 +215,7 @@ def test_options_before_subcommand_are_used(tmp_path, monkeypatch):
     args = ["--backend", "claude", "--llm", "opus", "-o", str(tmp_path), "summarize", str(f)]
     result = CliRunner().invoke(cli.app, args, input="")
     assert result.exit_code == 0, result.output
-    assert seen == {"backend": cli.Backend.claude, "model": "opus"}
+    assert seen() == ("claude", "opus")
     assert "summary_model: opus (claude -p)" in f.read_text()
 
 
@@ -222,15 +226,15 @@ def test_option_after_subcommand_wins_and_env_loses_to_command_line(tmp_path, mo
     monkeypatch.setenv("MIC2MD_BACKEND", "copilot")
     args = ["-b", "claude", "summarize", str(f), "-o", str(tmp_path)]
     assert CliRunner().invoke(cli.app, args, input="").exit_code == 0
-    assert seen["backend"] == cli.Backend.claude
+    assert seen()[0] == "claude"
 
     args = ["-b", "claude", "summarize", str(f), "-o", str(tmp_path), "-b", "ollama"]
     assert CliRunner().invoke(cli.app, args, input="").exit_code == 0
-    assert seen["backend"] == cli.Backend.ollama
+    assert seen()[0] == "ollama"
 
     args = ["summarize", str(f), "-o", str(tmp_path)]
     assert CliRunner().invoke(cli.app, args, input="").exit_code == 0
-    assert seen["backend"] == cli.Backend.copilot
+    assert seen()[0] == "copilot"
 
 
 def test_tag_command_tags_untagged_sessions_and_keeps_body(tmp_path, monkeypatch):
@@ -245,18 +249,11 @@ def test_tag_command_tags_untagged_sessions_and_keeps_body(tmp_path, monkeypatch
     untagged.write_text("---\nlanguage: en\nmeeting: M\n---\n\n" + body)
     tagged = month / "2026-09-24T10-00-00.md"
     tagged.write_text("---\nlanguage: en\ntags: [old]\n---\n\n# X\n")
-    calls = []
-
-    def fake(task, backend, model, url, call, fallback, quiet=False):
-        calls.append(task)
-        return ["q4-budget", "hiring"]
-
-    monkeypatch.setattr(cli, "_stream_llm", fake)
-    monkeypatch.setattr(cli.llm, "check", lambda *a, **k: None)
+    calls = _fake_llm(monkeypatch, None, ["q4-budget", "hiring"])
     result = CliRunner().invoke(cli.app, ["tag", "--all", "-o", str(tmp_path)])
 
     assert result.exit_code == 0, result.output
-    assert calls == ["tagging"]  # the already-tagged file is skipped
+    assert [c[0] for c in calls] == ["tags"]  # the already-tagged file is skipped
     assert untagged.read_text() == (
         "---\nlanguage: en\nmeeting: M\ntags: [q4-budget, hiring]\ntags_model: qwen3.5:9b\n---\n\n"
         + body
@@ -274,25 +271,13 @@ def test_glossary_file_in_output_dir_reaches_polish_prompt(tmp_path, monkeypatch
     f = tmp_path / "transcripts" / "2026-09" / "2026-09-23T10-00-00.md"
     f.parent.mkdir(parents=True)
     f.write_text("---\nlanguage: en\nparticipants: Ada Lovelace\n---\n\n# Transcript x\n\nbody\n")
-    seen = {}
-
-    def fake(task, backend, model, url, call, fallback, quiet=False):
-        if task == "tagging":
-            return ["x"]
-
-        def fake_chat(messages, *args):
-            seen["m"] = messages
-            return "# T"
-
-        monkeypatch.setattr(cli.llm, "chat", fake_chat)
-        call(lambda t: None)
-        return "# T\n\nBody."
-
-    monkeypatch.setattr(cli, "_stream_llm", fake)
+    prompts = []
+    monkeypatch.setattr(cli.llm, "check", lambda *a, **k: None)
+    monkeypatch.setattr(cli.llm, "chat", lambda messages, *a: prompts.append(messages) or "# T")
     result = CliRunner().invoke(cli.app, ["polish", str(f), "-o", str(tmp_path)])
 
     assert result.exit_code == 0, result.output
-    system = seen["m"][0]["content"]
+    system = prompts[0][0]["content"]
     assert (
         "exactly like this when they occur (the speech recognizer may have misheard them): "
         "Ada Lovelace, KBLab, mic2md." in system
@@ -573,21 +558,14 @@ def test_polish_command_carries_notes_over(tmp_path, monkeypatch):
         "[00:00:01] Hello.\n\n[00:00:05] NOTE: my note\n\n",
         encoding="utf-8",
     )
-    seen = {}
-
-    def fake_polish(raw, *a, **k):
-        seen["raw"] = raw
-        return "# Hi\n\nHello."
-
-    monkeypatch.setattr(cli, "_run_polish", fake_polish)
-    monkeypatch.setattr(cli, "_run_tags", lambda *a, **k: [])
+    calls = _fake_llm(monkeypatch, "# Hi\n\nHello.")
     result = CliRunner().invoke(cli.app, ["polish", str(f), "-o", str(tmp_path)])
     assert result.exit_code == 0, result.output
-    assert seen["raw"] == "[00:00:01] Hello."
+    assert calls[0][:2] == ("polish", "[00:00:01] Hello.")
     assert extract_notes(f.read_text(encoding="utf-8")) == ["[00:00:05] my note"]
 
 
-def test_llm_pass_inside_fullscreen_streams_into_the_view_and_replays(monkeypatch):
+def test_llm_pass_inside_fullscreen_streams_into_the_view_and_replays(tmp_path, monkeypatch):
     from mic2md import cli
 
     class FakeLive:
@@ -604,43 +582,85 @@ def test_llm_pass_inside_fullscreen_streams_into_the_view_and_replays(monkeypatc
     monkeypatch.setattr(cli, "Live", FakeLive)
     monkeypatch.setattr(cli.console, "print", lambda obj, **k: printed.append(obj))
     monkeypatch.setattr(cli.llm, "check", lambda *a, **k: None)
-    view = cli.LiveView("en", "m", fullscreen=True)
+    seen = []
 
-    def call(on_token):
+    def polish(transcript, *, on_token, **kwargs):
         for token in ["# Ti", "tle\n\nBody"]:
             on_token(token)
             seen.append(view.output)
         return "# Title\n\nBody"
 
-    seen = []
+    monkeypatch.setattr(cli.llm, "polish", polish)
+    view = cli.LiveView("en", "m", fullscreen=True)
+    f = _raw_session(tmp_path)
     with cli.Screen(view):
-        result = cli._stream_llm("polishing", cli.Backend.ollama, "qwen", "u", call, "kept")
+        result = cli._process(f, tmp_path, cli.LlmConfig(), ["polish"])
         cli._say("[green]✔ Saved[/] x")
         assert printed == []  # nothing prints while the screen is up
         assert view.tasks[0].status == "done" and view.tasks[0].chars == 13
         assert view.log[-1].plain == "✔ Saved x"
-    assert result == "# Title\n\nBody"
+    assert result.polished == "# Title\n\nBody"
     assert seen == ["# Ti", "# Title\n\nBody"]
     assert cli._screen is None
     texts = [str(p) for p in printed]
     assert "# Title\n\nBody" in texts and texts[-1] == "[green]✔ Saved[/] x"
+    assert texts[-2].startswith("[dim]Done in ")
 
 
-def test_failed_llm_pass_inside_fullscreen_is_logged(monkeypatch):
+def test_failed_llm_pass_inside_fullscreen_is_logged(tmp_path, monkeypatch):
     from mic2md import cli
 
     monkeypatch.setattr(cli, "Live", lambda *a, **k: cli.ExitStack())
     monkeypatch.setattr(cli.console, "print", lambda obj, **k: None)
-    monkeypatch.setattr(cli.llm, "check", lambda *a, **k: None)
+    _fake_llm(monkeypatch, None)
     view = cli.LiveView("en", "m", fullscreen=True)
-
-    def call(on_token):
-        raise cli.llm.LLMError("boom")
-
     with cli.Screen(view):
-        assert cli._stream_llm("polishing", cli.Backend.ollama, "q", "u", call, "kept") is None
+        result = cli._process(_raw_session(tmp_path), tmp_path, cli.LlmConfig(), ["polish"])
+    assert result.polished is None and result.failed == ["polish"]
     assert view.tasks[0].status == "failed"
-    assert "Polishing failed, kept" in view.log[-1].plain
+    assert view.log[-1].plain == "⚠ Polishing failed, keeping raw transcript: no answer"
+
+
+def _output(capsys):
+    """What was printed to stderr, on lines without trailing blanks."""
+    return "\n".join(line.rstrip() for line in capsys.readouterr().err.splitlines())
+
+
+def test_llm_steps_print_as_they_always_did(tmp_path, monkeypatch, capsys):
+    from mic2md import cli
+
+    f = _raw_session(tmp_path)
+
+    def polish(transcript, *, on_token, **kwargs):
+        for token in ["# Ti", "tle\nBo", "dy [x]"]:
+            on_token(token)
+        return "# Title\nBody [x]"
+
+    _fake_llm(monkeypatch, "## S", ["a", "b"])
+    monkeypatch.setattr(cli.llm, "polish", polish)
+    cli._process(f, tmp_path, cli.LlmConfig(model="m"), ["polish", "tags"])
+    rule, *rest = _output(capsys).splitlines()
+    assert " Polishing with m " in rule and rule.startswith("─")
+    assert rest == ["# Title", "Body [x]", "Done in 0s (16 characters).", "Tags: a, b"]
+
+    _fake_llm(monkeypatch, None, None)
+    cli._process(f, tmp_path, cli.LlmConfig(model="m"), ["tags", "summary"])
+    assert "⚠ Tagging failed, no tags added: no answer" in (out := _output(capsys))
+    assert "⚠ Summarizing failed, file left unchanged: no answer" in out
+
+    def interrupted(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli.llm, "polish", interrupted)
+    cli._process(f, tmp_path, cli.LlmConfig(model="m"), ["polish", "tags"])
+    assert "⚠ Polishing cancelled, keeping raw transcript." in _output(capsys)
+
+    def down(*a, **k):
+        raise cli.llm.LLMError("Ollama is not reachable")
+
+    monkeypatch.setattr(cli.llm, "check", down)
+    cli._process(f, tmp_path, cli.LlmConfig(model="m"), ["polish"])
+    assert _output(capsys) == "⚠ Skipping polishing: Ollama is not reachable"
 
 
 def _two_meetings():
@@ -726,7 +746,7 @@ def test_type_option_reaches_the_recording(tmp_path, monkeypatch):
         return writer, "# Idea\n\nAn idea."
 
     monkeypatch.setattr(cli, "_record", fake_record)
-    monkeypatch.setattr(cli, "_stream_llm", _fake_llm("## Summary\n\nAn idea."))
+    _fake_llm(monkeypatch, "## Summary\n\nAn idea.")
     monkeypatch.delenv("MIC2MD_TYPE", raising=False)
     runner = CliRunner()
     assert runner.invoke(cli.app, ["-o", str(tmp_path / "a")]).exit_code == 0
@@ -737,30 +757,12 @@ def test_type_option_reaches_the_recording(tmp_path, monkeypatch):
     assert list((tmp_path / "b" / "transcripts" / "thoughts").rglob("*.md"))
 
 
-def _capture_summary_type(monkeypatch):
-    """Fake LLM pass that runs the real summarize call against a stub llm.summarize."""
-    from mic2md import cli
-
-    seen = {}
-
-    def fake_summarize(transcript, language, **kwargs):
-        seen.update(kwargs)
-        return "## Summary"
-
-    def fake(task, backend, model, url, call, fallback, quiet=False):
-        return ["idea"] if task == "tagging" else call(None)
-
-    monkeypatch.setattr(cli.llm, "summarize", fake_summarize)
-    monkeypatch.setattr(cli, "_stream_llm", fake)
-    return seen
-
-
 def test_import_as_thoughts_lands_in_thoughts_folder(tmp_path, monkeypatch):
     from typer.testing import CliRunner
 
     from mic2md import cli
 
-    seen = _capture_summary_type(monkeypatch)
+    calls = _fake_llm(monkeypatch, "## Summary", ["idea"])
     ext = tmp_path / "elsewhere" / "idea.md"
     ext.parent.mkdir()
     ext.write_text("Maybe we should rewrite the parser.\n")
@@ -772,7 +774,7 @@ def test_import_as_thoughts_lands_in_thoughts_folder(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     (imported,) = (out / "transcripts" / "thoughts").rglob("*.md")
     assert "type: thoughts" in imported.read_text()
-    assert seen["session_type"] == "thoughts"
+    assert calls[0][2]["session_type"] == "thoughts"
     assert "| thoughts |" in (out / "index.md").read_text()
 
 
@@ -781,7 +783,7 @@ def test_summarize_file_uses_its_type(tmp_path, monkeypatch):
 
     from mic2md import cli
 
-    seen = _capture_summary_type(monkeypatch)
+    calls = _fake_llm(monkeypatch, "## Summary", ["idea"])
     f = tmp_path / "transcripts" / "thoughts" / "2026-10" / "2026-10-02T09-00-00.md"
     f.parent.mkdir(parents=True)
     f.write_text("---\nlanguage: en\ntype: thoughts\n---\n\n# Idea\n\nBody.\n")
@@ -789,7 +791,7 @@ def test_summarize_file_uses_its_type(tmp_path, monkeypatch):
     result = CliRunner().invoke(cli.app, ["summarize", str(f), "-o", str(tmp_path)])
 
     assert result.exit_code == 0, result.output
-    assert seen["session_type"] == "thoughts"
+    assert calls[0][2]["session_type"] == "thoughts"
 
 
 def _no_llm(monkeypatch):
@@ -798,7 +800,6 @@ def _no_llm(monkeypatch):
     def fail(*a, **k):
         pytest.fail("notes must not call the LLM")
 
-    monkeypatch.setattr(cli, "_stream_llm", fail)
     monkeypatch.setattr(cli.llm, "chat", fail)
     monkeypatch.setattr(cli.llm, "check", fail)
 
@@ -915,7 +916,7 @@ def _stub_recording(tmp_path, monkeypatch):
     monkeypatch.setattr(cli.models, "ensure_model", lambda spec, console: tmp_path / "m.bin")
     monkeypatch.setattr(meetings, "current_meetings", calendar)
     monkeypatch.setattr(cli.llm, "check", lambda *a, **k: None)
-    monkeypatch.setattr(cli, "_stream_llm", _fake_llm("## Summary\n\nWe ship."))
+    _fake_llm(monkeypatch, "## Summary\n\nWe ship.")
     monkeypatch.delenv("MIC2MD_TYPE", raising=False)
     monkeypatch.delenv("MIC2MD_MEETING", raising=False)
     monkeypatch.delenv("MIC2MD_PARTICIPANTS", raising=False)
@@ -1064,16 +1065,18 @@ def _raw_session(out, meta="", body=RAW_BODY, name="2026-09-23T10-00-00.md"):
 
 def _fake_polish(monkeypatch, *answers):
     """Each polish returns the next answer (None = failed); returns the texts that were sent."""
-    from mic2md import cli
+    from mic2md import llm
 
     sent, replies = [], iter(answers)
 
-    def fake(transcript, *a, **k):
+    def fake(transcript, **k):
         sent.append(transcript)
-        return next(replies)
+        if (reply := next(replies)) is None:
+            raise llm.LLMError("no answer")
+        return reply
 
-    monkeypatch.setattr(cli, "_run_polish", fake)
-    monkeypatch.setattr(cli, "_run_tags", lambda *a, **k: [])
+    _fake_llm(monkeypatch, "")
+    monkeypatch.setattr(llm, "polish", fake)
     monkeypatch.delenv("MIC2MD_KEEP_RAW", raising=False)
     return sent
 
@@ -1137,52 +1140,60 @@ def test_first_polish_of_an_import_keeps_its_text(tmp_path, monkeypatch):
     assert raw_path(session).read_text() == "um we ship friday\n"
 
 
+def _body(path):
+    from mic2md.writer import split_front_matter
+
+    return split_front_matter(path.read_text())[1]
+
+
 def test_crash_between_original_and_polished_text_loses_nothing(tmp_path, monkeypatch):
-    from mic2md import cli
+    from mic2md import pipeline
     from mic2md.writer import raw_path
 
     f = _raw_session(tmp_path)
-    before = f.read_bytes()
+    before = _body(f)
     sent = _fake_polish(monkeypatch, "# One", "# Two")
-    real = cli.write_final
+    real = pipeline.write_final
 
     def crash(*a, **k):
         raise OSError("disk full")
 
-    monkeypatch.setattr(cli, "write_final", crash)
-    assert _invoke("polish", f, "-o", tmp_path).exit_code == 1
-    assert f.read_bytes() == before
+    monkeypatch.setattr(pipeline, "write_final", crash)
+    result = _invoke("polish", f, "-o", tmp_path)
+    assert result.exit_code == 1 and "disk full" in result.output
+    assert _body(f) == before
     assert raw_path(f).read_text() == RAW_BODY + "\n"
 
-    monkeypatch.setattr(cli, "write_final", real)
+    monkeypatch.setattr(pipeline, "write_final", real)
     assert _invoke("polish", f, "-o", tmp_path).exit_code == 0
     assert sent == [RAW_BODY, RAW_BODY]
     assert "# Two" in f.read_text()
 
 
 def test_original_that_cannot_be_saved_leaves_the_session_alone(tmp_path, monkeypatch):
-    from mic2md import cli
+    from mic2md import pipeline
 
     f = _raw_session(tmp_path)
-    before = f.read_bytes()
+    before = _body(f)
     _fake_polish(monkeypatch, "# One")
 
     def fail(*a):
         raise OSError("disk full")
 
-    monkeypatch.setattr(cli, "save_original", fail)
+    monkeypatch.setattr(pipeline, "keep_raw", fail)
     assert _invoke("polish", f, "-o", tmp_path).exit_code == 1
-    assert f.read_bytes() == before
+    assert _body(f) == before
 
 
 def test_failed_polish_keeps_no_original(tmp_path, monkeypatch):
     from mic2md.writer import raw_path
 
     f = _raw_session(tmp_path)
-    before = f.read_bytes()
+    before, meta = _body(f), _meta(f)
     _fake_polish(monkeypatch, None)
     assert _invoke("polish", f, "-o", tmp_path).exit_code == 1
-    assert f.read_bytes() == before and not raw_path(f).exists()
+    assert _body(f) == before and not raw_path(f).exists()
+    assert _meta(f) == {**meta, "failed": "polish, tags"}  # tags were never tried
 
 
 @pytest.mark.parametrize("how", ["after", "before", "env"])
@@ -1213,7 +1224,7 @@ def test_commands_refuse_a_kept_original(tmp_path, monkeypatch, command):
     others = [f.with_name("A.RAW.md"), f.with_name("a.raw.1.md")]
     for other in others:
         other.write_bytes(before)
-    monkeypatch.setattr(cli, "_stream_llm", lambda *a, **k: pytest.fail("LLM called"))
+    monkeypatch.setattr(cli.llm, "check", lambda *a, **k: pytest.fail("LLM called"))
     for path in (f, link, *others):
         for out in (tmp_path, tmp_path / "elsewhere"):
             result = _invoke(command, path, "-o", out)
@@ -1239,13 +1250,6 @@ def _meta(path):
     return split_front_matter(path.read_text())[0]
 
 
-def _llm_by_task(monkeypatch, tags, text="# T\n\nPolished."):
-    from mic2md import cli
-
-    monkeypatch.setattr(cli, "_stream_llm", lambda task, *a, **k: tags if "tag" in task else text)
-    monkeypatch.setattr(cli.llm, "check", lambda *a, **k: None)
-
-
 def test_own_tags_survive_recording_polish_summarize_and_tag(tmp_path, monkeypatch):
     _stub_recording(tmp_path, monkeypatch)
     on_disk = []
@@ -1265,7 +1269,7 @@ def test_own_tags_survive_recording_polish_summarize_and_tag(tmp_path, monkeypat
     assert _meta(f)["tags"] == "[q4-budget, mine, shipping, release-planning]"
 
     for i, command in enumerate(("polish", "summarize", "tag")):
-        _llm_by_task(monkeypatch, [f"new-{i}", "mine"])
+        _fake_llm(monkeypatch, "# T\n\nPolished.", [f"new-{i}", "mine"])
         assert _invoke(command, f, "-o", out).exit_code == 0
         assert _meta(f)["tags"] == f"[q4-budget, mine, new-{i}]"
         assert _meta(f)["user_tags"] == "[q4-budget, mine]"
@@ -1273,7 +1277,7 @@ def test_own_tags_survive_recording_polish_summarize_and_tag(tmp_path, monkeypat
 
 def test_failed_tagging_keeps_all_tags(tmp_path, monkeypatch):
     f = _raw_session(tmp_path, meta="tags: [mine, old]\nuser_tags: [mine]\n")
-    _llm_by_task(monkeypatch, None)
+    _fake_llm(monkeypatch, "# T\n\nPolished.", None)
     for command in ("polish", "summarize"):
         assert _invoke(command, f, "-o", tmp_path).exit_code == 0
         assert _meta(f)["tags"] == "[mine, old]"
@@ -1288,7 +1292,7 @@ def test_own_tags_are_kept_without_an_llm(tmp_path, monkeypatch):
 
     _stub_recording(tmp_path, monkeypatch)
     for i, no_llm in enumerate((True, False)):
-        monkeypatch.setattr(cli, "_stream_llm", lambda *a, **k: None)  # every pass fails
+        _fake_llm(monkeypatch, None, None)  # every step fails
         opts = cli.RecordOptions(no_llm=no_llm, no_calendar=True, tags="mine")
         with ExitStack() as stack:
             writer, polished = cli._record(
@@ -1335,7 +1339,7 @@ def test_tag_all_picks_sessions_with_only_your_own_tags(tmp_path, monkeypatch):
     done = _raw_session(
         tmp_path, meta="tags: [mine, x]\nuser_tags: [mine]\n", name="2026-09-24T10-00-00.md"
     )
-    _llm_by_task(monkeypatch, ["new"])
+    _fake_llm(monkeypatch, "# T\n\nPolished.", ["new"])
     assert _invoke("tag", "--all", "-o", tmp_path).exit_code == 0
     assert _meta(own)["tags"] == "[mine, new]"
     assert _meta(done)["tags"] == "[mine, x]"
@@ -1348,7 +1352,7 @@ def llm_calls(monkeypatch):
 
     calls = []
 
-    def chat(messages, model, url, on_token=None, timeout=0, backend="ollama"):
+    def chat(messages, model, url, on_token=None, timeout=0, backend="ollama", cancel=None):
         calls.append((backend, messages))
         return '["llm-tag"]' if "You pick tags" in messages[0]["content"] else "# T\n\nLLM text."
 
@@ -1465,9 +1469,11 @@ def test_sensitive_flag_on_an_existing_session_is_refused(tmp_path, llm_calls, c
 def _stub_sensitive_recording(tmp_path, monkeypatch):
     from mic2md import cli
 
-    stream = cli._stream_llm
+    real = cli.llm.polish, cli.llm.summarize, cli.llm.extract_tags
     _stub_recording(tmp_path, monkeypatch)
-    monkeypatch.setattr(cli, "_stream_llm", stream)  # the real one; llm_calls fakes the transport
+    # The real ones; llm_calls fakes the transport.
+    for name, call in zip(("polish", "summarize", "extract_tags"), real, strict=True):
+        monkeypatch.setattr(cli.llm, name, call)
 
 
 def test_sensitive_recording_without_consent_keeps_the_raw_transcript(

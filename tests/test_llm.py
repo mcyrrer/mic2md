@@ -21,14 +21,13 @@ def test_prompt_mentions_language():
 def _mock(monkeypatch, handler):
     real = httpx.Client
 
-    def stream(method, url, **kw):
-        kw.pop("trust_env", None)  # an argument of httpx.stream, not of Client.stream
-        return real(transport=httpx.MockTransport(handler)).stream(method, url, **kw)
+    def client(**kw):
+        return real(transport=httpx.MockTransport(handler))
 
     def get(url, **kw):
         return real(transport=httpx.MockTransport(handler)).get(url)
 
-    monkeypatch.setattr(llm.httpx, "stream", stream)
+    monkeypatch.setattr(llm.httpx, "Client", client)
     monkeypatch.setattr(llm.httpx, "get", get)
 
 
@@ -354,3 +353,155 @@ def test_destination_names_the_host_without_the_password():
     assert "could not be read" in llm.destination("ollama", "m", "http://x:port")
     assert llm.destination("claude", "sonnet", url) == "sonnet (claude -p)"
     assert "cloud model" in llm.destination("ollama", "x:cloud", "localhost")
+
+
+def _cancelled_run(cancel, ready, call):
+    """Run ``call`` in a thread, cancel it once ``ready()``; returns what it raised."""
+    import threading
+    import time
+
+    raised = []
+
+    def run():
+        try:
+            call()
+        except BaseException as e:
+            raised.append(e)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    give_up = time.monotonic() + 20
+    while not ready() and time.monotonic() < give_up:
+        time.sleep(0.01)
+    cancel.set()
+    thread.join(timeout=20)
+    assert not thread.is_alive()
+    return raised[0]
+
+
+@pytest.mark.parametrize("tokens", [0, 1], ids=["before the first token", "while streaming"])
+def test_cancel_a_hanging_ollama_closes_the_connection(monkeypatch, tokens):
+    import socket
+    import threading
+
+    monkeypatch.setenv("NO_PROXY", "*")
+    cancel, connected, closed = (threading.Event() for _ in range(3))
+
+    def serve():
+        conn, _ = server.accept()
+        with conn:
+            conn.recv(65536)
+            connected.set()
+            if tokens:
+                line = json.dumps({"message": {"content": "Hi"}}).encode() + b"\n"
+                head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                conn.sendall(head + b"%x\r\n%s\r\n" % (len(line), line))
+            conn.settimeout(20)
+            while conn.recv(65536):
+                pass
+            closed.set()
+
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        threading.Thread(target=serve, daemon=True).start()
+        url, seen = f"http://127.0.0.1:{server.getsockname()[1]}", []
+        error = _cancelled_run(
+            cancel,
+            (lambda: seen) if tokens else connected.is_set,
+            lambda: llm.polish(
+                "x", "en", model="m", url=url, on_token=seen.append, cancel=cancel, timeout=60
+            ),
+        )
+        assert isinstance(error, llm.Cancelled)
+        assert closed.wait(20)  # so Ollama stops as well
+
+
+def test_cancel_while_connecting(monkeypatch):
+    import threading
+
+    cancel, connecting, let_go = (threading.Event() for _ in range(3))
+
+    def handler(request):
+        connecting.set()
+        let_go.wait(20)
+        return httpx.Response(200, content='{"done": true}')
+
+    _mock(monkeypatch, handler)
+    error = _cancelled_run(
+        cancel, connecting.is_set, lambda: llm.polish("x", "en", model="m", cancel=cancel)
+    )
+    let_go.set()
+    assert isinstance(error, llm.Cancelled)
+
+
+@pytest.mark.parametrize("stubborn", [False, True])
+@pytest.mark.parametrize("name", ["claude", "copilot"])
+def test_cancel_a_hanging_cli_ends_it_and_its_children(tmp_path, monkeypatch, name, stubborn):
+    import os
+    import threading
+
+    pids = tmp_path / "pids"
+    # A launcher, as npm makes them: the work is done by a child that keeps stdout open.
+    _fake_claude(
+        tmp_path,
+        monkeypatch,
+        f"""
+import os, signal, subprocess, sys, time
+if {stubborn}: signal.signal(signal.SIGTERM, signal.SIG_IGN)
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+open({str(pids)!r} + ".tmp", "w").write(f"{{os.getpid()}} {{child.pid}} {{os.getcwd()}}")
+os.replace({str(pids)!r} + ".tmp", {str(pids)!r})
+child.wait()
+time.sleep(60)
+""",
+        name=name,
+    )
+    cancel = threading.Event()
+    error = _cancelled_run(
+        cancel, pids.exists, lambda: llm.polish("x", "en", backend=name, cancel=cancel)
+    )
+    assert isinstance(error, llm.Cancelled)
+    parent, child, cwd = pids.read_text().split()
+    with pytest.raises(ChildProcessError):  # reaped, not left as a zombie
+        os.waitpid(int(parent), os.WNOHANG)
+    _wait_until_gone(int(child))
+    assert not os.path.exists(cwd)
+
+
+def _wait_until_gone(pid):
+    """The orphan is reaped by init, which some containers don't have: a zombie counts."""
+    import time
+    from pathlib import Path
+
+    for _ in range(500):
+        stat = Path(f"/proc/{pid}/stat")
+        try:
+            __import__("os").kill(pid, 0)
+            if stat.exists() and stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                return
+        except (ProcessLookupError, FileNotFoundError):
+            return
+        time.sleep(0.02)
+    pytest.fail(f"process {pid} still runs")
+
+
+def test_a_run_that_is_already_cancelled_sends_nothing(monkeypatch):
+    import threading
+
+    _mock(monkeypatch, lambda r: pytest.fail("sent"))
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(llm.Cancelled):
+        llm.polish("x", "en", model="m", cancel=cancel)
+
+
+@pytest.mark.parametrize("body", ["not json", "[1]", '{"message": "x"}'])
+def test_unreadable_answer_is_an_llm_error(monkeypatch, body):
+    _mock(monkeypatch, lambda r: httpx.Response(200, content=body))
+    with pytest.raises(llm.LLMError, match="unreadable"):
+        llm.polish("x", "en", model="m")
+
+
+def test_check_something_that_is_not_ollama(monkeypatch):
+    _mock(monkeypatch, lambda r: httpx.Response(200, content="<html>"))
+    with pytest.raises(llm.LLMError, match="like Ollama"):
+        llm.check("localhost", "m")

@@ -23,16 +23,17 @@ mic → frames → Segmenter (VAD) → utterance audio → Transcriber (whisper.
 
 Two threads only: the `sounddevice` callback thread (produces frames into a
 `queue.Queue`, does no work) and the main thread (`Recorder.run`, consumes the queue,
-drives VAD, transcription, and UI). `llm._run_cli` additionally spawns short-lived
-reader/writer threads per external CLI call, joined before returning.
+drives VAD, transcription, and UI). An LLM call (`llm._pump`) additionally reads in a short-lived
+thread, so that the caller can be cancelled while it waits; `llm._run_cli` adds threads that feed
+stdin and read stderr.
 
 ## Key Components
 
 - **`cli.py`** — Typer app and orchestration layer. Defines all commands and shared
   options, and hosts the `Recorder` class, which is the main-loop state machine tying
   together audio, VAD, transcription and the writer. Also owns interactive prompts
-  (`_ask`, `_meeting_meta`, `_import_external`) and the LLM-progress spinner
-  (`LlmProgress`/`LineStreamer`/`_stream_llm`). No other module talks to Typer, rich
+  (`_ask`, `_meeting_meta`, `_import_external`) and shows the pipeline's events
+  (`StepPrinter`/`LineStreamer`). No other module talks to Typer, rich
   `Console`, or `sys.stdin`/`stdout` directly — `cli.py` is the only place user I/O
   happens (aside from `models.py`'s download progress bar).
 - **`audio.py`** — `MicStream` (context manager wrapping a `sounddevice.InputStream`,
@@ -65,6 +66,14 @@ reader/writer threads per external CLI call, joined before returning.
   surface early with an actionable message. CLI backends run via `_run_cli` from an
   empty temp directory specifically to avoid loading the *target* project's own
   CLAUDE.md/AGENTS.md into the polishing model's context.
+- **`pipeline.py`** — The LLM steps (`polish`, `tags`, `summary`) on a session file, for the CLI and
+  the web server. `process_session` reads the file, checks consent, runs the steps in order, saves each
+  result at once and rebuilds the index. Progress goes to a callback as `Event`; the outcome is a
+  `Result`. Knows nothing about terminals. `cancel` (a `threading.Event`) stops it from another
+  thread.
+- **`locks.py`** — `file_lock(path, kind)`, held against other threads and, with `flock` on a small
+  file in the config folder, against other processes. Two kinds: `run` (one LLM run per file) and
+  `write` (read, change, write back), so an edit never waits for a model.
 - **`meetings.py`** — Isolated EventKit integration (macOS Calendar). Finds the
   meeting "in progress" (with a 5-minute grace window before start) and its
   attendees, exposed as a single `current_meeting()` call the CLI treats as
@@ -134,8 +143,11 @@ reader/writer threads per external CLI call, joined before returning.
   they're transcribed (`SessionWriter.append`), before any LLM call. If polish fails
   or is skipped (`--no-llm`, Ollama unreachable, LLM error, Ctrl+C during polish), the
   raw transcript is kept as the file's body and a warning is printed — the code path
-  never crashes or discards it (`_run_polish` returns `None` on any `LLMError` or
-  `KeyboardInterrupt`).
+  never crashes or discards it (`pipeline.process_session` turns every failure of a step into an
+  entry in its `Result`, and into `failed:` in the front matter).
+- **An edit made while a model works is never overwritten.** Before saving, the file is read again.
+  Tags and a summary are added to what is there now. Polish replaces the text, so if the file changed
+  it fails and says why.
 - **Raw text is replaced only after a successful polish, and kept.** The original goes to
   `<name>.raw.md` first (`writer.keep_raw`, never overwritten; `--no-keep-raw` skips it), and a
   re-run of `polish` starts from it. `write_final`/`finalize` only replace the raw body with the polished text when `polished` is truthy;
@@ -161,8 +173,9 @@ reader/writer threads per external CLI call, joined before returning.
   block (also accepting the pre-rename `voice2text:summary` marker for backward
   compatibility) — the summary block is always stripped before transcript text is
   fed back into any LLM prompt.
-- **Sensitive text needs consent to leave the computer.** `cli._may_send` is asked before any
-  LLM pass on a session marked `sensitive: true`, and `index.collect` replaces such a session's
+- **Sensitive text needs consent to leave the computer.** `pipeline.process_session` raises
+  `ConsentRequired` for a session marked `sensitive: true` before anything is sent, so no caller can
+  forget it (`cli._may_send` runs the same check first, to be able to ask), and `index.collect` replaces such a session's
   title and tags before anything else sees them.
 - **`index.md` is a derived, disposable artifact.** It is fully regenerated from
   session front matter on every mutating command and by `reindex`; the code never

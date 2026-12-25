@@ -25,6 +25,9 @@ No microphone, downloaded Whisper model, or running Ollama instance is required.
 - **`test_cli.py`** — Typer app commands (`main`, `polish`, `summarize`, `tag`, `reindex`,
   `models`) exercised with fakes/monkeypatches for recording, transcription and LLM calls;
   largest file (429 lines), covers file naming, front matter, tagging, importing.
+- **`test_pipeline.py`** — the whole LLM chain on real files with only `llm.chat` faked: failures,
+  consent, cancelling, and files that are edited or deleted while the model works.
+- **`test_locks.py`** — file locks between threads and between two real processes.
 - **`test_writer.py`** — `SessionWriter` incremental append/finalize, `parse_document`,
   summary-block insertion/extraction, tag formatting/parsing — all against real temp files
   on disk (`tmp_path`), no external services.
@@ -43,7 +46,7 @@ No microphone, downloaded Whisper model, or running Ollama instance is required.
 
 Style: plain `pytest` functions (no test classes), `monkeypatch` and `tmp_path` fixtures,
 small local helper functions (`_mock`, `_fake_claude`, `frames`, `run`) rather than shared
-fixture files — there is no `conftest.py`.
+fixtures. `conftest.py` only points `MIC2MD_CONFIG_DIR` to a temporary folder.
 
 ## Test runner
 

@@ -6,13 +6,18 @@ Backends: a local Ollama server (default), Claude via `claude -p`, or GitHub Cop
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import queue
 import re
 import shutil
+import signal
+import socket
 import subprocess
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 import httpx
 
@@ -174,6 +179,10 @@ class LLMError(RuntimeError):
 OllamaError = LLMError  # older name
 
 
+class Cancelled(Exception):
+    """The caller's ``cancel`` event was set while the model worked."""
+
+
 def default_model(backend: str) -> str:
     """Ollama and Claude get a fixed default; Copilot uses whatever its CLI defaults to."""
     return {OLLAMA: DEFAULT_MODEL, CLAUDE: DEFAULT_CLAUDE_MODEL}.get(backend, "")
@@ -264,7 +273,10 @@ def check(url: str, model: str, timeout: float = 3.0, backend: str = OLLAMA) -> 
         raise OllamaError(
             f"Ollama is not reachable at {url} ({e}). Start it with `ollama serve`."
         ) from e
-    names = {m.get("name", "") for m in resp.json().get("models", [])}
+    try:
+        names = {m.get("name", "") for m in resp.json().get("models", [])}
+    except (ValueError, AttributeError, TypeError) as e:
+        raise OllamaError(f"The server at {_host(url)} doesn't answer like Ollama.") from e
     if model not in names and f"{model}:latest" not in names:
         raise OllamaError(f"Ollama model {model!r} is not installed. Run `ollama pull {model}`.")
 
@@ -383,10 +395,11 @@ def extract_tags(
     on_token: Callable[[str], None] | None = None,
     timeout: float = 300.0,
     backend: str = OLLAMA,
+    cancel: threading.Event | None = None,
 ) -> list[str]:
     """Ask the model for topic tags; reuses ``known_tags`` from other notes when they fit."""
     messages = build_tags_messages(transcript, language, known_tags)
-    tags = parse_tags(chat(messages, model, url, on_token, timeout, backend))
+    tags = parse_tags(chat(messages, model, url, on_token, timeout, backend, cancel))
     if not tags:
         raise LLMError("The model returned no usable tags.")
     return tags
@@ -401,10 +414,11 @@ def polish(
     timeout: float = 600.0,
     backend: str = OLLAMA,
     terms: list[str] | None = None,
+    cancel: threading.Event | None = None,
 ) -> str:
     """Stream a polished Markdown version of ``transcript``."""
     messages = build_messages(transcript, language, terms)
-    return drop_title_time(chat(messages, model, url, on_token, timeout, backend))
+    return drop_title_time(chat(messages, model, url, on_token, timeout, backend, cancel))
 
 
 def summarize(
@@ -420,6 +434,7 @@ def summarize(
     terms: list[str] | None = None,
     notes: list[str] | None = None,
     session_type: str = "meeting",
+    cancel: threading.Event | None = None,
 ) -> str:
     """Stream notes for ``transcript``: for a meeting a summary, decisions and action items,
     for thoughts a summary, key ideas and next steps (``session_type`` picks the prompt).
@@ -429,7 +444,7 @@ def summarize(
     messages = build_summary_messages(
         transcript, language, meeting, participants, terms, notes, session_type
     )
-    return chat(messages, model, url, on_token, timeout, backend)
+    return chat(messages, model, url, on_token, timeout, backend, cancel)
 
 
 def chat(
@@ -439,13 +454,57 @@ def chat(
     on_token: Callable[[str], None] | None = None,
     timeout: float = 600.0,
     backend: str = OLLAMA,
+    cancel: threading.Event | None = None,
 ) -> str:
-    """Stream one completion from the chosen backend; return the cleaned-up full response."""
+    """Stream one completion from the chosen backend; return the cleaned-up full response.
+
+    Raises :class:`Cancelled` soon after ``cancel`` is set, also before the first token. By then
+    the request is closed or the CLI is gone, so the model doesn't go on working for nobody.
+    """
     if backend == CLAUDE:
-        return _claude_chat(messages, model, on_token, timeout)
+        return _claude_chat(messages, model, on_token, timeout, cancel)
     if backend == COPILOT:
-        return _copilot_chat(messages, model, on_token, timeout)
-    return _ollama_chat(messages, model, url, on_token, timeout)
+        return _copilot_chat(messages, model, on_token, timeout, cancel)
+    return _ollama_chat(messages, model, url, on_token, timeout, cancel)
+
+
+# How often a wait for the model looks at the cancel event.
+_POLL_S = 0.1
+
+
+def _pump(
+    source: Callable[[], Iterable[str]],
+    on_item: Callable[[str], None],
+    cancel: threading.Event | None,
+) -> None:
+    """Hand every item of ``source`` to ``on_item`` in this thread, while another thread waits
+    for them: a blocked read can't look at ``cancel``. The caller must make that read end."""
+    items: queue.SimpleQueue[tuple[str | None, BaseException | None]] = queue.SimpleQueue()
+
+    def read() -> None:
+        try:
+            for item in source():
+                items.put((item, None))
+            items.put((None, None))
+        except BaseException as e:  # raised again below, in the caller's thread
+            items.put((None, e))
+
+    if cancel is not None and cancel.is_set():
+        raise Cancelled
+    threading.Thread(target=read, daemon=True).start()
+    while True:
+        try:
+            item, error = items.get(timeout=_POLL_S)
+        except queue.Empty:
+            item, error = "", None
+        if cancel is not None and cancel.is_set():
+            raise Cancelled
+        if error is not None:
+            raise error
+        if item is None:
+            return
+        if item:
+            on_item(item)
 
 
 def claude_command(system: str, model: str) -> list[str]:
@@ -487,12 +546,30 @@ def parse_claude_event(line: str) -> tuple[str | None, dict | None]:
     return None, None
 
 
+def _signal_group(proc: subprocess.Popen, sig: signal.Signals) -> None:
+    # Gone already; macOS says EPERM when only zombies are left.
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, sig)
+
+
+def _stop_cli(proc: subprocess.Popen, grace: float = 1.0) -> None:
+    """End the CLI and everything it started, and reap it."""
+    try:
+        _signal_group(proc, signal.SIGTERM)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=grace)
+    finally:  # also when a second Ctrl+C interrupts the wait
+        _signal_group(proc, signal.SIGKILL)
+        proc.wait()
+
+
 def _run_cli(
     name: str,
     cmd: list[str],
     stdin: str | None,
     on_line: Callable[[str], None],
     timeout: float,
+    cancel: threading.Event | None = None,
 ) -> tuple[int, str]:
     """Run an LLM CLI from an empty temp folder, feeding ``stdin`` and handing each stdout line
     to ``on_line``. Returns (exit code, stderr). The empty folder keeps project instruction
@@ -508,11 +585,15 @@ def _run_cli(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                # Its own group, so that stopping it also stops what it started: both CLIs can be
+                # small launchers for the program that does the work.
+                start_new_session=True,
             )
         except OSError as e:
             raise LLMError(f"Could not start `{name}`: {e}") from e
         err: list[str] = []
-        timer = threading.Timer(timeout, proc.kill)
+        timer = threading.Timer(timeout, _signal_group, (proc, signal.SIGKILL))
+        timer.daemon = True
         timer.start()
 
         # stdin and stderr run in threads so a long transcript or chatty stderr can't
@@ -521,7 +602,7 @@ def _run_cli(
             try:
                 proc.stdin.write(stdin)
                 proc.stdin.close()
-            except (BrokenPipeError, OSError):
+            except (OSError, ValueError):  # it stopped reading
                 pass
 
         threads = [threading.Thread(target=lambda: err.append(proc.stderr.read()), daemon=True)]
@@ -530,14 +611,12 @@ def _run_cli(
         for t in threads:
             t.start()
         try:
-            for line in proc.stdout:
-                on_line(line)
+            _pump(lambda: proc.stdout, on_line, cancel)
             proc.wait()
         finally:
             timer.cancel()
             if proc.poll() is None:
-                proc.kill()
-                proc.wait()
+                _stop_cli(proc)
             threads[0].join(timeout=1)
     return proc.returncode, "".join(err).strip()
 
@@ -547,6 +626,7 @@ def _claude_chat(
     model: str,
     on_token: Callable[[str], None] | None,
     timeout: float,
+    cancel: threading.Event | None = None,
 ) -> str:
     system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
     prompt = "\n\n".join(m["content"] for m in messages if m["role"] == "user")
@@ -563,7 +643,9 @@ def _claude_chat(
             if on_token:
                 on_token(text)
 
-    code, stderr = _run_cli("claude", claude_command(system, model), prompt, on_line, timeout)
+    code, stderr = _run_cli(
+        "claude", claude_command(system, model), prompt, on_line, timeout, cancel
+    )
     if result is None or result.get("is_error"):
         detail = (result or {}).get("result") or stderr or f"exit code {code}"
         raise LLMError(f"claude -p failed: {detail}")
@@ -610,6 +692,7 @@ def _copilot_chat(
     model: str,
     on_token: Callable[[str], None] | None,
     timeout: float,
+    cancel: threading.Event | None = None,
 ) -> str:
     # Plain text output (-s); the JSONL event format isn't documented, so lines stream as-is.
     parts: list[str] = []
@@ -620,7 +703,7 @@ def _copilot_chat(
             on_token(line)
 
     code, stderr = _run_cli(
-        "copilot", copilot_command(copilot_prompt(messages), model), None, on_line, timeout
+        "copilot", copilot_command(copilot_prompt(messages), model), None, on_line, timeout, cancel
     )
     if code != 0:
         raise LLMError(f"copilot -p failed: {stderr or ''.join(parts).strip() or f'exit {code}'}")
@@ -630,12 +713,45 @@ def _copilot_chat(
     return text
 
 
+class _Connection:
+    """Closes the socket of a request from another thread, which ends a read that waits on it.
+
+    httpx has no call for that; its ``trace`` hook hands out the connection when it is made."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self.aborted = False
+
+    def trace(self, name: str, info: dict) -> None:
+        # connect_tcp, and start_tls, which replaces the socket.
+        stream = info.get("return_value") if name.endswith(".complete") else None
+        if not hasattr(stream, "get_extra_info"):
+            return
+        with self._lock:
+            self._sock = stream.get_extra_info("socket") or self._sock
+            if self.aborted:
+                self._shutdown()
+
+    def abort(self) -> None:
+        with self._lock:
+            self.aborted = True
+            self._shutdown()
+
+    def _shutdown(self) -> None:
+        if isinstance(self._sock, socket.socket):
+            with contextlib.suppress(OSError):
+                # The plain call, also for TLS: that class' own isn't safe during a read.
+                socket.socket.shutdown(self._sock, socket.SHUT_RDWR)
+
+
 def _ollama_chat(
     messages: list[dict[str, str]],
     model: str,
     url: str,
     on_token: Callable[[str], None] | None,
     timeout: float,
+    cancel: threading.Event | None = None,
 ) -> str:
     payload = {
         "model": model,
@@ -645,32 +761,48 @@ def _ollama_chat(
         "options": {"temperature": 0.2, "num_ctx": 16384},
     }
     parts: list[str] = []
-    try:
-        with httpx.stream(
-            "POST",
-            f"{normalize_url(url)}/api/chat",
-            json=payload,
-            timeout=timeout,
-            trust_env=not _is_local(url),  # as in check()
-        ) as resp:
+    connection = _Connection()
+
+    def tokens() -> Iterable[str]:
+        with (
+            httpx.Client(timeout=timeout, trust_env=not _is_local(url)) as client,  # as in check()
+            client.stream(
+                "POST",
+                f"{normalize_url(url)}/api/chat",
+                json=payload,
+                extensions={"trace": connection.trace},
+            ) as resp,
+        ):
             if resp.status_code >= 400:
                 resp.read()
                 raise OllamaError(f"Ollama returned {resp.status_code}: {resp.text.strip()}")
             for line in resp.iter_lines():
+                if connection.aborted:
+                    return
                 if not line:
                     continue
-                chunk = json.loads(line)
+                try:
+                    chunk = json.loads(line)
+                    token = (chunk.get("message") or {}).get("content") or ""
+                except (ValueError, AttributeError) as e:
+                    raise OllamaError(f"Ollama sent something unreadable: {line[:200]}") from e
                 if err := chunk.get("error"):
                     raise OllamaError(f"Ollama error: {err}")
-                token = chunk.get("message", {}).get("content", "")
-                if token:
-                    parts.append(token)
-                    if on_token:
-                        on_token(token)
+                yield token
                 if chunk.get("done"):
                     break
+
+    def on_item(token: str) -> None:
+        parts.append(token)
+        if on_token:
+            on_token(token)
+
+    try:
+        _pump(tokens, on_item, cancel)
     except httpx.HTTPError as e:
         raise OllamaError(f"Ollama request failed: {e}") from e
+    finally:
+        connection.abort()  # nothing to do after a normal end
     result = strip_wrapping("".join(parts))
     if not result:
         raise OllamaError("Ollama returned an empty response.")

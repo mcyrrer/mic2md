@@ -20,8 +20,9 @@ from rich.markup import escape
 from rich.rule import Rule
 from rich.table import Table
 
-from mic2md import __version__, index, keys, llm, models
+from mic2md import __version__, index, keys, llm, models, pipeline
 from mic2md.audio import SAMPLE_RATE, MicStream, Segmenter, list_input_devices
+from mic2md.pipeline import LlmConfig
 from mic2md.transcriber import build_vocabulary, mark_uncertain, read_glossary
 from mic2md.ui import LiveView, LlmProgress, highlight_uncertain
 from mic2md.writer import (
@@ -29,11 +30,8 @@ from mic2md.writer import (
     MAX_TAGS,
     SessionType,
     SessionWriter,
-    extract_notes,
-    extract_summary,
     format_tags,
     import_document,
-    insert_summary,
     is_raw_path,
     is_sensitive,
     merge_tags,
@@ -42,13 +40,9 @@ from mic2md.writer import (
     parse_tags,
     polish_source,
     session_type,
-    set_aside_raw,
     split_front_matter,
-    update_front_matter,
     user_tags,
-    write_final,
 )
-from mic2md.writer import keep_raw as save_original
 
 # The UI goes to stderr so stdout can be piped (e.g. `mic2md | pbcopy`).
 console = Console(stderr=True)
@@ -334,9 +328,16 @@ def _update_index(output_dir: Path) -> None:
     try:
         path = index.update(output_dir)
     except OSError as e:
-        _say(f"[yellow]⚠ Could not update the index:[/] {e}")
-        return
-    _say(f"[dim]Index updated: {path}[/]", highlight=False, soft_wrap=True)
+        _say_index(None, str(e))
+    else:
+        _say_index(path)
+
+
+def _say_index(path: Path | None, error: str = "") -> None:
+    if path is None:
+        _say(f"[yellow]⚠ Could not update the index:[/] {escape(error)}")
+    else:
+        _say(f"[dim]Index updated: {path}[/]", highlight=False, soft_wrap=True)
 
 
 class Screen:
@@ -375,37 +376,23 @@ class Screen:
             if key in ("m", "M"):
                 self.view.toggle_matrix()
 
-    def run_llm(self, progress: LlmProgress, call, fallback: str, quiet: bool):
-        """``_stream_llm`` inside the view: the step in the sidebar, the text in the panel."""
-        view = self.view
-        view.tasks.append(progress)
-        title = f"{progress.task.capitalize()} with {progress.label}"
+    def start_step(self, progress: LlmProgress, title: str, quiet: bool) -> None:
+        """An LLM step begins: list it in the sidebar, and show its text in the panel."""
+        self.view.tasks.append(progress)
         if not quiet:
-            view.output_title, view.output = title, ""
+            self.view.output_title, self.view.output = title, ""
 
-        def on_token(token: str) -> None:
-            progress.chars += len(token)
-            if not quiet:
-                view.output += token
-            self.handle_keys()
+    def step_text(self, token: str, quiet: bool) -> None:
+        if not quiet:
+            self.view.output += token
+        self.handle_keys()
 
-        try:
-            result = call(on_token)
-        except llm.LLMError as e:
-            progress.end("failed")
-            _say(f"[yellow]⚠ {progress.task.capitalize()} failed, {fallback}:[/] {e}")
-            return None
-        except KeyboardInterrupt:
-            progress.end("cancelled")
-            _say(f"[yellow]⚠ {progress.task.capitalize()} cancelled, {fallback}.[/]")
-            return None
-        progress.end("done")
+    def end_step(self, progress: LlmProgress, title: str, quiet: bool) -> None:
+        """The step is done: print its text once the view has closed."""
         if not quiet:
             self.replay.append((Rule(f"[bold]{escape(title)}[/]", style="magenta"), {}))
-            self.replay.append((view.output.strip(), {"markup": False, "highlight": False}))
-            done = f"[dim]Done in {progress.elapsed():.0f}s ({progress.chars:,} characters).[/]"
-            self.replay.append((done, {}))
-        return result
+            self.replay.append((self.view.output.strip(), {"markup": False, "highlight": False}))
+            self.replay.append((progress.summary(), {}))
 
 
 # The fullscreen view while it is up (from recording until the last LLM pass is done).
@@ -433,15 +420,10 @@ def _later(obj, **kwargs) -> None:
 class LineStreamer:
     """Prints streamed tokens a full line at a time so they don't fight the spinner."""
 
-    def __init__(self, progress: LlmProgress, echo: bool = True) -> None:
-        self.progress = progress
-        self.echo = echo
+    def __init__(self) -> None:
         self.buf = ""
 
     def __call__(self, token: str) -> None:
-        self.progress.chars += len(token)
-        if not self.echo:
-            return
         self.buf += token
         *lines, self.buf = self.buf.split("\n")
         for line in lines:
@@ -453,83 +435,133 @@ class LineStreamer:
             self.buf = ""
 
 
-def _stream_llm(
-    task: str, backend: Backend, model: str, url: str, call, fallback: str, quiet: bool = False
-):
-    """Run one LLM pass with a spinner, streaming the output unless ``quiet``.
-
-    Returns whatever ``call`` returns, or None (after a warning) on failure.
-    """
-    try:
-        llm.check(url, model, backend=backend.value)
-    except llm.LLMError as e:
-        _say(f"[yellow]⚠ Skipping {task}:[/] {e}")
-        return None
-    label = llm.describe(backend.value, model)
-    progress = LlmProgress(task, label)
-    if _screen is not None:
-        return _screen.run_llm(progress, call, fallback, quiet)
-    if not quiet:
-        console.rule(f"[bold]{task.capitalize()} with {escape(label)}[/]", style="magenta")
-    stream = LineStreamer(progress, echo=not quiet)
-    try:
-        with console.status(progress, spinner="dots"):
-            result = call(stream)
-            stream.flush()
-    except llm.LLMError as e:
-        stream.flush()
-        console.print(f"[yellow]⚠ {task.capitalize()} failed, {fallback}:[/] {e}")
-        return None
-    except KeyboardInterrupt:
-        stream.flush()
-        console.print(f"[yellow]⚠ {task.capitalize()} cancelled, {fallback}.[/]")
-        return None
-    if not quiet:
-        elapsed = time.monotonic() - progress.started
-        console.print(f"[dim]Done in {elapsed:.0f}s ({progress.chars:,} characters).[/]")
-    return result
+# How each step is named here, and what its failure means for the file.
+STEP_TASKS = {
+    "polish": ("polishing", "keeping raw transcript"),
+    "tags": ("tagging", "no tags added"),
+    "summary": ("summarizing", "file left unchanged"),
+}
 
 
-def _may_send(
-    meta: dict[str, str],
-    backend: Backend,
-    model: str,
-    url: str,
-    allow_cloud: bool,
-    *,
-    ask: bool = True,
-) -> bool:
-    """Whether the LLM may see this session. Every command that calls the LLM asks this first.
+class StepPrinter:
+    """Shows the events of a pipeline run: with a spinner, the text streaming above it, or in the
+    fullscreen view while that is up. Tagging only shows its result."""
 
-    Only a sensitive session whose text would leave the computer needs consent: --allow-cloud, or
-    a yes in the terminal (never asked for with ``ask=False``). It holds for this run only.
-    """
-    if allow_cloud or not is_sensitive(meta):
-        return True
-    if not llm.leaves_machine(backend.value, model, url):
-        # The name and address say local, but only the server knows if it passes the model on.
+    def __init__(self, label: str) -> None:
+        self.label = label
+        self.progress: LlmProgress | None = None  # of the step that runs now
+        self.stream = LineStreamer()
+        self._status = ExitStack()
+
+    def __enter__(self) -> StepPrinter:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._status.close()
+
+    def __call__(self, event: pipeline.Event) -> None:
+        if event.kind == "message":
+            _say(f"[yellow]⚠ {escape(event.text)}[/]", soft_wrap=True)
+            return
+        task, fallback = STEP_TASKS[event.step]
+        title = f"{task.capitalize()} with {self.label}"
+        quiet = event.step == "tags"
+        if event.kind == "started":
+            self._start(task, title, quiet)
+        elif event.kind == "token":
+            self._token(event, quiet)
+        else:
+            self._end(event, task, title, fallback, quiet)
+
+    def _start(self, task: str, title: str, quiet: bool) -> None:
+        self.progress = LlmProgress(task, self.label)
+        if _screen is not None:
+            _screen.start_step(self.progress, title, quiet)
+            return
+        if not quiet:
+            console.rule(f"[bold]{escape(title)}[/]", style="magenta")
+        self._status.enter_context(console.status(self.progress, spinner="dots"))
+
+    def _token(self, event: pipeline.Event, quiet: bool) -> None:
+        self.progress.chars = event.chars
+        if _screen is not None:
+            _screen.step_text(event.text, quiet)
+        elif not quiet:
+            self.stream(event.text)
+
+    def _end(
+        self, event: pipeline.Event, task: str, title: str, fallback: str, quiet: bool
+    ) -> None:
+        progress, self.progress = self.progress, None
+        self.stream.flush()
+        self._status.close()
+        if progress is None:  # the model couldn't be reached
+            if event.kind == "failed":
+                _say(f"[yellow]⚠ Skipping {task}:[/] {escape(event.text)}")
+            return
+        progress.end(event.kind)
+        if event.kind == "failed":
+            _say(f"[yellow]⚠ {task.capitalize()} failed, {fallback}:[/] {escape(event.text)}")
+        elif event.kind == "cancelled":
+            _say(f"[yellow]⚠ {task.capitalize()} cancelled, {fallback}.[/]")
+        elif event.step == "tags":
+            _say(f"[dim]Tags:[/] {escape(event.text)}", highlight=False)
+        elif _screen is not None:
+            _screen.end_step(progress, title, quiet)
+        else:
+            console.print(progress.summary())
+
+
+def _process(
+    path: Path, output_dir: Path, cfg: LlmConfig, steps: list[pipeline.Step], **options
+) -> pipeline.Result | None:
+    """Run LLM steps on a session file and show them. None if the text may not be sent."""
+    with StepPrinter(cfg.label) as printer:
         try:
-            if not llm.is_remote_model(url, model):
-                return True
-        except llm.LLMError as e:
-            console.print(
-                f"[yellow]⚠ Sensitive session: nothing is sent, since it isn't certain that "
-                f"the model runs on this computer.[/] {escape(str(e))}",
-                soft_wrap=True,
+            return pipeline.process_session(
+                path, output_dir, cfg, steps, on_event=printer, **options
             )
-            return False
-    label = escape(llm.destination(backend.value, model, url))
-    if ask and _interactive():
-        question = f"This session is sensitive. Send its text to {label}, outside this computer?"
-        if _ask(f"{question} (y/n)", "n").lower() in ("y", "yes", "j", "ja"):
-            return True
-    console.print(
-        f"[yellow]⚠ Sensitive session: nothing is sent to {label}, so there is no LLM pass and "
-        "the text stays as it is.[/] [dim]Use --allow-cloud to allow it, or a local model with "
-        "-b ollama.[/]",
+        except pipeline.ConsentRequired as e:
+            _say_not_sent(e)
+            return None
+
+
+def _may_send(meta: dict[str, str], cfg: LlmConfig, allow_cloud: bool, *, ask: bool = True) -> bool:
+    """Whether the LLM may see this session, asking in the terminal if that takes a yes.
+
+    The pipeline refuses on its own; this comes first so that you can be asked. Only a sensitive
+    session whose text would leave the computer needs consent: --allow-cloud, or a yes in the
+    terminal (never asked for with ``ask=False``). It holds for this run only.
+    """
+    try:
+        pipeline.check_consent(meta, cfg, allow_cloud)
+        return True
+    except pipeline.ConsentRequired as e:
+        if ask and not e.uncertain and _interactive():
+            question = (
+                f"This session is sensitive. Send its text to {escape(e.destination)}, "
+                "outside this computer?"
+            )
+            if _ask(f"{question} (y/n)", "n").lower() in ("y", "yes", "j", "ja"):
+                return True
+        _say_not_sent(e)
+        return False
+
+
+def _say_not_sent(e: pipeline.ConsentRequired) -> None:
+    if e.uncertain:
+        _say(
+            f"[yellow]⚠ Sensitive session: nothing is sent, since it isn't certain that "
+            f"the model runs on this computer.[/] {escape(e.uncertain)}",
+            soft_wrap=True,
+        )
+        return
+    _say(
+        f"[yellow]⚠ Sensitive session: nothing is sent to {escape(e.destination)}, so there is no "
+        "LLM pass and the text stays as it is.[/] [dim]Use --allow-cloud to allow it, or a local "
+        "model with -b ollama.[/]",
         soft_wrap=True,
     )
-    return False
 
 
 def _refuse_sensitive_flag(sensitive: bool) -> None:
@@ -545,41 +577,6 @@ def _refuse_sensitive_flag(sensitive: bool) -> None:
         raise typer.Exit(2)
 
 
-def _run_tags(
-    transcript: str,
-    language: str,
-    backend: Backend,
-    model: str,
-    url: str,
-    output_dir: Path,
-    meta: dict[str, str],
-) -> list[str] | None:
-    """Put new ``tags:`` in ``meta``: the user's own, then topic tags from the LLM, which reuses
-    tags from the other notes where they fit. ``tags_model:`` records that it was asked, so
-    `tag --all` doesn't ask again. Returns the tags, or None (and no change) if the LLM failed."""
-    try:
-        known = index.known_tags(output_dir)
-    except OSError:
-        known = []
-    tags = _stream_llm(
-        "tagging",
-        backend,
-        model,
-        url,
-        lambda on_token: llm.extract_tags(
-            transcript, language, known, model, url, on_token=on_token, backend=backend.value
-        ),
-        "no tags added",
-        quiet=True,
-    )
-    if tags:
-        tags = merge_tags(user_tags(meta), tags)
-        meta["tags"] = format_tags(tags)
-        meta["tags_model"] = llm.describe(backend.value, model)
-        _say(f"[dim]Tags:[/] {escape(', '.join(tags))}", highlight=False)
-    return tags
-
-
 def _glossary_terms(glossary: Path | None, output_dir: Path) -> list[str]:
     """Terms from ``--glossary``, else from glossary.txt in the output folder (if any)."""
     path = glossary.expanduser() if glossary else output_dir / GLOSSARY_FILE
@@ -590,38 +587,6 @@ def _glossary_terms(glossary: Path | None, output_dir: Path) -> list[str]:
     except (OSError, UnicodeDecodeError) as e:
         console.print(f"[yellow]⚠ Could not read the glossary:[/] {e}")
         return []
-
-
-def _llm_terms(meta: dict[str, str], terms: list[str] | None) -> list[str]:
-    """Glossary terms plus the participants' names, for the LLM prompts."""
-    names = [n.strip() for n in meta.get("participants", "").split(",") if n.strip()]
-    return list(dict.fromkeys([*names, *(terms or [])]))
-
-
-def _run_polish(
-    transcript: str,
-    language: str,
-    backend: Backend,
-    model: str,
-    url: str,
-    terms: list[str] | None = None,
-) -> str | None:
-    return _stream_llm(
-        "polishing",
-        backend,
-        model,
-        url,
-        lambda on_token: llm.polish(
-            transcript,
-            language,
-            model,
-            url,
-            on_token=on_token,
-            backend=backend.value,
-            terms=terms,
-        ),
-        "keeping raw transcript",
-    )
 
 
 class Recorder:
@@ -1073,11 +1038,13 @@ def _record(
     language = opts.lang.value
     model_size, model_path, no_llm = opts.model_size, opts.model_path, opts.no_llm
     marks = {"sensitive": "true"} if opts.sensitive else {}
+    cfg = LlmConfig(backend.value, llm_model, ollama_url)
     if not no_llm:
         # Asked before recording: the fullscreen view can't prompt. The answer also covers the
-        # summary that may follow.
-        opts.allow_cloud = _may_send(marks, backend, llm_model, ollama_url, opts.allow_cloud)
-        no_llm = not opts.allow_cloud
+        # summary that may follow. A session that isn't sensitive now needs none, so none is noted:
+        # if it is marked while recording, the pipeline still refuses.
+        no_llm = not _may_send(marks, cfg, opts.allow_cloud)
+        opts.allow_cloud |= opts.sensitive and not no_llm
     try:
         if model_path:
             path, model_name = model_path.expanduser(), model_path.stem
@@ -1156,29 +1123,28 @@ def _record(
     # Only typed notes: nothing for the LLM, the notes are saved as they are.
     no_llm = no_llm or not writer.lines
 
-    polished = (
-        None
-        if no_llm
-        else _run_polish(
-            writer.raw_text,
-            language,
-            backend,
-            llm_model,
-            ollama_url,
-            _llm_terms(writer.meta, terms),
+    # First the whole raw text; whatever the LLM does then starts from a complete file.
+    writer.finalize(None, None, ended)
+    result = None
+    if not no_llm:
+        result = _process(
+            writer.path,
+            output_dir,
+            cfg,
+            ["polish", "tags"] if tag else ["polish"],
+            terms=terms or [],
+            allow_cloud=opts.allow_cloud,
+            keep_original=opts.keep_raw,
         )
-    )
-    if tag and not no_llm:
-        _run_tags(
-            writer.raw_text, language, backend, llm_model, ollama_url, output_dir, writer.meta
-        )
-    writer.finalize(
-        polished, llm.describe(backend.value, llm_model), ended, keep_original=opts.keep_raw
-    )
-    _update_index(output_dir)
+        if result and result.failed and not tag:
+            pipeline.mark_failed(writer.path, ["tags", "summary"])  # the caller's, now skipped
+    if result and result.done:
+        _say_index(result.index, result.index_error)
+    else:
+        _update_index(output_dir)
     _later(Rule(style="green"))
     _say(f"[green]✔ Saved[/] [link=file://{writer.path}]{writer.path}[/link]")
-    return writer, polished
+    return writer, result.polished if result else None
 
 
 def _refuse_original(file: Path) -> None:
@@ -1272,37 +1238,30 @@ def polish(
         _refuse_sensitive_flag(sensitive)
         _refuse_own_tags(ctx, tags)
     text = file.read_text(encoding="utf-8")
-    meta, _ = parse_document(text)
-    source = polish_source(file, text)
-    raw = source.text
-    if not raw:
+    meta = split_front_matter(text)[0]
+    if not polish_source(file, text).text:
         console.print("[red]No transcript found in file.[/]")
         raise typer.Exit(1)
-    language = lang.value if lang else meta.get("language", "en")
-    llm_model = llm_model or llm.default_model(backend.value)
-    polished = None
-    if _may_send(meta, backend, llm_model, ollama_url, allow_cloud):
-        polished = _run_polish(
-            raw, language, backend, llm_model, ollama_url, _llm_terms(meta, terms)
+    cfg = LlmConfig(backend.value, llm_model or llm.default_model(backend.value), ollama_url)
+    result = None
+    if _may_send(meta, cfg, allow_cloud):
+        result = _process(
+            file,
+            output_dir,
+            cfg,
+            ["polish", "tags"],
+            terms=terms,
+            language=lang.value if lang else None,
+            keep_original=keep_raw,
+            allow_cloud=allow_cloud or is_sensitive(meta),  # then you just said yes
         )
-    if polished is None:
+    if result is None or result.polished is None:
         if imported:
             console.print(f"[dim]The imported file is kept: {file}[/]", soft_wrap=True)
         raise typer.Exit(1)
-    meta["llm_model"] = llm.describe(backend.value, llm_model)
-    _run_tags(raw, language, backend, llm_model, ollama_url, output_dir, meta)
-    if source.replaces_original:
-        console.print(
-            "[yellow]⚠ The kept original has another text than the session, which is newer.[/] "
-            f"Polished the session's text; the old original is now {set_aside_raw(file).name}.",
-            soft_wrap=True,
-        )
-    if keep_raw and source.is_original:
-        save_original(file, raw)
-    write_final(file, meta, raw, polished, summary=extract_summary(text), notes=extract_notes(text))
-    _update_index(output_dir)
+    _say_index(result.index, result.index_error)
     console.print(f"[green]✔ Updated[/] {file}", soft_wrap=True)
-    _emit_stdout(polished)
+    _emit_stdout(result.polished)
 
 
 def _import_external(
@@ -1416,8 +1375,9 @@ def _record_for_summary(
     sensitive: bool = False,
     allow_cloud: bool = False,
     tags: str = "",
-) -> Path:
-    """Record and polish a new session for `summarize`; returns its file.
+) -> tuple[Path, bool]:
+    """Record and polish a new session for `summarize`; returns its file, and whether you allowed
+    it to be sent to a cloud.
 
     Tags are left to the summarize pass, so they are only asked for once. A fullscreen view
     stays on ``stack`` so the summary streams into it too.
@@ -1451,7 +1411,7 @@ def _record_for_summary(
             soft_wrap=True,
         )
         raise typer.Exit(1)
-    return writer.path
+    return writer.path, opts.allow_cloud
 
 
 @app.command()
@@ -1557,7 +1517,7 @@ def _summarize(
         _refuse_original(file)
         file = file.resolve()  # see polish
     if file is None:
-        file = _record_for_summary(
+        file, allow_cloud = _record_for_summary(
             ctx,
             lang,
             backend,
@@ -1571,7 +1531,6 @@ def _summarize(
             allow_cloud,
             tags,
         )
-        allow_cloud = True  # consent, if it was needed, was given before the recording
     elif imported := not file.is_relative_to(output_dir):
         file = _import_external(file, output_dir, lang, kind, sensitive, tags)
         _update_index(output_dir)
@@ -1583,39 +1542,25 @@ def _summarize(
     if not transcript:
         _say("[red]No transcript found in file.[/]")
         raise typer.Exit(1)
-    language = lang.value if lang else meta.get("language", "en")
-    summary = None
-    if _may_send(meta, backend, llm_model, ollama_url, allow_cloud):
-        summary = _stream_llm(
-            "summarizing",
-            backend,
-            llm_model,
-            ollama_url,
-            lambda on_token: llm.summarize(
-                transcript,
-                language,
-                meeting=meta.get("meeting", ""),
-                participants=meta.get("participants", ""),
-                model=llm_model,
-                url=ollama_url,
-                on_token=on_token,
-                backend=backend.value,
-                terms=terms,
-                notes=extract_notes(text),
-                session_type=session_type(meta).value,
-            ),
-            "file left unchanged",
+    cfg = LlmConfig(backend.value, llm_model, ollama_url)
+    result = None
+    if _may_send(meta, cfg, allow_cloud):
+        result = _process(
+            file,
+            output_dir,
+            cfg,
+            ["summary", "tags"],
+            terms=terms,
+            language=lang.value if lang else None,
+            allow_cloud=allow_cloud or is_sensitive(meta),  # then you just said yes
         )
-    if summary is None:
+    if result is None or result.summary is None:
         if imported:
             _say(f"[dim]The imported file is kept: {file}[/]", soft_wrap=True)
         raise typer.Exit(1)
-    meta["summary_model"] = llm.describe(backend.value, llm_model)
-    _run_tags(transcript, language, backend, llm_model, ollama_url, output_dir, meta)
-    insert_summary(file, meta, text, summary)
-    _update_index(output_dir)
+    _say_index(result.index, result.index_error)
     _say(f"[green]✔ Updated[/] {file}", soft_wrap=True)
-    return summary
+    return result.summary
 
 
 @app.command()
@@ -1725,6 +1670,7 @@ def tag(
     except llm.LLMError as e:
         console.print(f"[red]Can't tag:[/] {e}")
         raise typer.Exit(1) from e
+    cfg = LlmConfig(backend.value, llm_model, ollama_url)
     failed = 0
     for path in targets:
         console.print(f"[bold]{escape(path.name)}[/]", highlight=False)
@@ -1734,14 +1680,12 @@ def tag(
             continue
         # Only a file you named is worth a question; --all could mean dozens of them.
         ask = path in named
-        if not _may_send(meta, backend, llm_model, ollama_url, allow_cloud, ask=ask):
+        if not _may_send(meta, cfg, allow_cloud, ask=ask):
             failed += ask
             continue
-        language = meta.get("language", "en")
-        if not _run_tags(transcript, language, backend, llm_model, ollama_url, output_dir, meta):
-            failed += 1
-            continue
-        update_front_matter(path, meta)
+        allowed = allow_cloud or is_sensitive(meta)  # then you just said yes
+        result = _process(path, output_dir, cfg, ["tags"], allow_cloud=allowed, update_index=False)
+        failed += result is None or not result.done
     _update_index(output_dir)
     if failed:
         raise typer.Exit(1)

@@ -73,8 +73,8 @@ This is the one security-relevant choice `mic2md` exposes to the user, via `--ba
   handling/retention policies, which mic2md has no control over.
 
 **Sensitive sessions** (`sensitive: true`, set with `--sensitive`) add a second decision per run.
-`cli._may_send` stands before every LLM call path (recording, `polish`, `summarize`, `tag`) and
-stops the pass unless you pass `--allow-cloud` or answer yes in the terminal. `llm.leaves_machine`
+`pipeline.process_session`, the only way to an LLM step, refuses to send its text
+(`check_consent`) unless you pass `--allow-cloud` or answer yes in the terminal. `llm.leaves_machine`
 decides what counts: `claude`, `copilot`, Ollama on a host other than this one, and Ollama's own
 cloud models (names ending in `cloud`), which a local Ollama server passes on. For any other model
 `llm.is_remote_model` asks the server whether it passes it on (`remote_host`); without a clear

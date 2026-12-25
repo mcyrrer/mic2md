@@ -12,6 +12,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import NamedTuple
 
+from mic2md.locks import file_lock
+
 TRANSCRIPTS_DIR = "transcripts"
 MAX_TAGS = 8
 
@@ -195,6 +197,11 @@ def normalize_tags(tags: list[str]) -> list[str]:
 def merge_tags(user: list[str], llm: list[str]) -> list[str]:
     """The tags to show: the user's first, then the LLM's; normalized, unique, at most 8."""
     return normalize_tags([*user, *llm])[:MAX_TAGS]
+
+
+def failed_steps(meta: dict[str, str]) -> list[str]:
+    """The LLM steps that were started but didn't finish (``failed: polish, summary``)."""
+    return [s.strip() for s in meta.get("failed", "").split(",") if s.strip()]
 
 
 def user_tags(meta: dict[str, str]) -> list[str]:
@@ -459,6 +466,8 @@ class SessionWriter:
         self.lines: list[str] = []
         # Typed notes, "[HH:MM:SS] text"; kept apart so raw_text is speech only.
         self.notes: list[str] = []
+        # Lines and notes that couldn't be written yet, as they should be in the file.
+        self.unsaved: list[str] = []
         self.path.parent.mkdir(parents=True, exist_ok=True)
         heading = f"# Transcript {self.started:%Y-%m-%d %H:%M}\n\n"
         # Mode "x": never write over a session that took the name just now.
@@ -471,19 +480,34 @@ class SessionWriter:
 
     def append(self, text: str, at: float | None = None) -> None:
         """Add a finished line; ``at`` (seconds into the session) becomes a [HH:MM:SS] prefix."""
+        # Said aloud, "NOTE:" would look like a typed note, which the LLM passes leave out.
+        text = re.sub(rf"\A{NOTE_MARK}", NOTE_MARK.capitalize(), text)
         if at is not None:
             text = f"[{format_duration(timedelta(seconds=at))}] {text}"
         self.lines.append(text)
-        with self.path.open("a", encoding="utf-8") as fh:
-            fh.write(text + "\n\n")
+        self._save(text)
 
     def append_note(self, text: str, at: float | None = None) -> None:
         """Add a typed note; it goes to the file right away, marked so it isn't speech."""
         text = " ".join(text.split())
         stamp = format_duration(timedelta(seconds=at or 0))
         self.notes.append(f"[{stamp}] {text}")
+        self._save(f"[{stamp}] {NOTE_MARK} {text}")
+
+    def _save(self, text: str) -> None:
+        """Append to the file. After a failure (OSError) the next call saves this text as well."""
+        self.unsaved.append(text)
+        # The lock: another command may be replacing the file, and would lose this line.
+        try:
+            with file_lock(self.path, timeout=2.0):
+                self._append_unsaved()
+        except TimeoutError:
+            self._append_unsaved()
+
+    def _append_unsaved(self) -> None:
         with self.path.open("a", encoding="utf-8") as fh:
-            fh.write(f"[{stamp}] {NOTE_MARK} {text}\n\n")
+            fh.write("".join(f"{text}\n\n" for text in self.unsaved))
+        self.unsaved.clear()
 
     def finalize(
         self,
@@ -500,6 +524,7 @@ class SessionWriter:
         if polished and keep_original:
             keep_raw(self.path, self.raw_text)
         write_final(self.path, self.meta, self.raw_text, polished, notes=self.notes)
+        self.unsaved.clear()
 
     def discard_if_empty(self) -> bool:
         if not self.lines and not self.notes:

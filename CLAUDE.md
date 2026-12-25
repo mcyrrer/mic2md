@@ -39,7 +39,11 @@ src/mic2md/
   models.py       REGISTRY of ggml models per language, cache dir, httpx downloader
   llm.py          chat() → Ollama /api/chat, `claude -p` (stream-json) or `copilot -p`
                   (text; all CLIs via _run_cli from an empty temp dir), SYSTEM_PROMPT
-                  (polish), SUMMARY_PROMPT (summarize), check(), strip_wrapping()
+                  (polish), SUMMARY_PROMPT (summarize), check(), strip_wrapping(). Every call
+                  takes a `cancel` event
+  pipeline.py     process_session(): the LLM steps polish, tags and summary on a session file,
+                  with events and a Result. No typer, rich or printing
+  locks.py        file_lock() (threads + processes), try_flock()
   meetings.py     EventKit lookup of the meetings in progress (title + attendees) for front
                   matter; several at once → `cli._choose_meeting` asks which one
   index.py        index.md builder (scans transcripts/**/ front matter), migrate_flat()
@@ -76,9 +80,10 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
 4. Ctrl+C raises `KeyboardInterrupt` in `run()`. `finish()` re-commits `pending` (an
    utterance interrupted mid-transcription), drains the leftover frames and flushes the
    segmenter.
-5. `_run_polish` calls `llm.check`, then `llm.polish` (streamed to stderr). `writer.finalize`
-   first saves the raw transcript as `<name>.raw.md`, then atomically rewrites the file with the
-   polished text only.
+5. `writer.finalize(None, …)` completes the raw file. `cli._process` then runs
+   `pipeline.process_session` on it: `llm.check`, `llm.polish`, save, and so on per step.
+   Polish first saves the raw transcript as `<name>.raw.md`, then replaces the text.
+   `cli.StepPrinter` shows the events (spinner and streamed text on stderr, or the fullscreen view).
 
 ## Conventions and invariants
 
@@ -88,6 +93,20 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   rewrite goes through `writer.atomic_write` (temp file + `replace`; removes the temp file on
   failure, new files are 0600, rewrites keep the mode). Use it for every whole-file write. If Ollama fails for any reason, keep
   the raw transcript and warn; don't crash. Raw text is only removed once a polish succeeded.
+- **LLM steps only go through `pipeline.process_session`**, for the CLI and the server alike. It
+  - raises `ConsentRequired` before sending a sensitive session to a cloud (`check_consent`; the CLI's
+    `_may_send` asks first and then passes `allow_cloud=True`);
+  - saves every finished step at once, and re-reads the file first: if it was edited while the model
+    worked, tags and summary go into the new text and polish fails, since it would replace the edit;
+  - keeps the steps that didn't finish in `failed:` (front matter), also those never run because an
+    earlier one failed, until they succeed. Only `tags` may fail without stopping the run;
+  - returns a `Result`; it never raises for a failed step. A callback that raises is ignored.
+- **Cancelling**: a `threading.Event` stops the whole run, also before the first token
+  (`llm._pump` reads in a thread; the Ollama socket is shut down, a CLI's process group is ended and
+  reaped). Ctrl+C stops the step it hits.
+- **Locks** (`locks.file_lock`): `run` = one LLM run per file, `write` = read, change, write back.
+  Take `write` around any change to a session file. Lock files are in `<config_dir>/locks`, never
+  beside the notes.
 - **Kept original**: `<name>.raw.md` beside the session (`writer.raw_path`/`read_raw`/`keep_raw`):
   the raw lines, no front matter, no typed notes. Written (and fsynced) before the polished file
   and never overwritten, unless it is empty. `polish` starts from it (`writer.polish_source`, which
@@ -158,8 +177,8 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   HTML comes only from `server.markdown.render`. List items of sensitive sessions have no title
   or tags. FastAPI's docs pages (CDN), telemetry and uvicorn's access log stay off. A new part of the
   API is a module with `create_router(...)`, included in `create_app`.
-- **Cloud consent**: every command that calls the LLM must first ask `cli._may_send`. For a
-  sensitive session whose text would leave the computer (`llm.leaves_machine`: claude, copilot,
+- **Cloud consent**: `pipeline.check_consent` decides, inside `process_session`; the commands
+  ask `cli._may_send` first, so that you can say yes. For a sensitive session whose text would leave the computer (`llm.leaves_machine`: claude, copilot,
   Ollama on another host or an Ollama `*cloud` model; else `llm.is_remote_model` asks the server
   whether it passes the model on, and no answer means nothing is sent) it needs `--allow-cloud` or a yes in the
   terminal, for that run only. Otherwise there is no LLM pass and the text stays as it is.
@@ -223,8 +242,9 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   `_record` puts it on the caller's `ExitStack`, so it stays up from recording through
   `finish()`, polish, tags and, in `summarize` without FILE, the summary. While it is up
   (module global `cli._screen`) nothing may print: use `_say` (logged in the sidebar and
-  replayed after close) or `_later` (replay only); `_stream_llm` hands off to
-  `Screen.run_llm`, which streams into `LiveView.output` and adds an `LlmProgress` step.
+  replayed after close) or `_later` (replay only); `StepPrinter` hands off to
+  `Screen.start_step`/`step_text`/`end_step`, which stream into `LiveView.output` and add an
+  `LlmProgress` step.
   `LiveView.stop()` freezes the clock when recording ends. `--transcript` prints
   `view.lines` after it closes.
   `ui.BottomAligned` renders the tail of the transcript that fits the panel height.
