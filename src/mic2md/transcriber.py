@@ -94,6 +94,15 @@ def mark_uncertain(text: str, uncertain: set[str]) -> str:
     return _WORD.sub(lambda m: m[0] + "(?)" if word_key(m[0]) in uncertain else m[0], text)
 
 
+_MARKED = re.compile(_WORD.pattern + r"\(\?\)")
+
+
+def split_uncertain(text: str) -> tuple[str, list[str]]:
+    """Inverse of :func:`mark_uncertain`: the text without the marks, and the marked words."""
+    words = [w.removesuffix("(?)") for w in _MARKED.findall(text)]
+    return _MARKED.sub(lambda m: m[0].removesuffix("(?)"), text), list(dict.fromkeys(words))
+
+
 def read_glossary(path: Path) -> list[str]:
     """One term per line; blank lines and ``#`` comments are skipped, duplicates dropped."""
     terms: list[str] = []

@@ -2,14 +2,45 @@
 
 ## Overview / threat model
 
-`mic2md` is a single-user local CLI, not a service: no network listener, no
-authentication/authorization surface, no multi-tenant data. It runs on a developer's own
+`mic2md` is a single-user local CLI with no multi-tenant data. Only `mic2md web` listens for
+connections, on `127.0.0.1` and while it runs; see [The local web server](#the-local-web-server). It runs on a developer's own
 Mac, reads the mic and (optionally) the local calendar, writes Markdown files to the local
 filesystem, and calls out to one LLM backend chosen by the user. The relevant threats are
-therefore not "attacker reaches this process over the network" but (1) sensitive audio/text
+therefore (1) sensitive audio/text
 leaving the machine when the user opts into a cloud backend, (2) other local users/processes
-observing that data in transit on the same machine, and (3) capturing other people's speech
-without their knowledge.
+observing that data in transit on the same machine, (3) capturing other people's speech
+without their knowledge, and (4) a web page or another local user reaching `mic2md web`.
+
+## The local web server
+
+`mic2md web` (`src/mic2md/server/`) can read every session, so each request is checked before
+anything else sees it (`auth.AccessMiddleware`):
+
+- **Address**: the socket is bound to `127.0.0.1`. Other computers can't connect.
+- **Host** must be exactly `127.0.0.1:<port>` or `localhost:<port>`, which stops DNS rebinding.
+- **Origin**, when sent, must be the server's own, with port. `null` is refused. No CORS headers.
+- **Key**: everything under `/api` needs it, as a bearer token or through the cookie. The key is 32
+  random bytes in `<config folder>/api-key`, created with mode 0600 before the name exists. A file
+  that others could read is set back to 0600 with a warning; one that is a link, belongs to someone
+  else or holds no valid key is refused. Secrets are compared in constant time.
+- **Browser**: a random one-time code, valid for a minute (five when it is printed), gives an
+  `HttpOnly`, `SameSite=Strict` cookie. The cookie is an HMAC of the key, not the key. Writing with
+  the cookie also needs the header `X-Mic2md: 1`.
+- **Content**: Markdown is rendered with HTML and images off, and only `http`, `https`, `mailto` and
+  `#fragment` links. The content security policy allows only the server's own files and no inline
+  script or style.
+- **Leaks**: no access log (addresses hold codes and search text), no FastAPI telemetry, `no-store`
+  on API answers, and errors never repeat what was sent.
+
+Limits:
+- Any program running as you can read the key file, just as it can read the transcripts.
+- The connection is plain HTTP. It never leaves the computer.
+- The sign-in link is an argument to the program that opens the browser, so another local user who
+  watches the process list could try to use it first. Then your own sign-in fails.
+- Browsers share cookies between ports on the same host name. Another web server that you run on
+  `127.0.0.1` and visit in the same browser receives the cookie. The Origin check stops its pages from
+  calling the API, but the server itself could use the cookie.
+- A sensitive session's participants are in the session list; its title and tags aren't.
 
 ## Data sensitivity
 
@@ -47,7 +78,7 @@ stops the pass unless you pass `--allow-cloud` or answer yes in the terminal. `l
 decides what counts: `claude`, `copilot`, Ollama on a host other than this one, and Ollama's own
 cloud models (names ending in `cloud`), which a local Ollama server passes on. `tag --all` skips
 sensitive sessions without asking. Their title and tags stay out of the file name, `index.md`, the
-web list and the "existing tags" sent along when other notes are tagged. Limits:
+session list of `mic2md web` and the "existing tags" sent along when other notes are tagged. Limits:
 - The files are not encrypted, and the folder still shows that a session exists, when and of what
   type. Anyone who can read the folder can read the title inside the file.
 - Marking an existing session by hand doesn't rename it, so a title in its file name stays.
@@ -112,7 +143,7 @@ Checked directly in `src/mic2md/llm.py`:
 
 ## Secrets and credentials
 
-Confirmed: mic2md itself stores no secrets or credentials.
+The only secret mic2md stores is the key to its own local API (see above).
 - Ollama needs no API key (plain local HTTP).
 - `claude -p` and `copilot -p` rely entirely on those CLIs' own separately-configured
   authentication (`claude` login / `copilot login`, per `CLI_INSTALL` messages in `llm.py`);
@@ -137,11 +168,10 @@ particularly when `--backend claude`/`--backend copilot` sends that data to a th
 
 ## What's NOT a risk here, and why
 
-- **No network listener**: mic2md is a CLI invoked interactively; it never binds a port or
-  accepts inbound connections, so there is no remote attack surface into the process itself.
-- **No auth/authz needed**: single local user, single local process, local filesystem
-  permissions are the only relevant boundary (standard OS file permissions on
-  `<output_dir>/transcripts/` apply, nothing app-specific).
+- **No access from other computers**: nothing listens on a network interface. Without
+  `mic2md web`, nothing listens at all.
+- **No user accounts**: there is one local user. File permissions protect
+  `<output_dir>/transcripts/`, nothing app-specific.
 - **No multi-tenant data**: one user's transcripts never mix with another's; there's no
   shared server-side state to leak across users.
 - **Atomic writes** (`writer.write_final`, `insert_summary`, `update_front_matter`,

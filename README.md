@@ -60,8 +60,9 @@ Index updated: ~/Documents/mic2md/index.md
   (a fast Whisper pass that only encodes the audio so far).
   Each sentence is committed as soon as you pause. Pass `--transcript`/`-t` to also print each
   finished sentence to the terminal as it's saved.
-- **Local web view.** `mic2md web` serves a read-only page on `127.0.0.1` that lists every
-  session and shows its summary, notes and transcript as plain text.
+- **Local web page and API.** `mic2md web` opens a page on `127.0.0.1` that lists every session and
+  shows its summary, text, original and notes. Other programs on this computer can read the same
+  things with a key, see [docs/api.md](docs/api.md).
 - **Neural speech detection.** [Silero VAD](https://github.com/snakers4/silero-vad) decides
   when you're speaking, so fans, typing and room noise don't start or cut off sentences.
   `--vad energy` switches to a simple loudness threshold instead.
@@ -183,7 +184,7 @@ mic2md summarize ~/Downloads/teams-transcript.md   # import a file from elsewher
 mic2md tag FILE...                      # (re-)tag specific notes
 mic2md tag --all                        # add tags to every note the LLM hasn't tagged
 mic2md reindex                          # rebuild index.md
-mic2md web                              # browse sessions in a local, read-only web page
+mic2md web                              # browse sessions in a local web page, with an API
 mic2md models                           # list models and which are downloaded
 ```
 
@@ -206,7 +207,7 @@ Without a command, `mic2md` records, polishes and summarizes. `p` and `s` are sh
 | `notes` (`n`) | Paste a transcript (end with Ctrl+D, or pipe it in) and save it as a session without any LLM pass; asks for date, language, type and meeting |
 | `tag [FILE...] [--all]` | Add topic tags. Named files are always re-tagged; `--all` picks every session without LLM tags. Your own tags are kept |
 | `reindex` | Rebuild `index.md` and move sessions saved by older versions into `transcripts/meeting/YYYY-MM/` |
-| `web` (`w`) | Serve a read-only page on `127.0.0.1` (`--port/-p`, default 8765; `--no-open`) that lists sessions, filters by type, tag and title, and shows summary, notes and transcript |
+| `web` (`w`) | Serve a web page and an [API](docs/api.md) for your sessions on `127.0.0.1` (`--port/-p`, default 8765). Opens the browser signed in; `--no-open` prints the sign-in link instead. Ctrl+C stops it |
 | `models` | List Whisper models and which are downloaded |
 
 ### Options

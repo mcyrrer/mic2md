@@ -1,0 +1,160 @@
+"""Who may talk to the server: Host and Origin checks, API key, browser sign-in, headers."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import logging
+import secrets
+import threading
+import time
+
+from fastapi import APIRouter
+from fastapi.responses import PlainTextResponse, RedirectResponse, Response
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.requests import HTTPConnection
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from mic2md.server.errors import error_response, status_response
+
+COOKIE = "mic2md_session"
+WRITE_HEADER = "x-mic2md"
+CODE_TTL_S = 60.0
+_READ_METHODS = {"GET", "HEAD", "OPTIONS"}
+_HEADERS = {
+    "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; "
+    "font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; "
+    "form-action 'self'; frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+log = logging.getLogger("mic2md.server")
+
+
+def _same(a: str, b: str) -> bool:
+    return hmac.compare_digest(a.encode("utf-8", "replace"), b.encode("utf-8", "replace"))
+
+
+class Auth:
+    """The API key, and what is derived from it."""
+
+    def __init__(self, key: str) -> None:
+        if len(key) < 32:
+            raise ValueError("The API key is too short.")
+        self.key = key
+        self._codes: dict[str, float] = {}  # one-time code → when it expires
+        self._lock = threading.Lock()
+
+    @property
+    def cookie(self) -> str:
+        """The browser's cookie: survives a restart, changes with the key, doesn't reveal it."""
+        return hmac.new(self.key.encode(), b"mic2md browser session", hashlib.sha256).hexdigest()
+
+    def new_code(self, ttl: float = CODE_TTL_S) -> str:
+        """A one-time code for ``/login?code=``."""
+        code, now = secrets.token_urlsafe(32), time.monotonic()
+        with self._lock:
+            self._codes = {c: end for c, end in self._codes.items() if end > now}
+            self._codes[code] = now + ttl
+        return code
+
+    def redeem(self, code: str) -> bool:
+        """Whether ``code`` is valid. It isn't afterwards."""
+        with self._lock:
+            # No early exit: the time taken says nothing about which code was close.
+            found = [c for c in self._codes if _same(c, code)]
+            return any(self._codes.pop(c) > time.monotonic() for c in found)
+
+    def bearer_ok(self, header: str) -> bool:
+        scheme, _, token = header.partition(" ")
+        return scheme.lower() == "bearer" and _same(token.strip(), self.key)
+
+    def cookie_ok(self, value: str) -> bool:
+        return _same(value, self.cookie)
+
+
+def is_api(path: str) -> bool:
+    return path == "/api" or path.startswith("/api/")
+
+
+class AccessMiddleware:
+    """Checks every request before anything else sees it, and adds the security headers."""
+
+    def __init__(self, app: ASGIApp, auth: Auth, port: int) -> None:
+        self.app = app
+        self.auth = auth
+        self.hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        if port == 80:  # browsers leave out the default port
+            self.hosts |= {"127.0.0.1", "localhost"}
+
+    def _refusal(self, scope: Scope) -> Response | None:
+        headers = Headers(scope=scope)
+        hosts = headers.getlist("host")
+        if len(hosts) != 1 or hosts[0].lower() not in self.hosts:
+            return error_response(403, "forbidden", "Wrong Host header.")
+        # Only pages from this very address. A page on another port or "null" is foreign.
+        if any(o.lower() != f"http://{hosts[0].lower()}" for o in headers.getlist("origin")):
+            return error_response(403, "forbidden", "Requests from other sites are not allowed.")
+        if not is_api(scope["path"]):
+            return None
+        if (bearer := headers.get("authorization")) is not None:
+            allowed, by_cookie = self.auth.bearer_ok(bearer), False
+        else:
+            cookie = HTTPConnection(scope).cookies.get(COOKIE, "")
+            allowed, by_cookie = self.auth.cookie_ok(cookie), True
+        if not allowed:
+            return status_response(401, {"WWW-Authenticate": "Bearer"})
+        if by_cookie and scope["method"] not in _READ_METHODS and headers.get(WRITE_HEADER) != "1":
+            return error_response(403, "forbidden", "The X-Mic2md header is missing.")
+        return None
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "lifespan":
+            await self.app(scope, receive, send)
+            return
+        if scope["type"] != "http":  # there are no WebSockets here
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        started = False
+        no_store = is_api(scope["path"]) or scope["path"] == "/login"
+
+        async def send_with_headers(message: Message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+                headers = MutableHeaders(scope=message)
+                for name, value in _HEADERS.items():
+                    headers[name] = value
+                # Static files are checked with the server, so an upgrade shows at once.
+                headers["Cache-Control"] = "no-store" if no_store else "no-cache"
+            await send(message)
+
+        if (refusal := self._refusal(scope)) is not None:
+            await refusal(scope, receive, send_with_headers)
+            return
+        try:
+            await self.app(scope, receive, send_with_headers)
+        except Exception:
+            # The route, not the URL: a query may hold search text or a code.
+            log.exception("Request failed: %s", getattr(scope.get("route"), "path", "?"))
+            if started:
+                raise
+            await status_response(500)(scope, receive, send_with_headers)
+
+
+def create_router(auth: Auth) -> APIRouter:
+    router = APIRouter()
+
+    @router.get("/login", include_in_schema=False)
+    def login(code: str = "") -> Response:
+        if not auth.redeem(code):
+            return PlainTextResponse(
+                "This sign-in link has already been used or is too old. "
+                "Stop `mic2md web` and start it again to get a new one.",
+                status_code=403,
+            )
+        response = RedirectResponse("/", status_code=303)
+        response.set_cookie(COOKIE, auth.cookie, httponly=True, samesite="strict", path="/")
+        return response
+
+    return router

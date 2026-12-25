@@ -32,6 +32,9 @@ No microphone, downloaded Whisper model, or running Ollama instance is required.
   files, `migrate_flat()` for legacy flat layouts.
 - **`test_models.py`** — `models.REGISTRY` shape/consistency checks (no actual downloads).
 - **`test_meetings.py`** — EventKit meeting lookup logic with fakes; no real Calendar access.
+- **`test_server.py`**, **`test_settings.py`** — the web server through FastAPI's `TestClient`
+  (access rules, hostile files and Markdown), the key file, and one test that starts the real command
+  and talks to it over a socket.
 
 Style: plain `pytest` functions (no test classes), `monkeypatch` and `tmp_path` fixtures,
 small local helper functions (`_mock`, `_fake_claude`, `frames`, `run`) rather than shared

@@ -176,19 +176,31 @@ def extract_notes(text: str) -> list[str]:
     return [f"[{t}] {note}" for t, note in _RAW_NOTE.findall(text)]
 
 
+def _strip_blocks(text: str) -> tuple[dict[str, str], str]:
+    """(front matter, body without the summary block and typed notes)."""
+    meta, body = split_front_matter(text)
+    body = _SUMMARY_SECTION.sub("", body, count=1)
+    body = _NOTES_SECTION.sub("\n", body, count=1)
+    return meta, re.sub(r"\n*" + _RAW_NOTE.pattern + r"\n?", "\n", body, flags=re.M)
+
+
 def parse_document(text: str) -> tuple[dict[str, str], str]:
     """Split a session file into (front matter, transcript).
 
     The transcript is the raw text when the file still has it, otherwise the polished body.
     A summary block added by ``summarize`` and typed notes are never part of it.
     """
-    meta, body = split_front_matter(text)
-    body = _SUMMARY_SECTION.sub("", body, count=1)
-    body = _NOTES_SECTION.sub("\n", body, count=1)
-    body = re.sub(r"\n*" + _RAW_NOTE.pattern + r"\n?", "\n", body, flags=re.M)
+    meta, body = _strip_blocks(text)
     if m := _RAW_SECTION.search(body):
         return meta, m.group(1).strip()
     return meta, _TRANSCRIPT_HEADING.sub("", body).strip()
+
+
+def readable_body(text: str) -> str:
+    """The text to read: like the transcript of :func:`parse_document`, but the polished text
+    also for old files that keep the raw transcript in a section of its own."""
+    _, body = _strip_blocks(text)
+    return _TRANSCRIPT_HEADING.sub("", _RAW_SECTION.sub("", body)).strip()
 
 
 RAW_SUFFIX = ".raw.md"
@@ -228,13 +240,21 @@ def keep_raw(path: Path, raw: str) -> None:
 def polish_source(path: Path, text: str) -> tuple[str, bool]:
     """(transcript to polish, whether it is the original) for the session file ``path``.
 
-    ``text`` is the file's content. The original is the kept ``.raw.md``, the raw section of
-    files from older versions, or the body of a session that was never polished. A polished body
-    (``llm_model`` in the front matter) is all that is left of some old files; it can be polished
-    again but must not be kept as the original.
+    ``text`` is the file's content. The original is the kept ``.raw.md``, or see
+    :func:`own_transcript`.
     """
     if (original := read_raw(path)) is not None:
         return original, True
+    return own_transcript(text)
+
+
+def own_transcript(text: str) -> tuple[str, bool]:
+    """(transcript in the session file itself, whether it is the original).
+
+    The original is the raw section of files from older versions, or the body of a session that
+    was never polished. A polished body (``llm_model`` in the front matter) is all that is left of
+    some old files; it can be polished again but must not be kept as the original.
+    """
     meta, transcript = parse_document(text)
     return transcript, not meta.get("llm_model") or bool(_RAW_SECTION.search(text))
 
