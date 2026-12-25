@@ -1,0 +1,64 @@
+import { h } from "./dom.js";
+import { lang, plural, t } from "./i18n.js";
+
+const locale = () => (lang === "sv" ? "sv-SE" : "en-GB");
+const two = (n) => String(n).padStart(2, "0");
+
+/** Seconds as HH:MM:SS. */
+export function clock(seconds) {
+  const s = Math.max(0, Math.floor(seconds));
+  return `${two(Math.floor(s / 3600))}:${two(Math.floor(s / 60) % 60)}:${two(s % 60)}`;
+}
+
+function format(iso, options) {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? "" : new Intl.DateTimeFormat(locale(), options).format(date);
+}
+
+export function day(iso) {
+  const date = new Date(iso);
+  const year = date.getFullYear() === new Date().getFullYear() ? undefined : "numeric";
+  const text = format(iso, { weekday: "long", day: "numeric", month: "long", year });
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+export const time = (iso) => format(iso, { hour: "2-digit", minute: "2-digit" });
+export const number = (n) => new Intl.NumberFormat(locale()).format(n);
+
+export function duration(seconds) {
+  const minutes = Math.max(1, Math.round(seconds / 60));
+  if (minutes < 60) return t("minutes", { n: minutes });
+  return t("hours", { h: Math.floor(minutes / 60), m: minutes % 60 });
+}
+
+/** Title for lists. The server sends "" for sensitive sessions. */
+export const listTitle = (item) => (item.sensitive ? t("private_title") : item.title || t("untitled"));
+
+export const typeName = (type) => (type === "thoughts" ? t("type_thoughts") : t("type_meeting"));
+
+/** One sentence per failed step. */
+export const failedText = (steps) => steps.map((step) => t(`failed_${step}`)).join(" ");
+
+export const openActions = (n) => plural("open_actions", n);
+
+export function backendName(status) {
+  if (!status?.backend) return t("cloud_service");
+  const key = `backend_${status.backend}`;
+  const name = t(key);
+  return name === key ? status.backend : name;
+}
+
+/** Same rule as `transcriber.word_key`: case and punctuation don't matter. */
+const wordKey = (word) => word.toLowerCase().replace(/[^\p{L}\p{N}_]/gu, "");
+
+/** A line's text with the words the speech recognition was unsure of underlined. */
+export function marked({ text, uncertain }) {
+  const keys = new Set((uncertain ?? []).map(wordKey).filter(Boolean));
+  if (!keys.size) return [text];
+  return text
+    .split(/([\p{L}\p{N}_'’-]+)/u)
+    .filter(Boolean)
+    .map((part) =>
+      keys.has(wordKey(part)) ? h("span", { class: "unsure", title: t("uncertain") }, part, h("span", { class: "sr" }, "(?)")) : part,
+    );
+}

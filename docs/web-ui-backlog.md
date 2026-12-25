@@ -152,9 +152,9 @@ reconnects gets the lines it missed.
 
 ### 9. UI: shell and overview (M)
 
-- [ ] Menu, light and dark theme, and a clear sign of whether text stays local or goes to a cloud.
-- [ ] Recent sessions, including failed LLM runs.
-- [ ] Styles and fonts are served from the package. Nothing is loaded from the internet.
+- [x] Menu, light and dark theme, and a clear sign of whether text stays local or goes to a cloud.
+- [x] Recent sessions, including failed LLM runs.
+- [x] Styles and fonts are served from the package. Nothing is loaded from the internet.
 - [ ] Strict content security policy.
 
 **Done when:** it covers what today's `web.py` shows, which is then removed.

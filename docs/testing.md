@@ -32,6 +32,10 @@ No microphone, downloaded Whisper model, or running Ollama instance is required.
   files, `migrate_flat()` for legacy flat layouts.
 - **`test_models.py`** — `models.REGISTRY` shape/consistency checks (no actual downloads).
 - **`test_meetings.py`** — EventKit meeting lookup logic with fakes; no real Calendar access.
+- **`test_web_static.py`** — the web UI's files: no inline code and nothing from the internet.
+- **`tests/ui/ui.test.js`** — not run by pytest. `node tests/ui/ui.test.js [name filter]` drives the
+  web UI in Chromium with Playwright against `tests/ui/fake_server.py`, an in-memory stand-in for
+  the API that uses the same security headers. `SHOTS=<folder>` saves screenshots.
 
 Style: plain `pytest` functions (no test classes), `monkeypatch` and `tmp_path` fixtures,
 small local helper functions (`_mock`, `_fake_claude`, `frames`, `run`) rather than shared

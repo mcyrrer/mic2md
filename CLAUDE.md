@@ -20,6 +20,8 @@ uv run mic2md                         # run from source (Ctrl+C to stop)
 uv run mic2md --no-llm -m base.en     # quick run: small model, no Ollama
 uv run pytest                         # unit tests (no mic, model or Ollama needed)
 uv run ruff check . && uv run ruff format .
+node tests/ui/ui.test.js              # web UI in Chromium against a fake API (needs Playwright)
+python tests/ui/fake_server.py --demo # click around in the web UI with a simulated recording
 uv tool install --reinstall .         # install/update the global `mic2md` command
 ```
 
@@ -44,6 +46,10 @@ src/mic2md/
   writer.py       SessionWriter (incremental append), write_final(), parse_document()
   keys.py         KeyReader (stdin cbreak, non-blocking) + parse_keys, for typed notes
   web.py          `mic2md web` (alias `w`): read-only stdlib http.server UI on 127.0.0.1
+  server/static/  The new web UI (not served by `mic2md web` yet): index.html, app.css, fonts/ and ES
+                  modules in js/. No build step or libraries. `app.js` has the routes, `shell.js`
+                  the menu, `dom.js` builds elements (`h`; `serverHtml` for `*_html` fields only),
+                  `i18n.js` all texts in Swedish and English, `views/*.js` one file per page
   ui.py           rich LiveView: fullscreen Layout (header, transcript panel, session sidebar
                   ≥100 cols, mic history footer) or inline partial line + status bar
 tests/            pytest; pure-logic tests with synthetic audio and httpx.MockTransport
@@ -174,6 +180,10 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   `m` (outside the note editor) toggles `LiveView.matrix`, a `ui.MatrixRain` that
   `BottomAligned` paints into blank cells (`_overlay`), never directly beside text. Purely
   visual: it advances on wall-clock time in the render thread and is never saved.
+- **Web UI**: the page's CSP blocks inline scripts, `<style>` and `style=""` (setting `el.style` from
+  JS is fine), and nothing may come from another host. User text goes in through `h(...)`, never
+  `innerHTML`. A view registers timers, listeners and event sources on its `ctx` (`router.js`), so
+  they stop when the user leaves.
 - **Heavy imports** (`pywhispercpp`, `sounddevice`) are imported lazily, so `--help`,
   `models` and the tests stay fast and work without audio hardware.
 - Style: ruff (line length 100, rules E/F/I/B/UP/SIM), type hints, `from __future__ import

@@ -1,0 +1,649 @@
+"""Stand-in for the real API, for developing and testing the web UI. Standard library only.
+
+    python tests/ui/fake_server.py --demo      # click around with a simulated recording
+
+It serves the UI's static files and the calls in docs/superpowers/plans/2026-12-25-web-ui.md that
+items 9 to 11 use, with that plan's headers. Everything is kept in memory. ``ui.test.js`` steers it
+through ``POST /__test/<command>``: see ``Fake.command``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import queue
+import re
+import sys
+import threading
+import time
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlsplit
+
+STATIC = Path(__file__).resolve().parents[2] / "src" / "mic2md" / "server" / "static"
+TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".woff2": "font/woff2",
+    ".txt": "text/plain; charset=utf-8",
+}
+CSP = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
+    "img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+ACTIVE = {"loading", "recording", "finishing", "processing"}
+HOSTILE = '<img src=x onerror="window.pwned=1"><script>window.pwned=1</script>'
+
+
+def session(id: str, title: str, **changes: Any) -> dict[str, Any]:
+    item = {
+        "id": id,
+        "title": title,
+        "type": "meeting",
+        "started": id[:10] + "T" + id[11:19].replace("-", ":"),
+        "duration": 2520,
+        "language": "sv",
+        "participants": ["Anna Berg", "Erik Lund", "Sara Holm"],
+        "tags": [],
+        "sensitive": False,
+        "polished": True,
+        "has_summary": True,
+        "failed_steps": [],
+        "open_actions": 0,
+        "user_tags": [],
+        "revision": "r1",
+        "summary": "",
+        "summary_html": None,
+        "body_html": "",
+        "body_markdown": "",
+        "original": None,
+        "notes": [],
+        "actions": [],
+        "decisions": [],
+        "llm_model": "qwen3.5:9b",
+        "summary_model": "qwen3.5:9b",
+        "whisper_model": "large",
+        "job": None,
+    }
+    return item | changes
+
+
+def line(at: int | None, text: str, *uncertain: str) -> dict[str, Any]:
+    return {"at": at, "text": text, "uncertain": list(uncertain)}
+
+
+def sample_sessions() -> list[dict[str, Any]]:
+    return [
+        session(
+            "2026-12-22T10-00-00-releaseplanering-2-4",
+            "Releaseplanering 2.4",
+            tags=["release-2-4", "inloggning", "dokumentation"],
+            open_actions=2,
+            summary_html="<h2>Det viktigaste</h2>\n<ul>\n<li>Version 2.4 släpps den 14 januari, en "
+            "vecka senare än planerat.</li>\n<li>Inloggningsfelet måste vara löst innan "
+            "testperioden börjar.</li>\n</ul>\n<h2>Öppna frågor</h2>\n<table>\n<thead><tr>"
+            "<th>#</th><th>Fråga</th><th>Sammanhang</th></tr></thead>\n<tbody><tr><td>1</td>"
+            "<td>Ska pilotkunderna få versionen tidigare?</td><td>Togs upp av Anna (00:16:20)</td>"
+            "</tr></tbody>\n</table>\n",
+            body_html="<h1>Releaseplanering 2.4</h1>\n"
+            "<p>Idag ska vi prata om releasen av 2.4.</p>\n"
+            "<h2>Inloggningen (00:03:15)</h2>\n<p>Supporten har fått in många ärenden om "
+            "inloggningen den här veckan. Erik tar inloggningsfelet. Det måste vara klart före "
+            "testperioden.</p>\n<h2>Nytt datum (00:16:20)</h2>\n<p>Då flyttar vi releasen till den "
+            "14 januari.</p>\n",
+            original=[
+                line(12, "Eh då kör vi, idag ska vi prata om, om releasen av två punkt fyra."),
+                line(
+                    190, "Supporten har fått in rätt många ärenden om inloggningen den här veckan."
+                ),
+                line(
+                    560,
+                    "Erik du tar inloggningsfelet va, klart innan testperioden.",
+                    "testperioden",
+                ),
+                line(980, "Då säger vi så, vi flyttar till fjortonde januari."),
+                line(1420, "Installationsguiden är ju helt gammal, Sara kan du ta den?", "sara"),
+            ],
+            notes=[{"at": 190, "text": "Kolla med supporten hur många som har drabbats"}],
+            actions=[
+                {
+                    "n": 1,
+                    "text": "Rätta inloggningsfelet",
+                    "done": False,
+                    "owner": "Erik Lund",
+                    "owner_confirmed": True,
+                    "due": "8 januari",
+                    "at": 560,
+                },
+                {
+                    "n": 2,
+                    "text": "Boka testperiod med pilotkunderna",
+                    "done": False,
+                    "owner": "Anna Berg",
+                    "owner_confirmed": False,
+                    "due": "",
+                    "at": None,
+                },
+            ],
+            decisions=[{"n": 1, "text": "Releasen flyttas till den 14 januari", "at": 980}],
+        ),
+        session(
+            "2026-12-21T16-20-00",
+            "Tankar om sökfunktionen",
+            type="thoughts",
+            duration=540,
+            participants=[],
+            tags=["sök", "idéer"],
+            summary_html="<ul>\n<li>Sökningen bör gå igenom hela texten.</li>\n</ul>\n",
+            body_html="<p>Det är svårt att hitta något.</p>\n",
+        ),
+        session(
+            "2026-12-18T13-00-00",
+            "Lönesamtal med Erik",
+            sensitive=True,
+            participants=["Erik Lund"],
+            tags=["lön"],
+            summary_html="<p>Genomgång av året.</p>\n",
+            body_html="<p>Vi tittar på målen igen i mars.</p>\n",
+        ),
+        session(
+            "2026-12-17T09-00-00-budgetavstamning-q1",
+            "Budgetavstämning Q1",
+            duration=3720,
+            participants=["Anna Berg", "Maria Ek"],
+            tags=["budget", "q1"],
+            polished=False,
+            has_summary=False,
+            failed_steps=["polish"],
+            body_html="<p>[00:00:20] Okej budgeten för första kvartalet</p>\n",
+            original=[
+                line(20, "Okej budgeten för första kvartalet, vi ligger lite över.", "kvartalet")
+            ],
+        ),
+        session(
+            "2026-12-16T09-00-00-hostile",
+            f'{HOSTILE} & "titel"',
+            participants=[HOSTILE],
+            tags=["<b>x</b>"],
+            # What markdown-it gives with HTML and unsafe links turned off.
+            summary_html="<p>&lt;script&gt;window.pwned=1&lt;/script&gt; "
+            "[x](javascript:alert(1))</p>\n",
+            body_html="<p>&lt;img src=x onerror=window.pwned=1&gt; "
+            '<a href="https://example.com/">ut</a> <a href="annan-fil.md">in</a></p>\n',
+            original=[line(5, HOSTILE, "script")],
+            notes=[{"at": None, "text": HOSTILE}],
+        ),
+    ]
+
+
+def idle() -> dict[str, Any]:
+    return {
+        "state": "idle",
+        "session_id": None,
+        "title": "",
+        "type": "meeting",
+        "language": "sv",
+        "participants": [],
+        "tags": [],
+        "sensitive": False,
+        "elapsed": 0,
+        "lines": [],
+        "notes": [],
+        "partial": "",
+        "steps": [],
+        "error": None,
+    }
+
+
+class Problem(Exception):
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status, self.code, self.message = status, code, message
+
+
+class Fake:
+    """The API's state. All access is under ``lock``."""
+
+    def __init__(self, demo: bool = False) -> None:
+        self.lock = threading.RLock()
+        self.demo = demo
+        self.streams: list[queue.Queue] = []
+        self.reset()
+
+    def reset(self) -> None:
+        self.signed_in = True
+        self.sessions = sample_sessions()
+        self.tags = [
+            ["budget", 9], ["release-2-4", 7], ["inloggning", 5], ["dokumentation", 4],
+            ["budget-2027", 2], ["kund", 2], ["q1", 2], ["sök", 1], ["idéer", 1],
+        ]  # fmt: skip
+        self.status = {
+            "version": "0.1.0",
+            "output_dir": "/tmp/mic2md",
+            "backend": "ollama",
+            "model": "qwen3.5:9b",
+            "cloud": False,
+            "llm_ok": True,
+            "llm_message": "",
+        }
+        self.calendar: dict[str, Any] = {
+            "items": [
+                {
+                    "title": "Planering av release 2.4",
+                    "participants": ["Anna Berg", "Lund, Erik"],
+                    "start": "2026-12-25T10:00:00",
+                    "end": "2026-12-25T11:00:00",
+                }
+            ],
+            "error": None,
+        }
+        self.devices = [
+            {"id": 1, "name": "MacBook Pro-mikrofon", "default": True},
+            {"id": 3, "name": "USB-mikrofon", "default": False},
+        ]
+        self.failures: dict[str, dict[str, Any]] = {}  # "GET /api/tags" -> status, code, times…
+        self.jobs: dict[str, dict[str, Any]] = {}
+        self.recording = idle()
+        self.started = 0.0
+        self.events: list[tuple[int, str, Any]] = []
+        self.requests: list[dict[str, Any]] = []
+        self.drop()
+
+    # -- steering ---------------------------------------------------------------------------
+
+    def command(self, name: str, data: dict[str, Any]) -> Any:
+        """What ``POST /__test/<name>`` does."""
+        if name == "reset":
+            self.reset()
+        elif name == "set":  # {"status": {...}, "calendar": {...}, "sessions": [...]} etc.
+            for key, value in data.items():
+                old = getattr(self, key)
+                setattr(self, key, old | value if isinstance(old, dict) else value)
+        elif name == "fail":  # {"GET /api/tags": {"status": 500, "delay": 0.2, "times": 1}}
+            self.failures = data
+        elif name == "emit":  # {"name": "line", "data": {...}}
+            self.emit(data["name"], data["data"])
+        elif name == "state":
+            self.set_state(**data)
+        elif name == "drop":  # break the event streams
+            self.drop()
+        elif name == "streams":
+            return len(self.streams)
+        elif name == "job":  # finish the running job: {"status": "done"}
+            self.finish_job(data["status"])
+        elif name == "jobs":
+            return len(self.jobs)
+        elif name == "requests":
+            return self.requests
+        return {}
+
+    def drop(self) -> None:
+        for stream in self.streams:
+            stream.put(None)
+        self.streams = []
+
+    # -- recording --------------------------------------------------------------------------
+
+    def snapshot(self) -> dict[str, Any]:
+        if self.recording["state"] == "recording":
+            self.recording["elapsed"] = int(time.monotonic() - self.started)
+        return copy.deepcopy(self.recording)
+
+    def emit(self, name: str, data: Any) -> None:
+        rec = self.recording
+        if name == "line":
+            rec["lines"].append(data)
+            rec["partial"] = ""
+        elif name == "note":
+            rec["notes"].append(data)
+        elif name == "partial":
+            rec["partial"] = data["text"]
+        elif name == "step":
+            rec["steps"] = [s | data if s["name"] == data["name"] else s for s in rec["steps"]]
+        elif name == "error":
+            rec["error"] = data["message"]
+        self.events.append((len(self.events) + 1, name, data))
+        for stream in self.streams:
+            stream.put(self.events[-1])
+
+    def set_state(self, state: str, **changes: Any) -> None:
+        self.snapshot()
+        if state == "recording":
+            self.started = time.monotonic() - self.recording["elapsed"]
+        self.recording |= {"state": state} | changes
+        self.emit(
+            "state",
+            {k: self.recording[k] for k in ("state", "session_id", "elapsed", "error")},
+        )
+
+    def start(self, body: dict[str, Any]) -> dict[str, Any]:
+        if self.recording["state"] in ACTIVE:
+            raise Problem(409, "already_recording", "A recording is in progress.")
+        if body["sensitive"] and self.status["cloud"] and not body["allow_cloud"]:
+            raise Problem(409, "cloud_consent_required", "The text would be sent to a cloud.")
+        self.events = []
+        id = datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
+        keys = ("title", "type", "language", "participants", "tags", "sensitive")
+        self.recording = idle() | {k: body[k] for k in keys} | {"session_id": id}
+        self.recording["steps"] = [
+            {"name": name, "status": "waiting", "chars": 0}
+            for name in ("polish", "tags", "summary")
+        ]
+        self.set_state("loading")
+        if self.demo:
+            threading.Thread(target=self.play, daemon=True).start()
+        else:
+            self.set_state("recording")
+        return self.snapshot()
+
+    def stop(self) -> dict[str, Any]:
+        if self.recording["state"] not in {"loading", "recording"}:
+            raise Problem(409, "not_recording", "Nothing is being recorded.")
+        self.set_state("finishing")
+        return self.snapshot()
+
+    def add_note(self, text: str) -> dict[str, Any]:
+        if self.recording["state"] not in {"loading", "recording"}:
+            raise Problem(409, "not_recording", "Nothing is being recorded.")
+        note = {"at": self.snapshot()["elapsed"], "text": text}
+        self.emit("note", note)
+        return note
+
+    def finish(self) -> None:
+        """Save the recording as a session and report it as done."""
+        rec = self.recording
+        text = " ".join(entry["text"] for entry in rec["lines"])
+        self.sessions.insert(
+            0,
+            session(
+                rec["session_id"],
+                rec["title"],
+                duration=rec["elapsed"],
+                **{k: rec[k] for k in ("type", "language", "participants", "tags", "sensitive")},
+                summary_html=f"<p>{text}</p>\n",
+                body_html=f"<p>{text}</p>\n",
+                original=[
+                    {k: entry[k] for k in ("at", "text", "uncertain")} for entry in rec["lines"]
+                ],
+                notes=rec["notes"],
+            ),
+        )
+        self.set_state("done")
+
+    def play(self) -> None:
+        """A simulated recording, for ``--demo``."""
+        say = [
+            "Då kan vi börja. Första punkten är tidplanen för releasen.",
+            "Erik är klar med rättningen och den är testad.",
+            "Bra, då kan vi skicka ut versionen till pilotkunderna på måndag.",
+        ]
+        time.sleep(1)
+        with self.lock:
+            self.set_state("recording")
+        n = 0
+        while self.recording["state"] == "recording":
+            time.sleep(0.1)
+            n += 1
+            words = say[(n // 40) % len(say)].split()
+            with self.lock:
+                level = 0.02 + 0.3 * abs((n * 37 % 100) / 100 - 0.5)
+                self.emit("level", {"level": level, "speaking": n % 40 > 5})
+                if n % 5 == 0:
+                    self.emit("partial", {"text": " ".join(words[: n % 40 // 4])})
+                if n % 40 == 0:
+                    at = self.snapshot()["elapsed"]
+                    entry = {"id": n // 40, "at": at, "text": say[(n // 40 - 1) % len(say)]}
+                    self.emit("line", entry | {"uncertain": ["erik"]})
+        time.sleep(1)
+        with self.lock:
+            self.set_state("processing")
+        for step in ("polish", "tags", "summary"):
+            for status, chars in (("running", 0), ("running", 900), ("done", 1800)):
+                with self.lock:
+                    self.emit("step", {"name": step, "status": status, "chars": chars})
+                time.sleep(0.6)
+        with self.lock:
+            self.finish()
+
+    # -- jobs -------------------------------------------------------------------------------
+
+    def process(self, id: str, body: dict[str, Any]) -> dict[str, Any]:
+        found = self.find(id)
+        if found["sensitive"] and self.status["cloud"] and not body["allow_cloud"]:
+            raise Problem(409, "cloud_consent_required", "The text would be sent to a cloud.")
+        steps = [{"name": s, "status": "waiting", "chars": 0} for s in body["steps"]]
+        number = str(len(self.jobs) + 1)
+        job = {"id": number, "session_id": id, "status": "running", "steps": steps, "error": None}
+        self.jobs[number] = found["job"] = job
+        if self.demo:
+            threading.Timer(3, lambda: self.finish_job("done")).start()
+        return job
+
+    def finish_job(self, status: str) -> None:
+        job = list(self.jobs.values())[-1]
+        job["status"] = status
+        found = self.find(job["session_id"])
+        if status == "done":
+            found |= {
+                "failed_steps": [],
+                "polished": True,
+                "has_summary": True,
+                "summary_html": "<p>Budgeten ligger något över plan.</p>\n",
+                "body_html": "<p>Budgeten för första kvartalet ligger lite över.</p>\n",
+            }
+
+    def find(self, id: str) -> dict[str, Any]:
+        for found in self.sessions:
+            if found["id"] == id:
+                return found
+        raise Problem(404, "not_found", "No such session.")
+
+
+ITEM_KEYS = [
+    "id",
+    "title",
+    "type",
+    "started",
+    "duration",
+    "language",
+    "participants",
+    "tags",
+    "sensitive",
+    "polished",
+    "has_summary",
+    "failed_steps",
+    "open_actions",
+]
+
+
+def list_item(full: dict[str, Any]) -> dict[str, Any]:
+    item = {key: full[key] for key in ITEM_KEYS}
+    return item | {"title": "", "tags": []} if full["sensitive"] else item
+
+
+def answer(fake: Fake, method: str, path: str, query: dict[str, str], body: Any) -> tuple[int, Any]:
+    """The API calls, except the event stream."""
+    if (method, path) == ("GET", "/api/status"):
+        return 200, fake.status | {"recording": fake.recording["state"] in ACTIVE}
+    if (method, path) == ("GET", "/api/sessions"):
+        kind, tag = query.get("type"), query.get("tag")
+        items = [list_item(s) for s in fake.sessions if not kind or s["type"] == kind]
+        items = [item for item in items if not tag or tag in item["tags"]]
+        offset = int(query.get("offset", 0))
+        page = items[offset : offset + int(query.get("limit", 50))]
+        return 200, {"total": len(items), "items": page}
+    if m := re.fullmatch(r"/api/sessions/([^/]+)", path):
+        return 200, fake.find(m[1])
+    if (m := re.fullmatch(r"/api/sessions/([^/]+)/process", path)) and method == "POST":
+        return 202, fake.process(m[1], body)
+    if m := re.fullmatch(r"/api/jobs/([^/]+)", path):
+        return 200, fake.jobs[m[1]]
+    if (method, path) == ("GET", "/api/tags"):
+        q = query.get("q", "")
+        hits = sorted((t for t in fake.tags if q in t[0]), key=lambda t: not t[0].startswith(q))
+        items = [{"tag": tag, "count": count} for tag, count in hits[: int(query.get("limit", 8))]]
+        return 200, {"items": items}
+    if (method, path) == ("GET", "/api/devices"):
+        return 200, {"items": fake.devices}
+    if (method, path) == ("GET", "/api/calendar/current"):
+        return 200, fake.calendar
+    if (method, path) == ("GET", "/api/recordings/current"):
+        return 200, fake.snapshot()
+    if (method, path) == ("POST", "/api/recordings"):
+        return 201, fake.start(body)
+    if (method, path) == ("POST", "/api/recordings/current/notes"):
+        return 201, fake.add_note(body["text"])
+    if (method, path) == ("POST", "/api/recordings/current/stop"):
+        return 202, fake.stop()
+    if (method, path) == ("GET", "/api/settings"):
+        return 200, {}
+    raise Problem(404, "not_found", "No such call.")
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    fake: Fake
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+    def send(self, status: int, content: bytes, kind: str, **headers: str) -> None:
+        self.send_response(status)
+        self.common_headers(kind)
+        for name, value in headers.items():
+            self.send_header(name.replace("_", "-"), value)
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+    def common_headers(self, kind: str) -> None:
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+
+    def send_json(self, status: int, data: Any) -> None:
+        content = json.dumps(data).encode()
+        self.send(status, content, "application/json", Cache_Control="no-store")
+
+    def do_GET(self) -> None:
+        self.handle_call("GET", None)
+
+    def do_POST(self) -> None:
+        raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.handle_call("POST", json.loads(raw or b"{}"))
+
+    def handle_call(self, method: str, body: Any) -> None:
+        url = urlsplit(self.path)
+        path = unquote(url.path)
+        query = {key: values[-1] for key, values in parse_qs(url.query).items()}
+        fake = self.fake
+        if path.startswith("/__test/"):
+            with fake.lock:
+                return self.send_json(200, fake.command(path[8:], body))
+        if not path.startswith("/api/"):
+            return self.send_static(path)
+        try:
+            with fake.lock:
+                call = {"method": method, "path": path, "query": query, "body": body}
+                fake.requests.append(call)
+                failure = fake.failures.get(f"{method} {path}", {})
+                if failure.get("times", 1) <= 0:
+                    failure = {}
+                elif "times" in failure:
+                    failure["times"] -= 1
+            # Slow answers only for one question: {"delay": 0.3, "q": "b"}
+            if "q" not in failure or failure["q"] == query.get("q", ""):
+                time.sleep(failure.get("delay", 0))
+            if "status" in failure:
+                raise Problem(
+                    failure["status"], failure.get("code", "unknown"), failure.get("message", "")
+                )
+            if not fake.signed_in:
+                raise Problem(401, "unauthorized", "Open the page with mic2md web.")
+            if method == "POST" and self.headers.get("X-Mic2md") != "1":
+                raise Problem(403, "forbidden", "The X-Mic2md header is missing.")
+            if path == "/api/recordings/current/events":
+                return self.stream()
+            with fake.lock:
+                status, data = answer(fake, method, path, query, body)
+                data = copy.deepcopy(data)
+            self.send_json(status, data)
+        except Problem as problem:
+            error = {"code": problem.code, "message": problem.message}
+            self.send_json(problem.status, {"error": error})
+
+    def send_static(self, path: str) -> None:
+        file = (STATIC / (path.lstrip("/") or "index.html")).resolve()
+        if not file.is_relative_to(STATIC) or not file.is_file():
+            return self.send(404, b"not found", "text/plain")
+        self.send(200, file.read_bytes(), TYPES[file.suffix], Cache_Control="no-cache")
+
+    def stream(self) -> None:
+        self.send_response(200)
+        self.common_headers("text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        fake = self.fake
+        events: queue.Queue = queue.Queue()
+        last = self.headers.get("Last-Event-ID")
+        with fake.lock:
+            if last is None:
+                events.put((len(fake.events), "snapshot", fake.snapshot()))
+            else:
+                missed = [e for e in fake.events if e[0] > int(last)]
+                for event in missed:
+                    if event[1] not in {"level", "partial"}:
+                        events.put(event)
+            fake.streams.append(events)
+        try:
+            self.wfile.write(b"retry: 300\n\n")
+            while True:
+                try:
+                    event = events.get(timeout=0.1)
+                except queue.Empty:
+                    self.wfile.write(b":\n\n")  # fails if the page has gone away
+                    continue
+                if event is None:
+                    break
+                number, name, data = event
+                text = f"id: {number}\nevent: {name}\ndata: {json.dumps(data)}\n\n"
+                self.wfile.write(text.encode())
+                self.wfile.flush()
+        except OSError:
+            pass
+        finally:
+            with fake.lock:
+                if events in fake.streams:
+                    fake.streams.remove(events)
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if not isinstance(sys.exception(), ConnectionError):  # the page stopped waiting
+            super().handle_error(request, client_address)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--demo", action="store_true", help="simulate speech when recording")
+    args = parser.parse_args()
+    Handler.fake = Fake(demo=args.demo)
+    server = Server(("127.0.0.1", args.port), Handler)
+    print(f"http://127.0.0.1:{server.server_port}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
