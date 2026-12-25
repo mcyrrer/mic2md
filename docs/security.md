@@ -61,7 +61,10 @@ anything else sees it (`auth.AccessMiddleware`):
 - **Imports** can't add front matter through a title, name or file name, and can't remove the mark
   `sensitive` that the text already has.
 - **Settings** (`PATCH /api/settings`) can choose between the known backends, name a model and set the
-  address of Ollama, i.e. decide where text goes. Whoever has the key can read everything anyway.
+  address of Ollama, i.e. decide where text goes. Whoever has the key can read everything anyway. A cookie
+  can't change the address, since text would go there from the terminal too, long after the cookie has
+  ended. It can choose a cloud backend or model: the page and `GET /api/status` show that, and the terminal
+  asks the first time. It can also turn off `keep_raw`; the page and `mic2md settings` show that.
   They can't choose a program, a file or a folder: `output_dir`, `--model-path` and `--glossary` are not
   in the API, and a model name can't look like an option of the `claude` or `copilot` command. A
   setting that was given as an option or variable is locked. The status is computed from the settings
@@ -70,7 +73,10 @@ anything else sees it (`auth.AccessMiddleware`):
   `index.md` is refused, for reading too.
 - **New key** (`POST /api/key/rotate`): the file is replaced in one step, then the server. The old key,
   every cookie and every unused sign-in link stop working, and streams opened with them end, also one that
-  was just about to start. The answer holds the key, so a signed-in browser can get it this way.
+  was just about to start. A request that
+  was let in with the old key but whose body comes later gets 401. The answer holds the key only for
+  whoever sent the old one: a cookie ends with the server and must not become a key that doesn't.
+  Run `mic2md settings` after replacing a key that someone else may have had: what they changed stays.
 - **Leaks**: no access log (addresses hold codes and search text), no FastAPI telemetry, `no-store`
   on API answers, and errors never repeat what was sent.
 

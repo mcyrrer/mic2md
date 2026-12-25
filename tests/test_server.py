@@ -379,6 +379,7 @@ def test_status(client, out):
         "recording": False,
         "problems": [],
         "unsaved": [],
+        "llm_url": "http://localhost:11434",
     }
 
 

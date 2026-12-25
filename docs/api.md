@@ -26,7 +26,7 @@ mic2md_api '/api/tags?q=bud'
 mic2md_api /api/openapi.json
 ```
 
-`POST /api/key/rotate` gives you a new key while the server runs. You can also stop it, delete the
+`POST /api/key/rotate`, with the key, gives you a new one while the server runs. You can also stop it, delete the
 file and start again.
 
 The browser signs in with `GET /login?code=…`, a link that works once and for a short time.
@@ -75,7 +75,7 @@ Dates are ISO 8601. Times in a recording (`at`, `duration`) are whole seconds.
 
 ### `GET /api/status`
 
-`version`, `output_dir`, `backend`, `model`, `cloud` (whether text leaves this computer), `llm_ok`,
+`version`, `output_dir`, `backend`, `model`, `cloud` (whether text leaves this computer), `llm_url` (the address of Ollama, without anything secret), `llm_ok`,
 `llm_code` and `llm_message` (what is wrong, and what to do; the codes are those of a job), `recording`,
 `problems` and `unsaved` (ids of sessions with text that is not in the file, since the disk was full). The
 LLM check
@@ -373,7 +373,7 @@ in that order. [The README](../README.md#saved-settings) lists them. Besides the
 | Field | |
 |---|---|
 | `sources` | Per setting: `flag`, `variable`, `file` or `default` |
-| `locked` | Those decided by a `flag` or `variable` when the server was started. They can't be changed here |
+| `locked` | Those that can't be changed here: decided by a `flag` or `variable` when the server was started, or `key`: `ollama_url` for a browser |
 | `choices` | The allowed values, for settings that have a list |
 | `problems` | `[{key, message}]`: what in the file is ignored. An empty `key` is the whole file |
 
@@ -392,7 +392,8 @@ nothing: a locked setting gives 409 `locked`, a wrong value or unknown name 422 
 be read 409 `not_saved`, since it is never replaced.
 
 `backend`, `llm_model_*` and `ollama_url` decide where text goes. `GET /api/status` shows the change at
-once. Not possible through the API: `output_dir`, a model file, a glossary somewhere else, and an
+once. A browser's cookie can't change `ollama_url` (403 `key_required`): use the key, or
+`mic2md settings set ollama_url ADDRESS`. Not possible through the API: `output_dir`, a model file, a glossary somewhere else, and an
 `ollama_url` with a user name or password. Sending `ollama_url` back exactly as it was shown changes nothing.
 
 ### `GET`, `PUT /api/glossary`
@@ -412,8 +413,9 @@ actions are listed separately.
 
 ### `POST /api/key/rotate`
 
-Replaces the key and answers `{"key": "…"}`. The old key, all signed-in browsers and unused sign-in links
-stop working at once, and open event streams end. Only the browser that asks gets a new cookie. Another
+Replaces the key and answers `{"key": "…"}`, or `{"key": null}` to a browser: a cookie is not enough to see
+the key, which is in the key file. The old key, all signed-in browsers and unused sign-in links
+stop working at once, and open event streams end. So does a call whose body arrives after that (401). Only the browser that asks gets a new cookie. Another
 `mic2md web`, on another port, keeps the old key until you restart it. 409 `locked` if the key doesn't
 come from the key file.
 

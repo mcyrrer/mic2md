@@ -5,7 +5,8 @@ from __future__ import annotations
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from mic2md.server.errors import error_response
+from mic2md.server.errors import error_response, status_response
+from mic2md.server.lifecycle import REVOKED
 
 MAX_BODY = 1024 * 1024
 MAX_IMPORT = 2 * 1024 * 1024
@@ -48,6 +49,10 @@ class BodyLimitMiddleware:
                 await refusal(scope, receive, send)
                 return
             more = message.get("more_body", False)
+        # The body may have come long after the access check.
+        if (revoked := REVOKED.get()) is not None and revoked.is_set():
+            await status_response(401, {"WWW-Authenticate": "Bearer"})(scope, receive, send)
+            return
         given = False
 
         async def replay() -> Message:

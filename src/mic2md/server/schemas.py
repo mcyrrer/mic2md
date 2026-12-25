@@ -45,6 +45,7 @@ class Status(BaseModel):
     backend: str
     model: str
     cloud: bool
+    llm_url: str  # of Ollama, without anything secret
     llm_ok: bool
     llm_code: str  # as in Job.error; "" when llm_ok
     llm_message: str
@@ -399,7 +400,7 @@ class Settings(SettingsChange):
     """The values that apply now; ``null`` is the default of the model in question."""
 
     sources: dict[str, Literal["flag", "variable", "file", "default"]]
-    locked: dict[str, Literal["flag", "variable"]]
+    locked: dict[str, Literal["flag", "variable", "key"]]  # key: not with a browser's cookie
     choices: dict[str, list[str]]
     problems: list[SettingProblem]
 
@@ -430,4 +431,4 @@ class NewTemplate(BaseModel):
 
 
 class NewKey(BaseModel):
-    key: str
+    key: str | None  # null for a browser: it is in the key file

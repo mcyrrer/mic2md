@@ -1,5 +1,6 @@
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from fastapi.testclient import TestClient
@@ -361,14 +362,58 @@ def test_rotate_that_can_not_be_done(out):
     assert client.get("/api/tags").status_code == 200  # the old key still works
 
 
-def test_rotate_by_cookie_needs_the_header(out):
-    auth = Auth(KEY)
-    client = _client(out, auth=auth, new_key=lambda: "f" * 64)
+def _browser(out, auth, **deps):
+    client = _client(out, auth=auth, **deps)
     del client.headers["Authorization"]
     client.cookies.set("mic2md_session", auth.cookie, domain="127.0.0.1")
-    assert _error(client.post("/api/key/rotate")) == (403, "forbidden")
-    r = client.post("/api/key/rotate", headers={"X-Mic2md": "1"})
-    assert "HttpOnly" in r.headers["set-cookie"] and auth.cookie in r.headers["set-cookie"]
+    client.headers["X-Mic2md"] = "1"
+    return client
+
+
+def test_rotate_by_cookie(out):
+    """The cookie ends with the server. The key doesn't, so a cookie must not be enough for it."""
+    auth = Auth(KEY)
+    client = _browser(out, auth, new_key=lambda: "f" * 64)
+    assert _error(client.post("/api/key/rotate", headers={"X-Mic2md": ""})) == (403, "forbidden")
+    r = client.post("/api/key/rotate")
+    assert r.status_code == 200 and r.json() == {"key": None} and "f" * 64 not in r.text
+    assert f"mic2md_session={auth.cookie}" in r.headers["set-cookie"] and auth.key == "f" * 64
+
+
+def test_two_new_keys_at_the_same_time(out):
+    """Both came with the old key; the second must not replace the new one."""
+    auth, saved = Auth(KEY), []
+    slow = threading.Event()
+
+    def new_key():
+        saved.append(slow.wait(0.3))
+        return "f" * 64
+
+    client = _client(out, auth=auth, new_key=new_key)
+    with client, ThreadPoolExecutor(2) as pool:
+        codes = pool.map(lambda _: client.post("/api/key/rotate").status_code, range(2))
+        assert sorted(codes) == [200, 401]
+    assert len(saved) == 1
+
+
+def test_browser_can_not_send_text_elsewhere_for_good(out):
+    """The address stays in the file after the cookie, and what is there now gets every text."""
+    preferences.change({"ollama_url": "http://box:11434/x"})
+    client = _browser(out, Auth(KEY))
+    for wanted in ("http://127.0.0.1:9999", "http://evil.example", None):
+        r = client.patch("/api/settings", json={"beam_size": 2, "ollama_url": wanted})
+        assert _error(r) == (403, "key_required") and "mic2md settings set" in r.text
+    assert preferences.load().values == {"ollama_url": "http://box:11434/x"}
+    body = client.get("/api/settings").json()
+    assert body["locked"] == {"ollama_url": "key"}
+    changes = {"backend": "claude", "keep_raw": False, "ollama_url": body["ollama_url"]}
+    assert client.patch("/api/settings", json=changes).status_code == 200
+    status = client.get("/api/status").json()
+    assert status["llm_url"] == "http://box:11434/…" and status["cloud"] is True
+    program = _client(out)
+    assert program.get("/api/settings").json()["locked"] == {}
+    r = program.patch("/api/settings", json={"ollama_url": "http://127.0.0.1:9999"})
+    assert r.status_code == 200
 
 
 def test_nothing_new_without_a_key(out):

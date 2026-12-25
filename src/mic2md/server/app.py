@@ -26,6 +26,7 @@ from starlette.types import Receive, Scope, Send
 from mic2md import __version__, llm, meetings
 from mic2md.engine import RecordingConfig
 from mic2md.pipeline import LlmConfig
+from mic2md.preferences import shown_url
 from mic2md.search import SearchIndex
 from mic2md.server import (
     actions,
@@ -194,6 +195,7 @@ def _status_router(
             backend=cfg.backend,
             model=cfg.model,
             cloud=llm_status.cloud(cfg),
+            llm_url=shown_url(cfg.url),
             llm_ok=ok,
             llm_code=problem.code,
             llm_message=problem.message,

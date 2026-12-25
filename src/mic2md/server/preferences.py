@@ -6,12 +6,13 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import Annotated
 
-from fastapi import APIRouter, Body
+from fastapi import APIRouter, Body, Request
 
 from mic2md import preferences
 from mic2md.engine import RecordingConfig
 from mic2md.pipeline import LlmConfig
 from mic2md.preferences import SETTINGS, Fixed, Saved, Source
+from mic2md.server.auth import BY_COOKIE
 from mic2md.server.errors import ApiError
 from mic2md.server.schemas import ErrorBody, SettingProblem, Settings, SettingsChange
 
@@ -65,20 +66,27 @@ class LiveSettings:
         return LlmConfig(backend, model, str(now["ollama_url"][0]))
 
 
-def _answer(live: LiveSettings) -> Settings:
+# Where a browser's cookie isn't enough. What is at this address gets every text, also from the
+# terminal, long after the cookie has ended.
+_KEY_ONLY = "ollama_url"
+
+
+def _answer(live: LiveSettings, by_cookie: bool) -> Settings:
     saved, now = live.read()
     values = {s.name: now[s.name][0] for s in API_SETTINGS}
     values["ollama_url"] = preferences.shown_url(str(values["ollama_url"]))
+    locked = {_KEY_ONLY: "key"} if by_cookie else {}
+    locked |= {s.name: f.source for s in API_SETTINGS if (f := live.fixed.get(s.name))}
     return Settings.model_construct(
         **values,
         sources={s.name: now[s.name][1] for s in API_SETTINGS},
-        locked={s.name: f.source for s in API_SETTINGS if (f := live.fixed.get(s.name))},
+        locked=locked,
         choices={s.name: list(s.choices) for s in API_SETTINGS if s.choices},
         problems=[SettingProblem(key=p.key, message=p.message) for p in saved.problems],
     )
 
 
-def _wanted(live: LiveSettings, changes: SettingsChange) -> dict[str, object]:
+def _wanted(live: LiveSettings, changes: SettingsChange, by_cookie: bool) -> dict[str, object]:
     wanted = changes.model_dump(exclude_unset=True)
     url = wanted.get("ollama_url")
     if isinstance(url, str):
@@ -98,6 +106,13 @@ def _wanted(live: LiveSettings, changes: SettingsChange) -> dict[str, object]:
         raise ApiError(
             409, "locked", f"Decided by {how} when the server was started: {', '.join(locked)}."
         )
+    if by_cookie and _KEY_ONLY in wanted:
+        raise ApiError(
+            403,
+            "key_required",
+            "The address of Ollama can only be changed in the terminal: "
+            "mic2md settings set ollama_url ADDRESS",
+        )
     return wanted
 
 
@@ -105,19 +120,19 @@ def create_router(live: LiveSettings) -> APIRouter:
     router = APIRouter(prefix="/api")
 
     @router.get("/settings")
-    def get_settings() -> Settings:
+    def get_settings(request: Request) -> Settings:
         """What applies now, and which settings can't be changed here."""
-        return _answer(live)
+        return _answer(live, request.scope[BY_COOKIE])
 
     @router.patch("/settings", responses={409: {"model": ErrorBody}})
-    def change_settings(changes: Annotated[SettingsChange, Body()]) -> Settings:
+    def change_settings(request: Request, changes: Annotated[SettingsChange, Body()]) -> Settings:
         """Save the settings that are given; `null` means the default. All of them, or none."""
         try:
-            preferences.change(_wanted(live, changes))
+            preferences.change(_wanted(live, changes, request.scope[BY_COOKIE]))
         except ValueError as e:
             raise ApiError(422, "invalid", f"{e}.") from None
         except preferences.SettingsError as e:
             raise ApiError(409, "not_saved", str(e)) from None
-        return _answer(live)
+        return _answer(live, request.scope[BY_COOKIE])
 
     return router

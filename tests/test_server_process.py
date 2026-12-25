@@ -326,8 +326,8 @@ def test_a_new_key_ends_open_streams_at_once(tmp_path):
             answer = browser.post("/api/key/rotate", headers={"X-Mic2md": "1"})
             assert [list(i) for i in lines] == [[""], [""]]  # both end, properly
             assert time.monotonic() - began < 2
-        new = answer.json()["key"]
-        assert answer.status_code == 200 and new != old and settings.api_key() == new
+        new = settings.api_key()  # a browser is not given the key itself
+        assert answer.status_code == 200 and answer.json() == {"key": None} and new != old
         # The browser that asked stays signed in; everything old is refused.
         assert browser.cookies["mic2md_session"] != cookie
         assert browser.get("/api/tags").status_code == 200
@@ -345,6 +345,51 @@ def test_a_new_key_ends_open_streams_at_once(tmp_path):
             assert next(c.iter_lines()) == "data: x"
         # A second `mic2md web` reads the new key from the file and is recognized.
         assert running.login_code(s.port, Auth(settings.api_key()), 60)
+
+
+def test_requests_opened_before_a_new_key_are_refused_after_it(tmp_path):
+    """Their headers were accepted, but the body comes when the key and cookie no longer work."""
+    old = settings.api_key()
+    out = tmp_path / "out"
+    with _serve(out, old, new_key=settings.rotate_key) as s:
+        cookie = {"Cookie": f"mic2md_session={s.auth.cookie}", "X-Mic2md": "1"}
+        bearer = {"Authorization": f"Bearer {old}"}
+        body = {
+            "/api/settings": {"beam_size": 2},
+            "/api/glossary": {"text": "x"},
+            "/api/templates/meeting": {"text": "x"},
+            "/api/import": {"text": "x"},
+            "/api/recordings": {"cloud_shown": False},
+            "/api/recordings/current/notes": {"text": "x"},
+            "/api/sessions/2026-01-01T10-00-00/polish": {"cloud_shown": False},
+        }
+        schema = httpx.get(f"http://127.0.0.1:{s.port}/api/openapi.json", headers=bearer).json()
+        calls = [
+            (method.upper(), path)
+            for path, methods in schema["paths"].items()
+            for method in methods
+            if method != "get"
+        ]
+        assert len(calls) > 12 and ("POST", "/api/recordings") in calls
+        waiting = []
+        for method, path in calls:
+            text = json.dumps(body.get(path, {})).encode()
+            for who in (cookie, bearer):
+                sock = socket.create_connection(("127.0.0.1", s.port), 5)
+                headers = {"Host": f"127.0.0.1:{s.port}", "Content-Type": "application/json"}
+                headers |= {"Content-Length": str(len(text)), **who}
+                path = path.replace("{session_id}", "2026-01-01T10-00-00")
+                head = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+                sock.sendall(f"{method} {path} HTTP/1.1\r\n{head}\r\n".encode())
+                waiting.append((method, path, sock, text))
+        time.sleep(0.3)  # the headers have been read
+        s.auth.rotate("f" * 64)
+        for method, path, sock, text in waiting:
+            with sock:
+                sock.sendall(text)
+                assert sock.recv(4000).startswith(b"HTTP/1.1 401 "), (method, path)
+        assert not settings.config_path().joinpath("settings.json").exists()
+        assert settings.api_key() == old  # none of them replaced it
 
 
 def test_stream_of_a_request_that_was_let_in_with_the_old_key_does_not_start(tmp_path):

@@ -226,10 +226,11 @@ def create_key_router(auth: Auth, new_key: Callable[[], str] | None) -> APIRoute
     @router.post("/key/rotate", responses={409: {"model": ErrorBody}})
     async def rotate_key(request: Request, response: Response) -> NewKey:
         """Replace the API key. The old key and all signed-in browsers stop working at once, but
-        the browser that asks gets a new cookie."""
+        the browser that asks gets a new cookie. `key` is null for a browser: a cookie ends with
+        the server, so it must not be enough to get a key that doesn't."""
         if new_key is None:
             raise ApiError(409, "locked", "The key was given when the server was started.")
-        used = auth.revoked
+        used = REVOKED.get() or auth.revoked  # of the key that this request came with
         async with one_at_a_time:
             if used.is_set():  # another request was first, and this one's key is void
                 raise ApiError(401, "unauthorized", "The key has already been replaced.")
@@ -245,6 +246,7 @@ def create_key_router(auth: Auth, new_key: Callable[[], str] | None) -> APIRoute
             auth.rotate(key)
         if request.scope[BY_COOKIE]:
             _set_cookie(response, auth)
+            return NewKey(key=None)
         return NewKey(key=key)
 
     return router
