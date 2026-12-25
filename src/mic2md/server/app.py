@@ -23,9 +23,10 @@ from starlette.types import Receive, Scope, Send
 
 from mic2md import __version__, llm
 from mic2md.search import SearchIndex
-from mic2md.server import auth, errors, search, sessions
+from mic2md.server import auth, errors, export, importing, search, sessions
 from mic2md.server.auth import AccessMiddleware, Auth, is_api
 from mic2md.server.lifecycle import Lifecycle, Server
+from mic2md.server.limits import BodyLimitMiddleware
 from mic2md.server.schemas import ErrorBody, Status
 
 STATIC_DIR = Path(__file__).with_name("static")
@@ -154,11 +155,14 @@ def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
         _status_router(output_dir, deps),
         sessions.create_router(store),
         search.create_router(store, app.state.search),
+        importing.create_router(store),
+        export.create_router(store),
         auth.create_code_router(deps.auth),
     ):
         app.include_router(router, dependencies=documented)
     app.include_router(auth.create_router(deps.auth, port))
     app.router.default = _static(deps.static_dir)
+    app.add_middleware(BodyLimitMiddleware)
     app.add_middleware(AccessMiddleware, auth=deps.auth, port=port)
     return app
 

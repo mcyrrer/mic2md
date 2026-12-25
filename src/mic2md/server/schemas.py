@@ -4,13 +4,14 @@ Times in a recording are whole seconds, dates are ISO 8601."""
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from mic2md.writer import SessionType
 
 StepName = Literal["polish", "tags", "actions", "summary"]
+Name = Annotated[str, Field(max_length=200)]
 
 
 class ErrorDetail(BaseModel):
@@ -142,3 +143,17 @@ class SearchItem(BaseModel):
 class SearchResult(BaseModel):
     total: int
     items: list[SearchItem]
+
+
+class ImportRequest(BaseModel):
+    """Everything but the text may be left out or empty."""
+
+    text: str
+    title: Annotated[str, Field(max_length=200)] = ""
+    started: Annotated[str, Field(max_length=40)] = ""
+    language: Annotated[str, Field(max_length=10)] = ""
+    type: SessionType | Literal[""] = ""
+    participants: Annotated[list[Name], Field(max_length=200)] = []
+    tags: Annotated[list[Name], Field(max_length=50)] = []
+    sensitive: bool = False
+    source_name: Annotated[str, Field(max_length=1000)] = ""

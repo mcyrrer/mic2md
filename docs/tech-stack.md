@@ -28,6 +28,7 @@ GitHub Copilot CLI).
 | `fastapi` | `>=0.168` | The API behind `mic2md web` (telemetry turned off) |
 | `uvicorn` | `>=0.30` | Runs that app on `127.0.0.1` |
 | `markdown-it-py` | `>=3` | Markdown to safe HTML for the web UI |
+| `python-docx` | `>=1.2` | Export to Word; imported only then |
 
 Dev dependencies (`[dependency-groups].dev`): `pytest>=8`, `ruff>=0.6`.
 Build backend: `hatchling`.

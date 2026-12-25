@@ -94,7 +94,8 @@ def mark_uncertain(text: str, uncertain: set[str]) -> str:
     return _WORD.sub(lambda m: m[0] + "(?)" if word_key(m[0]) in uncertain else m[0], text)
 
 
-_MARKED = re.compile(_WORD.pattern + r"\(\?\)")
+# Only from the start of a word: trying from every letter takes quadratic time on a very long one.
+_MARKED = re.compile(r"(?<![\w'’-])[\w'’-]++\(\?\)")
 
 
 def split_uncertain(text: str) -> tuple[str, list[str]]:

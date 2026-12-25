@@ -2,7 +2,7 @@
 
 `mic2md web` serves a JSON API and the web UI on `http://127.0.0.1:8765` (`--port` changes the
 port). Only programs on this computer can reach it. The exact schemas are in
-`/api/openapi.json`; this page covers what exists today, which is reading.
+`/api/openapi.json`; this page covers what exists today: reading, searching, importing and exporting.
 
 ## Access
 
@@ -52,7 +52,8 @@ Refused with 403, also with a valid key:
 | `not_found` | 404 | No such session or address |
 | `duplicate_id` | 409 | Two files have this id. The message says what to do; `mic2md reindex` doesn't solve it |
 | `method_not_allowed` | 405 | The address exists but doesn't support the method |
-| `invalid` | 422 | A parameter is wrong; the message says which |
+| `too_large` | 413 | The body is over 1 MB, or 2 MB for an import |
+| `invalid` | 422 | A parameter or field is wrong; the message says which |
 | `internal` | 500 | E.g. a session file that can't be read |
 
 ## Calls
@@ -133,6 +134,47 @@ without `hits`. They are not found by tag or person.
 
 The first search reads every session, which can take some seconds. Later ones only read files that
 changed. The index is a cache outside the output folder; see [security](security.md#the-search-index).
+
+### `POST /api/import`
+
+Saves a text from elsewhere as a session, as it is, and answers 201 with it, as `GET
+/api/sessions/{id}` does. No LLM is involved.
+
+```bash
+jq -n --rawfile text notes.md '{text: $text, title: "Budget", tags: ["q4"], source_name: "notes.md"}' |
+  curl -sS -H @<(printf 'Authorization: Bearer %s' "$(cat ~/.config/mic2md/api-key)") \
+    --json @- http://127.0.0.1:8765/api/import
+```
+
+| Field | |
+|---|---|
+| `text` | Required. Plain text or Markdown |
+| `title`, `participants` | At most 200 characters, and 200 names |
+| `started` | ISO 8601; without a time zone it is local time |
+| `language` | `en` or `sv` |
+| `type` | `meeting` or `thoughts` |
+| `tags` | Your own tags, at most 8 |
+| `sensitive` | `true` marks the session as sensitive |
+| `source_name` | A file name, saved as `source: imported (notes.md)`. A path is cut to its last part |
+
+Everything but `text` may be left out or empty. Then front matter at the top of the text decides, as with
+`mic2md notes`, else now, `en` and `meeting`. Front matter can also mark the text as sensitive;
+`"sensitive": false` doesn't change that. Its tags are kept after yours. The body is at most 2 MB.
+
+### `GET /api/sessions/{id}/export`
+
+The session as a file: title, date, participants, summary and polished text (or the raw text, if it was
+never polished).
+
+| Parameter | |
+|---|---|
+| `format` | `md` (default), `docx` for Word, or `html`: a page to print or save as PDF, shown in the browser |
+| `notes` | `1` includes your typed notes |
+| `original` | `1` includes the original transcript, if there is one |
+
+Headings are in the session's language. Front matter such as tags and model names is never included. The
+file is named after the date and title. **Sensitive sessions** are exported whole, but the file name
+and the page's title are "Private session".
 
 ### `POST /api/login-code`
 

@@ -232,6 +232,9 @@ Today they are free text in the summary. The status you set must live in the Mar
 - [ ] Export to Markdown, Word and PDF, and copy to the clipboard.
 - [ ] Choose what to include. Notes and original are off by default.
 
+The API for all three is done (`POST /api/import`, `GET /api/sessions/{id}/export`). The dialogs, the
+print view for PDF and copying to the clipboard remain.
+
 **Done when:** an exported Word file opens with headings and tables intact.
 
 ### 17. Glossary, templates and settings (M)

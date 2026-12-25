@@ -54,6 +54,10 @@ src/mic2md/
     lifecycle.py  Lifecycle: hooks and streams when the server stops; Server (uvicorn subclass)
     running.py    login_code(): sign in at a server that already runs on the port
     sessions.py   SessionStore (list with cache, one session) and its router
+    search.py     GET /api/search
+    limits.py     BodyLimitMiddleware: 1 MB per request body, 2 MB for an import
+    importing.py  POST /api/import, through writer.import_document
+    export.py     GET …/export: build() → Document → Markdown or HTML; docx_export.py for Word
     schemas.py, errors.py, markdown.py; static/ is the UI
   server/static/  The web UI: index.html, app.css, fonts/ and ES modules in js/. No build step or
                   libraries. `app.js` has the routes, `shell.js` the menu and polling, `notes.js`
@@ -197,6 +201,10 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   `uncertain_words` groups them into words (min p of word-bearing tokens, < `UNCERTAIN_P` 0.4)
   → `Transcriber.last_uncertain`. `Recorder.commit` underlines them (`ui.highlight_uncertain`)
   and writes `word(?)` (`mark_uncertain`); `SYSTEM_PROMPT` tells the LLM to fix and drop it.
+- **Exporting**: Word files are built from `markdown.parse` tokens. External relationships are only
+  added in `docx_export._Writer._link`, after `safe_url`. An answer that needs another content security
+  policy sets `request.scope[auth.OWN_CSP]`. `Document.outer_title` is the title for file names and
+  `<title>` (neutral when sensitive).
 - **Importing**: `polish` or `summarize` on a file outside `--output-dir` calls `_import_external` (asks
   for date/language/type, and meeting/participants for meetings, on a TTY, defaults
   otherwise) and `writer.import_document`, which copies it into `transcripts/<type>/YYYY-MM/`
@@ -249,7 +257,7 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   `innerHTML`. A view registers timers, listeners and event sources on its `ctx` (`router.js`), so
   they stop when the user leaves. `js/tags.js` `normalizeTag` must match `llm.normalize_tag`:
   `tests/ui/normalize_cases.json` is checked against both.
-- **Heavy imports** (`pywhispercpp`, `sounddevice`, and `fastapi`/`uvicorn` for `web`) are
+- **Heavy imports** (`pywhispercpp`, `sounddevice`, `fastapi`/`uvicorn` for `web`, `docx` for an export) are
   imported lazily, so `--help`,
   `models` and the tests stay fast and work without audio hardware.
 - Style: ruff (line length 100, rules E/F/I/B/UP/SIM), type hints, `from __future__ import

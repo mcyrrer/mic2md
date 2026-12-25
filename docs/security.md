@@ -35,6 +35,15 @@ anything else sees it (`auth.AccessMiddleware`):
 - **Content**: Markdown is rendered with HTML and images off, and only `http`, `https`, `mailto` and
   `#fragment` links. The content security policy allows only the server's own files and no inline
   script or style.
+- **Size**: a request body is counted while it arrives and refused above 1 MB (2 MB for an import), after
+  the key has been checked and before anything reads it.
+- **Exports** (`GET …/export`) go through the same checks as all of `/api`. The page to print has a policy
+  of its own that allows nothing but its style sheet, by hash. A Word file is built from the parsed
+  Markdown, not from HTML: the only things in it that point elsewhere are `http`, `https` and `mailto`
+  links, which load nothing until someone clicks. An exported file is an ordinary file in your
+  downloads folder, also from a sensitive session; only its name is neutral.
+- **Imports** can't add front matter through a title, name or file name, and can't remove the mark
+  `sensitive` that the text already has.
 - **Leaks**: no access log (addresses hold codes and search text), no FastAPI telemetry, `no-store`
   on API answers, and errors never repeat what was sent.
 

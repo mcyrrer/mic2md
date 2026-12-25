@@ -39,6 +39,8 @@ No microphone, downloaded Whisper model, or running Ollama instance is required.
   the API that uses the same security headers. `SHOTS=<folder>` saves screenshots.
 - **`test_search.py`** — the search index and `GET /api/search`: Swedish letters, hostile queries, hits,
   files changed by others, damaged, locked and unusable databases.
+- **`test_import_export.py`** — import, size limits and the three export formats. Word files are read back
+  with python-docx, and their relationships and numbering are checked in the XML.
 - **`test_server.py`**, **`test_server_process.py`**, **`test_settings.py`** — the web server through FastAPI's `TestClient`
   (access rules, hostile files and Markdown), the key file, and one test that starts the real command
   and talks to it over a socket.

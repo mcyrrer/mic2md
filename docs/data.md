@@ -72,7 +72,8 @@ Markdown file per recording session, plus a derived, fully-regenerated `index.md
   lookup, never mutated).
 - **Import is copy-only.** `polish`/`summarize` on a file outside `--output-dir` copies it
   into `transcripts/<type>/YYYY-MM/` (`writer.import_document`); the original source file is never
-  modified or deleted.
+  modified or deleted. `POST /api/import` saves a text the same way.
+- **Exports aren't stored.** `server/export.py` builds them for each request.
 
 ## 3. Input / output data per unit
 

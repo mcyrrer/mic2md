@@ -1,7 +1,7 @@
 import numpy as np
 
 from mic2md import transcriber
-from mic2md.transcriber import build_vocabulary, clean_text, read_glossary
+from mic2md.transcriber import build_vocabulary, clean_text, read_glossary, split_uncertain
 
 
 def test_clean_text():
@@ -112,3 +112,11 @@ def test_only_final_transcriptions_update_uncertain_words():
     t._text_tokens = lambda: [(b" x", 0.0)]
     t.transcribe(np.zeros(16_000, np.float32), partial=True)
     assert t.last_uncertain == {"okta"}  # partials leave it alone
+
+
+def test_split_uncertain_with_a_very_long_word():
+    word = "a" * 1_000_000
+    assert split_uncertain(f"{word} well-known(?) it's(?)it’s(?)") == (
+        f"{word} well-known it'sit’s",
+        ["well-known", "it's", "it’s"],
+    )
