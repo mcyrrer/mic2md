@@ -664,11 +664,12 @@ class Mic:
     def __exit__(self, *exc): pass
 
 transcriber.Transcriber, cli.MicStream = Whisper, Mic
+cli._CtrlCWatch.AFTER_S, cli._CtrlCWatch.PAUSE_S = 1.5, 0.5
 cli.app()
 """
 
 
-def test_third_ctrl_c_gives_up_on_a_hanging_whisper(tmp_path):
+def test_ctrl_c_after_the_message_gives_up_on_a_hanging_whisper(tmp_path):
     import signal
     import subprocess
     import sys
@@ -687,9 +688,13 @@ def test_third_ctrl_c_gives_up_on_a_hanging_whisper(tmp_path):
             for _ in range(2):  # a signal that is still waiting swallows the next one
                 proc.send_signal(signal.SIGINT)
                 time.sleep(0.3)
-            while "once more" not in text:
+            while "gives up" not in text:
                 text += proc.stderr.readline()
+            for _ in range(20):  # impatient, or a key that is held down: no answer to the message
+                proc.send_signal(signal.SIGINT)
+                time.sleep(0.1)
             assert proc.poll() is None
+            time.sleep(0.7)
             proc.send_signal(signal.SIGINT)
             text += proc.stderr.read()
             assert proc.wait(20) == 130
@@ -698,6 +703,28 @@ def test_third_ctrl_c_gives_up_on_a_hanging_whisper(tmp_path):
     f = _only_session(out)
     assert "Gave up" in text and str(f) in text
     assert "[00:00:00] We ship." in f.read_text() and f.stem in (out / "index.md").read_text()
+
+
+def test_a_file_that_is_no_longer_utf8_gives_a_message(tmp_path, monkeypatch):
+    import os
+    import signal
+
+    out = tmp_path / "out"
+
+    def spoil():
+        (f,) = out.rglob("transcripts/**/*.md")
+        f.write_bytes(f.read_bytes() + b"r\xe5\n\n")
+        os.kill(os.getpid(), signal.SIGINT)
+
+    _fake_recording(tmp_path, monkeypatch, when_heard=spoil)
+    _fake_llm(monkeypatch, "# T")
+    result = _invoke(*_fake_args(tmp_path, out))
+    f = next(p for p in out.rglob("transcripts/**/*.md") if ".raw" not in p.name)
+    assert result.exit_code == 1 and "UTF-8" in result.output
+    assert b"r\xe5" in f.read_bytes() and f.read_bytes().count(b"We ship.") == 2
+    for command in ("polish", "summarize", "tag"):
+        again = _invoke(command, f, "-o", out)
+        assert isinstance(again.exception, SystemExit) and "UTF-8" in again.output
 
 
 def test_a_failed_polish_is_noted_for_a_retry(tmp_path, monkeypatch):

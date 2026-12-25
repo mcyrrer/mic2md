@@ -114,7 +114,7 @@ stdin and read stderr.
    fast "partial" purely for on-screen preview (never persisted). Ctrl+C stops the
    loop without interrupting anything; `RecordingEngine._finish` transcribes the sound still in the
    queue and the segmenter's tail buffer so nothing spoken is lost, also if Ctrl+C is pressed
-   again (a third time within 5 seconds gives up on them, for a Whisper that hangs). Then runs one polish pass and
+   again (once more, 3 seconds after the message about it, gives up on them, for a Whisper that hangs). Then runs one polish pass and
    (if not `--no-llm`) one tagging pass, writes the final file, and rebuilds the
    index. With no subcommand this is actually implemented as `summarize` under the
    hood (record → polish → summarize → tag in one pass).
@@ -156,7 +156,8 @@ stdin and read stderr.
   end. Three in a row end the recording. A lost microphone is opened again for about 10 seconds, and
   the gap is marked too. These lines stay in the polished text (`writer.keep_gaps`).
 - **An edit made during the recording is kept**, a `sensitive: true` above all. `finalize` then only
-  adds the duration and lines that aren't in the file yet.
+  adds the duration and lines that aren't in the file yet. If recorded lines are gone from it (an editor
+  saved an older version), all of them are kept in `<name>.raw.md`, or put back if no text was left.
 - **An edit made while a model works is never overwritten.** Before saving, the file is read again.
   Tags and a summary are added to what is there now. Polish replaces the text, so if the file changed
   it fails and says why.

@@ -690,6 +690,59 @@ def test_microphone_that_cannot_be_closed_yet_is_not_heard_after_stop(record, mo
     assert transcript(engine) == ["[00:00:00] one."]
 
 
+@pytest.mark.parametrize("where", ["close", "open"])
+@pytest.mark.parametrize("stopped", [False, True])
+def test_a_sound_system_that_hangs_does_not_hold_up_the_text(record, monkeypatch, where, stopped):
+    monkeypatch.setattr(engine_module, "MIC_HANGS_S", 0.5)
+    monkeypatch.setattr(engine_module, "MIC_RETRY_S", (0.0, 0.0, 0.0))
+    never, hanging = threading.Event(), threading.Event()
+    late = []
+
+    def hang():
+        hanging.set()
+        never.wait(30)
+
+    class Hangs(Mic):
+        def __exit__(self, *exc):
+            if where == "close" and self is first:
+                hang()
+            super().__exit__()
+
+        def __enter__(self):
+            if self is not first:
+                late.append(self)
+                hang()
+            return super().__enter__()
+
+    first = Hangs(SENTENCES)
+    engine = record(mics=itertools.chain([first], (Hangs() for _ in itertools.count())))
+    engine.start()
+    _unplugged(engine, "stream ends")
+    assert hanging.wait(20)
+    start = time.monotonic()
+    if stopped:
+        engine.stop()
+    assert engine.wait(10) and time.monotonic() - start < 5
+    assert transcript(engine)[0] == "[00:00:00] one." and len(late) <= 1
+    assert engine.state == ("done" if stopped else "failed")
+    never.set()
+    if late:
+        until(lambda: late[0].closed)  # opened after all, when nobody wants it
+
+
+def test_a_file_that_lost_lines_while_recording_is_reported(record):
+    engine = record(SENTENCES)
+    engine.start()
+    until(lambda: lines(engine))
+    path = engine.session_path
+    path.write_text(path.read_text().replace("[00:00:00] one.", "mine"))
+    finish(engine)
+    (problem,) = [e for e in engine.events if isinstance(e, Problem)]
+    assert problem.code == "edited" and ".raw.md" in problem.message
+    assert engine.state == "done" and engine.error is None
+    assert path.with_suffix(".raw.md").read_text() == "[00:00:00] one.\n"
+
+
 def test_nothing_said_after_stop_is_recorded(record):
     """Even though Whisper is still busy with what was said before."""
     working, go_on = threading.Event(), threading.Event()
@@ -900,7 +953,7 @@ def test_no_preview_once_it_has_been_stopped(record):
     engine._feed = lambda: (engine._audio.frames.clear(), engine.stop())
     engine._maybe_partial = lambda: pytest.fail("a preview after stop()")
     engine._loop(None)
-    engine._wait_closed()
+    engine._close_mic(engine._mic)
 
 
 def test_a_mark_made_during_the_recording_is_kept(record):

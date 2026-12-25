@@ -125,10 +125,12 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   (`writer.gap_line`). Not speech: `drop_gaps` before tags, "is there any text" (`has_speech`) and
   Whisper's context. `keep_gaps` puts back those a polish dropped.
 - **The file may be edited while recording**: `finalize` then keeps the front matter and body as they
-  are, and adds only `duration` and unsaved lines. A sensitive mark never gets lost there.
+  are, and adds only `duration`, unsaved lines and lost notes. Lost lines (a stale save) go to `.raw.md`
+  (`keep_raw`), or back into a file without text; `SessionWriter.recovered` → `Problem("edited")`. A sensitive mark never gets lost there.
 - **Ending signals** (`cli._saves_when_ended`): SIGTERM and SIGHUP stop and save the recording, or cancel
   the LLM step; no further step starts (`_exit_if_ended`, exit code 128 + signal). `cli._CtrlCWatch`:
-  the third Ctrl+C while saving ends the program, from a thread, since Whisper may hang in C.
+  a Ctrl+C ≥3 s after the message about it ends the program while saving, from a thread, since Whisper
+  may hang in C. Opening and closing a mic can hang too, so both have threads (`_wait_for`, 5 s).
 - **One recording per computer**: `flock` on `<config_dir>/recording.lock` (`AlreadyRecording`),
   released by the system after a crash. Where files can't be locked it holds within the process.
 - **Cancelling**: a `threading.Event` stops the whole run, also before the first token
