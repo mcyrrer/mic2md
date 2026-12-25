@@ -509,7 +509,7 @@ def test_typed_note_is_saved_on_enter(tmp_path, monkeypatch):
     rec, printed = _note_recorder(tmp_path, monkeypatch, show_transcript=True)
     monkeypatch.setattr(cli.time, "monotonic", lambda: rec._t0 + 75.0)
     rec.handle_keys(["x", "n"])  # keys before `n` are ignored
-    assert rec.view.note == "" and rec.view.note_at == 75.0
+    assert rec.view.note == "" and rec.view.note_at == pytest.approx(75.0)
     rec.handle_keys(list("hej nn") + [keys.BACKSPACE, "å", keys.ENTER])
     assert rec.view.note is None
     assert rec.writer.notes == ["[00:01:15] hej nå"]
