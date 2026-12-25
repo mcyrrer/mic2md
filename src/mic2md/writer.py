@@ -167,6 +167,13 @@ _SUMMARY_TAIL = re.compile(r"\s*(?:---\s*)?")
 ACTIONS_OPEN = "<!-- mic2md:actions -->"
 ACTIONS_CLOSE = "<!-- /mic2md:actions -->"
 _ACTIONS_MARK = re.compile(r"<!--[ \t]*(/?)mic2md:actions[ \t]*-->")
+_ANY_MARK = re.compile(r"<!--[ \t]*/?(?:mic2md|voice2text):(?!suggested)\w+[ \t]*-->")
+_LEDGER_LINE = re.compile(r"<!--[ \t]*mic2md:suggested\b.*\n?")
+# What comes after an actions block that has lost its end: the line below it, or the title.
+_AFTER_ACTIONS = re.compile(r"^(?:---[ \t]*$|# )", re.M)
+_TASK_LINE = re.compile(r"[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\[.?\](?:[ \t]|\Z)")
+_CHECKBOX = re.compile(r"^([ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+)\[.?\][ \t]+", re.M)
+_ACTIONS_HEADINGS = {"en": "Actions", "sv": "Åtgärder"}
 # A line that belongs to the actions block, for a block that has lost one of its markers.
 _ACTIONS_LINE = re.compile(
     r"\s*\Z|(?: {2,}|\t)\S|\s*(?:[-*+]|\d{1,9}[.)])\s|<!-- mic2md:suggested\b"
@@ -457,8 +464,9 @@ def find_actions(text: str) -> list[tuple[int, int, int, int]]:
     """Every actions block: where it starts, its contents start and end, and where it ends, with the
     ``---`` that follows. Normally there is one.
 
-    If an edit removed one of the markers, the block is the lines around the other one that look
-    like its contents."""
+    Without its end marker the block goes to our comment at the end of it, else to the ``---`` or
+    the title after it. Without those, or its start marker, it is the lines around the marker that
+    look like its contents."""
     found: list[tuple[int, int, int, int]] = []
     opened: re.Match | None = None
 
@@ -467,11 +475,22 @@ def find_actions(text: str) -> list[tuple[int, int, int, int]]:
 
     def close_early(limit: int) -> None:
         end = opened.end()
+        if other := _ANY_MARK.search(text, end, limit):
+            limit = other.start()
+        last = _LEDGER_LINE.search(text, end, limit)
+        if last:
+            end = last.end()
+        elif after := _AFTER_ACTIONS.search(text, end, limit):
+            end = limit = after.start()
         while end < limit:
             line_end = text.find("\n", end, limit) + 1 or limit
             if end > opened.end() and not _ACTIONS_LINE.match(text[end:line_end]):
                 break
             end = line_end
+        # Lines below our comment are the block's only if the line or title after it is still there:
+        # else they may be a list that the text starts with.
+        if last and not _AFTER_ACTIONS.match(text, end):
+            end = last.end()
         add(opened.start(), opened.end(), end, end)
 
     for m in _ACTIONS_MARK.finditer(text):
@@ -524,9 +543,11 @@ def insert_actions(path: Path, meta: dict[str, str], text: str, contents: str) -
     """Put the actions block where it was, else after the summary; keep the rest verbatim.
     Without ``contents`` the block is removed."""
     body = split_front_matter(text)[1].lstrip()
-    if found := find_actions(body):
+    found, summary = find_actions(body), _find_summary(body)
+    if found and not (summary and summary[0] < found[0][0] < summary[2]):
         start = found[0][0]
-    else:
+    else:  # none, or one that was moved into the summary, where it would be replaced
+        body = _drop_actions(body)
         summary = _find_summary(body)
         start = summary[2] if summary else 0
     block = _actions_block(contents) if contents else ""
@@ -948,9 +969,42 @@ class SessionWriter:
 
 
 def extract_summary(text: str) -> str | None:
-    """The summary block's contents, if the document has one."""
+    """The summary block's contents, if the document has one; without an actions block in it."""
     found = _find_summary(split_front_matter(text)[1])
-    return found[1] if found else None
+    return _drop_actions(found[1]).strip() if found else None
+
+
+def _rescue_actions(summary: str, actions: str, language: str) -> tuple[str, str]:
+    """(summary, contents of the actions block) after moving to the second what is a list of
+    actions in the first: whole blocks, and task lines with the lines under them. We never put
+    any there, so the user did, and the summary is replaced by the next one."""
+    blocks = [summary[start:end].strip("\n") for _, start, end, _ in find_actions(summary)]
+    kept: list[str] = []
+    tasks: list[str] = []
+    in_task = False
+    for line in _drop_actions(summary).split("\n"):
+        in_task = bool(_TASK_LINE.match(line)) or (
+            in_task and line.startswith(("  ", "\t")) and bool(line.strip())
+        )
+        (tasks if in_task else kept).append(line)
+    if not blocks and not tasks:
+        return summary, actions
+    contents = "\n\n".join(part for part in (actions.strip("\n"), *blocks) if part)
+    if tasks:
+        lines = contents.split("\n") if contents else []
+        have = {line.rstrip() for line in lines}
+        tasks = [t for t in tasks if t.rstrip() not in have]
+        first = next((i for i, t in enumerate(lines) if t[:1].strip() and _TASK_LINE.match(t)), -1)
+        if first < 0:
+            heading = _ACTIONS_HEADINGS.get(language, _ACTIONS_HEADINGS["en"])
+            tasks = [f"## {heading}", "", *tasks, *([""] if lines else [])]
+        lines[max(first, 0) : max(first, 0)] = tasks
+        contents = "\n".join(lines)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip(), contents
+
+
+def _summary_block(summary: str) -> str:
+    return f"{SUMMARY_OPEN}\n{safe_markdown(summary).strip()}\n{SUMMARY_CLOSE}\n\n---\n\n"
 
 
 def import_document(output_dir: Path, started: datetime, meta: dict[str, str], body: str) -> Path:
@@ -976,15 +1030,23 @@ def import_document(output_dir: Path, started: datetime, meta: dict[str, str], b
 
 
 def insert_summary(path: Path, meta: dict[str, str], text: str, summary: str) -> None:
-    """Put ``summary`` at the top of the body (replacing an old one); keep the rest verbatim."""
+    """Put ``summary`` at the top of the body (replacing an old one); keep the rest verbatim.
+
+    Actions that the user moved into the old one go to the actions block. A checkbox of the
+    model's own becomes a plain list item, so that each one in a summary is the user's."""
     _, body = split_front_matter(text)
-    body = _drop_summary(body.lstrip())
-    content = (
-        render_front_matter(meta)
-        + f"\n{SUMMARY_OPEN}\n{safe_markdown(summary).strip()}\n{SUMMARY_CLOSE}\n\n---\n\n"
-        + body.lstrip()
-    )
-    atomic_write(path, content)
+    body = body.lstrip()
+    old = _find_summary(body)
+    body = _drop_summary(body).lstrip()
+    if old:
+        found = find_actions(body)
+        before = "\n\n".join(body[start:end].strip("\n") for _, start, end, _ in found)
+        _, contents = _rescue_actions(old[1], before, meta.get("language", "en"))
+        if contents != before:
+            at = found[0][0] if found else 0
+            body = body[:at] + _actions_block(contents) + _drop_actions(body[at:]).lstrip("\n")
+    summary = _CHECKBOX.sub(r"\1", summary)
+    atomic_write(path, render_front_matter(meta) + "\n" + _summary_block(summary) + body)
 
 
 def update_front_matter(path: Path, meta: dict[str, str]) -> None:
@@ -1002,10 +1064,12 @@ def write_final(
     notes: list[str] | None = None,
     actions: str | None = None,
 ) -> None:
-    """``actions`` is the contents of the actions block, which is only carried over."""
+    """``summary`` and ``actions``, the contents of the actions block, are only carried over."""
     content = render_front_matter(meta) + "\n"
     if summary:
-        content += f"{SUMMARY_OPEN}\n{safe_markdown(summary).strip()}\n{SUMMARY_CLOSE}\n\n---\n\n"
+        summary, actions = _rescue_actions(summary, actions or "", meta.get("language", "en"))
+    if summary:
+        content += _summary_block(summary)
     if actions:
         content += _actions_block(actions)
     if polished:

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Annotated
 
 from fastapi import APIRouter, Body
 
 from mic2md import preferences
+from mic2md.engine import RecordingConfig
 from mic2md.pipeline import LlmConfig
 from mic2md.preferences import SETTINGS, Fixed, Saved, Source
 from mic2md.server.errors import ApiError
@@ -39,6 +41,21 @@ class LiveSettings:
     def value(self, name: str) -> object:
         """One setting; None means the default."""
         return self.read()[1][name][0]
+
+    def recording_config(self, base: RecordingConfig, language: str) -> RecordingConfig:
+        """How a recording that begins now is made. ``base`` has what isn't a setting."""
+        now = {name: value for name, (value, _) in self.read()[1].items()}
+        return replace(
+            base,
+            # With a model file of your own the size is only its name.
+            model_size=None if base.model_path else now[f"whisper_model_{language}"],
+            device=now["device"],
+            vad=now["vad"],
+            threshold=now["threshold"],
+            silence_ms=now["silence_ms"],
+            beam_size=now["beam_size"],
+            keep_raw=now["keep_raw"],
+        )
 
     def llm_config(self) -> LlmConfig:
         """Where text goes now, from one reading of the file."""

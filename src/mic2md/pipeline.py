@@ -150,13 +150,17 @@ def _set_failed(meta: dict[str, str], *, add: Iterable[str] = (), remove: str = 
         meta["failed"] = ", ".join(s for s in STEPS if s in now)
 
 
-def mark_failed(path: Path, steps: Iterable[Step]) -> None:
-    """Add steps to ``failed:`` in the front matter. Best effort: only a mark in a list."""
+def mark_failed(path: Path, steps: Iterable[Step], failed: bool = True) -> None:
+    """Add steps to ``failed:`` in the front matter, or take them away with ``failed=False``. Best
+    effort: only a mark in a list."""
     with contextlib.suppress(OSError, UnicodeDecodeError), file_lock(path, timeout=5.0):
         text = path.read_text(encoding="utf-8")
         meta, body = split_front_matter(text)
         before = meta.get("failed")
-        _set_failed(meta, add=steps)
+        if failed:
+            _set_failed(meta, add=steps)
+        for step in () if failed else steps:
+            _set_failed(meta, remove=step)
         # Never add front matter to a file that has none, or none that can be read.
         if body != text and meta.get("failed") != before:
             update_front_matter(path, meta)

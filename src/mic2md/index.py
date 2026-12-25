@@ -10,6 +10,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from mic2md import REPO_URL
+from mic2md.locks import file_lock
 from mic2md.writer import (
     DEFAULT_TYPE,
     MAX_TAGS,
@@ -227,7 +228,9 @@ def known_tags(output_dir: Path, limit: int = 150) -> list[str]:
 def update(output_dir: Path) -> Path:
     """Rebuild ``index.md`` from every session file and write it atomically."""
     path = output_dir / INDEX_FILE
-    atomic_write(path, render(collect(output_dir)))
+    # Around both: or one who read the files first could write last, without the newest session.
+    with file_lock(path, timeout=30.0):
+        atomic_write(path, render(collect(output_dir)))
     return path
 
 

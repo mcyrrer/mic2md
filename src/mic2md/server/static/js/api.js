@@ -47,5 +47,5 @@ export const post = (path, body = {}) => request("POST", path, { body });
 export const sessionPath = (id, rest = "") => `/api/sessions/${encodeURIComponent(id)}${rest}`;
 
 export const isAbort = (error) => error?.name === "AbortError";
-/** A recording's `error` or a `problem` event: a string, `{code, message}` or null. */
-export const errorText = (error) => known(`error_${error?.code}`) ?? ((typeof error === "string" ? error : error?.message) || t("unknown_error"));
+/** Why something failed, from `{code, message}`: in the user's language if the code is known. */
+export const errorText = (error, vars) => known(`error_${error?.code}`, vars) ?? ((typeof error === "string" ? error : error?.message) || t("unknown_error"));

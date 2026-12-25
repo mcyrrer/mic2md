@@ -59,7 +59,7 @@ class Microphones:
                 "microphone_missing",
                 "No microphone was found. Connect one, or allow the terminal to use it.",
             )
-        if wanted and not _matches(wanted, found):
+        if wanted and device_number(wanted, found) is None:
             return _problem(
                 "microphone_not_found",
                 "The microphone in the settings is not connected.",
@@ -68,12 +68,15 @@ class Microphones:
         return None
 
 
-def _matches(wanted: str, found: Devices) -> bool:
-    if wanted.isdigit():
-        return int(wanted) in {i for i, _, _ in found}
+def device_number(wanted: str, found: Devices) -> int | None:
+    """The device that a setting or --device means; None if it isn't there."""
+    if wanted.isdecimal() and len(wanted) < 10:
+        return next((i for i, _, _ in found if i == int(wanted)), None)
+    exact = [i for i, name, _ in found if name == wanted]
     # As sounddevice does: every word is in the name. After a comma comes the sound system's name.
     words = wanted.lower().split(",")[0].split()
-    return any(all(w in name.lower() for w in words) for _, name, _ in found)
+    alike = [i for i, name, _ in found if all(w in name.lower() for w in words)]
+    return next(iter(exact + alike), None)
 
 
 def _problem(code: str, message: str, **data: str) -> StatusProblem:
@@ -82,7 +85,11 @@ def _problem(code: str, message: str, **data: str) -> StatusProblem:
 
 def _whisper(live: LiveSettings, model_path: Path | None) -> StatusProblem | None:
     if model_path is not None:
-        return None
+        if model_path.is_file():
+            return None
+        return _problem(
+            "whisper_file_missing", "The model file that the server was started with is gone."
+        )
     language = str(live.value("language"))
     size = live.value(f"whisper_model_{language}")
     spec = models.get_spec(language, str(size) if size else None)

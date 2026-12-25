@@ -85,7 +85,7 @@ test("a failed run can be retried", async (page) => {
   await row.locator("button").click();
   await see(page, `[data-id="${BUDGET}"]`, "Bearbetar texten");
   const [call] = await calls("POST", `/api/sessions/${BUDGET}/process`);
-  assert.deepEqual(call.body, { steps: ["polish", "tags", "summary"], allow_cloud: false, cloud_shown: false });
+  assert.deepEqual(call.body, { steps: ["polish", "tags", "actions", "summary"], allow_cloud: false, cloud_shown: false });
   await eventually(async () => assert.equal(await cmd("jobs"), 1));
   await cmd("job", { status: "done" });
   await eventually(async () => assert.ok(!(await row.innerText()).includes("misslyckades")));
@@ -242,7 +242,7 @@ test("record, take notes, stop and land on the session", async (page) => {
   const [call] = await calls("POST", "/api/recordings");
   assert.deepEqual(call.body, {
     title: "Planering av release 2.4", participants: ["Anna Berg", "Lund, Erik"], type: "meeting", language: "sv",
-    device: 3, tags: ["kund"], sensitive: false, allow_cloud: false, use_llm: true, cloud_shown: false,
+    device: "3:USB-mikrofon", tags: ["kund"], sensitive: false, allow_cloud: false, use_llm: true, cloud_shown: false,
   });
   await see(page, "#recbtn", "Inspelning pågår");
   await eventually(async () => assert.equal(await cmd("streams"), 1));
@@ -267,22 +267,197 @@ test("record, take notes, stop and land on the session", async (page) => {
 
   await page.fill("#note", "halvskriven");
   await page.click("#stop");
-  await see(page, "h1", "Bearbetar inspelningen");
+  await see(page, "h1", "Sparar inspelningen");
   assert.deepEqual((await calls("POST", "/api/recordings/current/notes")).map((r) => r.body.text), ["Kolla budgeten", "halvskriven"]);
-  await see(page, ".steps .running", "Transkriberar de sista orden");
-  await cmd("state", { state: "processing" });
-  await emit("step", { name: "polish", status: "running", chars: 1234 });
-  await see(page, ".steps .running", /Putsar texten[^]*1\s234 tecken/);
-  await emit("step", { name: "polish", status: "failed", chars: 1234 });
-  await see(page, ".steps .failed", "misslyckades");
-  await shot(page, "steps-light");
-  await cmd("set", { sessions: [] });
-  await cmd("fail", {});
+  await see(page, "#view", "De sista orden transkriberas");
+  assert.equal(await page.locator(".steps").count(), 0);
+  await shot(page, "finishing-light");
   const { session_id: id } = await (await fetch(`${base}/api/recordings/current`)).json();
-  await cmd("state", { state: "done" });
+  await cmd("finish");
   await eventually(() => assert.ok(page.url().includes(`#mote-${id}`)));
   await eventually(async () => assert.equal(await cmd("streams"), 0));
-}, { noise: ["404"] }); // the session itself is not made here
+  await see(page, "#toast", "Inspelningen är sparad");
+  assert.equal(await page.locator("#toast a").count(), 0); // it is this page
+  // The session's page shows the steps, while the next recording can start.
+  await cmd("job", { step: { name: "polish", status: "running", chars: 1234 } });
+  await see(page, "#job .running", /Putsar texten[^]*1\s234 tecken/);
+  await see(page, "#view", "Originaltexten är redan sparad");
+  await see(page, ".panel", "Då kan vi börja, sa Erik");
+  await see(page, "#work", "Bearbetar texten");
+  assert.equal(await page.innerText("#recbtn"), "Spela in");
+  await shot(page, "job-light");
+  await cmd("job", { status: "done" });
+  await see(page, ".panel", "Budgeten ligger något över plan");
+  assert.equal(await page.locator("#job").count(), 0);
+  await eventually(async () => assert.equal(await page.isVisible("#work"), false));
+});
+
+test("a job can be cancelled on the session page, and is not called a failure", async (page) => {
+  await startRecording(page);
+  await emit("line", { id: 1, at: 4, text: "Några ord.", uncertain: [] });
+  await cmd("finish");
+  await page.waitForSelector("#job");
+  await page.focus("#cancel-job");
+  await page.keyboard.press("Enter");
+  await see(page, ".note", "Bearbetningen avbröts.");
+  assert.ok(!(await page.innerText("#view")).includes("misslyckades"));
+  assert.equal(await focused(page), "retry");
+  assert.equal((await calls("POST", "/api/jobs/1/cancel")).length, 1);
+  await eventually(async () => assert.equal(await page.isVisible("#work"), false), 1500);
+  await shot(page, "cancelled-light");
+  await page.click("#retry");
+  await see(page, "#job", "Putsar texten");
+});
+
+test("the overview and the menu follow a job, and tell when it has ended", async (page) => {
+  await startRecording(page, "Möte ett");
+  await emit("line", { id: 1, at: 4, text: "Några ord.", uncertain: [] });
+  await cmd("finish");
+  await page.waitForSelector("#job");
+  await page.click("#menu-overview");
+  await see(page, ".line li:first-child", /Möte ett[^]*Bearbetar texten/);
+  await see(page, "#work", "Bearbetar texten");
+  await shot(page, "overview-job-light");
+  await cmd("job", { status: "waiting" });
+  await refocus(page);
+  await see(page, ".line li:first-child", "Väntar på bearbetning");
+  await see(page, "#work", "Väntar på bearbetning");
+  await cmd("job", { status: "done" });
+  await refocus(page);
+  await see(page, "#toast", "Texten är bearbetad");
+  await eventually(async () => assert.ok(!(await page.innerText(".line li:first-child")).includes("Bearbetar")));
+  await page.click("#toast a");
+  await see(page, "h1", "Möte ett");
+});
+
+test("the wait for the model doesn't look like a recording, and can be cancelled", async (page) => {
+  await cmd("set", { recording: { state: "loading", title: "Provmöte", use_llm: true } });
+  await open(page, "#spela-in");
+  await eventually(async () => assert.equal(await cmd("streams"), 1));
+  await see(page, "h1", "Vänta, inspelningen har inte börjat");
+  assert.equal(await page.locator("#stage, #clock, #note, #live").count(), 0);
+  assert.ok(!(await page.title()).startsWith("●"));
+  await emit("download", { done: 270000000, total: 1080000000 });
+  await see(page, "#waiting", /270 av 1\s080 MB/);
+  assert.equal(await page.locator("#waiting progress").evaluate((el) => el.value / el.max), 0.25);
+  await shot(page, "loading-light");
+  await cmd("fail", { "POST /api/recordings/current/stop": { delay: 0.3 } });
+  await page.click("#cancel");
+  await see(page, "#cancel", "Avbryter…");
+  await see(page, "h1", "Avbryter…");
+  assert.ok(!/sparad|sista orden/.test(await page.innerText("#view")));
+  await cmd("state", { state: "done", session_id: null });
+  await see(page, "#recform [role=alert]", "Starten avbröts. Inget spelades in.");
+});
+
+test("the form offers to fetch a model that is missing", async (page) => {
+  const model = { language: "sv", name: "large", size_mb: 1080, downloaded: false, download: null, error: null };
+  await cmd("set", { models: [model] });
+  await open(page, "#spela-in");
+  await see(page, "#model", /svenska[^]*1\s080 MB/);
+  await shot(page, "model-light");
+  await page.focus("#model-button");
+  await page.keyboard.press("Enter");
+  await see(page, "#model", /0 av 1\s080 MB/);
+  assert.equal(await focused(page), "model-button");
+  await page.click("#model-button"); // cancel
+  await see(page, "#model", "Hämta nu");
+  await cmd("set", { models: [{ ...model, error: { code: "download", message: "x" } }] });
+  await page.reload();
+  await see(page, "#model", "Är datorn ansluten till internet?");
+  await page.selectOption("#f-lang", "en");
+  assert.equal(await page.innerText("#model"), "");
+  await page.selectOption("#f-lang", "sv");
+  await page.click("#model-button");
+  await see(page, "#model progress + p", "MB");
+  await cmd("set", { models: [{ ...model, downloaded: true }] });
+  await eventually(async () => assert.equal(await page.innerText("#model"), ""));
+});
+
+test("every page tells in its title that a recording is in progress", async (page) => {
+  await startRecording(page, "Hemligt");
+  await eventually(async () => assert.equal(await page.title(), "● Spela in – mic2md"));
+  await page.click("#menu-overview");
+  await eventually(async () => assert.equal(await page.title(), "● Översikt – mic2md"));
+  await page.goto(`${base}/#mote-${RELEASE}`);
+  await eventually(async () => assert.match(await page.title(), /^● Release/));
+  await cmd("state", { state: "finishing" });
+  await refocus(page);
+  await eventually(async () => assert.match(await page.title(), /^Release/));
+});
+
+test("a page that is only open notices a recording that starts elsewhere", async (page) => {
+  await page.clock.install();
+  await open(page);
+  await see(page, ".line", "Releaseplanering");
+  await cmd("set", { recording: { state: "recording", session_id: "2026-12-25T10-00-00" } });
+  await page.clock.runFor(20000);
+  await see(page, "#recbtn", "Inspelning pågår");
+  assert.ok((await page.title()).startsWith("●"));
+});
+
+test("the whole recording is not asked for again while its events come", async (page) => {
+  await page.clock.install();
+  await startRecording(page);
+  const before = (await calls("GET", "/api/recordings/current")).length;
+  await page.clock.runFor(30000);
+  await wait(200);
+  assert.equal((await calls("GET", "/api/recordings/current")).length, before);
+});
+
+test("the page of a session being recorded follows it", async (page) => {
+  await startRecording(page, "Pågående");
+  const { session_id: id } = await (await fetch(`${base}/api/recordings/current`)).json();
+  const template = await (await fetch(`${base}/api/sessions/${BUDGET}`)).json();
+  const session = { ...template, id, title: "Pågående", failed_steps: [], original: [{ at: 1, text: "Första.", uncertain: [] }] };
+  await cmd("set", { sessions: [session] });
+  await page.goto(`${base}/#mote-${id}/original`);
+  await see(page, ".note", "Inspelningen pågår just nu");
+  await see(page, ".panel", "Första.");
+  await cmd("set", { sessions: [{ ...session, original: [...session.original, { at: 5, text: "Andra.", uncertain: [] }] }] });
+  await see(page, ".panel", "Andra."); // by itself
+  await page.click("text=Till inspelningen");
+  await page.waitForSelector("#stage");
+});
+
+test("without AI the button only says stop, and missing sentences are counted", async (page) => {
+  await cmd("set", CLOUD);
+  await open(page, "#spela-in");
+  await page.check("#f-sensitive");
+  await page.click("#start");
+  await page.click("dialog button[value=plain]");
+  await page.waitForSelector("#stage");
+  assert.equal(await page.innerText("#stop"), "Stoppa");
+  await cmd("state", { state: "recording", missing: 2 });
+  await see(page, "#view", "2 meningar kunde inte transkriberas");
+  await cmd("set", { sessions: [{ ...(await (await fetch(`${base}/api/sessions/${RELEASE}`)).json()), missing: 1 }] });
+  await page.goto(`${base}/#mote-${RELEASE}`);
+  await see(page, "#view", "1 mening kunde inte transkriberas");
+});
+
+test("a file that was changed while recording is a notice on the session's page", async (page) => {
+  await startRecording(page);
+  await emit("line", { id: 1, at: 1, text: "Några ord.", uncertain: [] });
+  await cmd("state", { state: "finishing", error: { code: "edited", message: "English text" } });
+  await cmd("finish");
+  await see(page, "#edited", "Filen ändrades under inspelningen");
+  await page.reload();
+  await see(page, "#edited", "Filen ändrades under inspelningen");
+  await page.goto(`${base}/#mote-${RELEASE}`);
+  await see(page, "h1", "Releaseplanering");
+  assert.equal(await page.isVisible("#edited"), false);
+});
+
+test("problems with the LLM are in the user's language", async (page) => {
+  await cmd("set", { status: { llm_ok: false, llm_code: "llm_model_missing", llm_message: "English text" } });
+  await open(page, `#mote-${BUDGET}`);
+  await see(page, "#mode", "ollama pull qwen3.5:9b");
+  await page.click("#retry");
+  await eventually(async () => assert.equal(await cmd("jobs"), 1));
+  await cmd("job", { status: "failed", error: { code: "cloud_moved", message: "English text" } });
+  await see(page, ".note", "till en annan tjänst än när du startade");
+  assert.ok(!(await page.innerText("body")).includes("English text"));
+});
 
 test("leaving and coming back keeps the recording, and closes the stream meanwhile", async (page) => {
   await startRecording(page);
@@ -300,7 +475,7 @@ test("leaving and coming back keeps the recording, and closes the stream meanwhi
   await see(page, "h1", "Översikt");
   await cmd("state", { state: "done" });
   await page.evaluate(() => dispatchEvent(new Event("focus")));
-  await see(page, "#toast", "Inspelningen är klar");
+  await see(page, "#toast", "Inspelningen är sparad");
   await see(page, "#recbtn", "Spela in");
 });
 
@@ -356,6 +531,22 @@ test("a failed recording shows its error and the way to what was saved", async (
   await see(page, "h1", "Översikt");
   await page.click("#recbtn");
   await see(page, "h1", "Ny inspelning"); // closed once is enough
+});
+
+test("a problem that passes is taken away; text that isn't on disk can be copied", async (page) => {
+  await startRecording(page);
+  await emit("line", { id: 1, at: 2, text: "Kanske inte sparat.", uncertain: [] });
+  await emit("problem", { code: "mic", message: "x" });
+  await see(page, "#view [role=alert]", "Försöker öppna den igen");
+  await cmd("state", { state: "recording", error: null });
+  await eventually(async () => assert.ok(!(await page.locator("#view").innerText()).includes("Försöker")));
+  await emit("note", { at: 1, text: "Fråga Erik" });
+  await cmd("state", { state: "failed", error: { code: "disk", message: "x" } });
+  await see(page, "main", "Är den full?");
+  assert.equal(await page.inputValue("#unsaved"), "[00:00:01] Anteckning: Fråga Erik\n[00:00:02] Kanske inte sparat.");
+  await see(page, "#view", "Gör plats på disken");
+  assert.ok(!(await page.innerText("#view")).includes("är sparat"));
+  await shot(page, "disk-light");
 });
 
 test("start errors are shown and the form is kept", async (page) => {
@@ -430,7 +621,7 @@ test("a note is kept when the recording is stopped somewhere else", async (page)
   await startRecording(page);
   await page.fill("#note", "viktig halv anteckning");
   await cmd("state", { state: "finishing" });
-  await see(page, "h1", "Bearbetar inspelningen");
+  await see(page, "h1", "Sparar inspelningen");
   assert.equal(await page.inputValue("#kept textarea"), "viktig halv anteckning");
   await page.click("#kept-add-0");
   await see(page, "#kept", "Den kan inte läggas till härifrån än");
@@ -453,10 +644,10 @@ test("notes that fail while stopping, or are typed meanwhile, are kept", async (
   await page.fill("#note", "ett");
   await page.click("#stop");
   await page.fill("#note", "två"); // while the first is on its way
-  await see(page, "h1", "Bearbetar inspelningen");
+  await see(page, "h1", "Sparar inspelningen");
   assert.deepEqual(await page.locator("#kept textarea").evaluateAll((els) => els.map((el) => el.value)), ["ett", "två"]);
   await cmd("state", { state: "done", session_id: RELEASE });
-  await see(page, "#toast", "Inspelningen är klar"); // an ordinary message leaves the box alone
+  await see(page, "#toast", "Inspelningen är sparad"); // an ordinary message leaves the box alone
   assert.equal(await page.locator("#kept textarea").count(), 2);
   await page.click("#kept-discard-0");
   assert.equal(await page.inputValue("#kept textarea"), "två");
@@ -499,7 +690,7 @@ test("a note is sent once, and typing goes on while it is saved", async (page) =
   assert.equal(await page.inputValue("#note"), "mer");
   await page.press("#note", "Enter");
   await page.click("#stop");
-  await see(page, "h1", "Bearbetar inspelningen");
+  await see(page, "h1", "Sparar inspelningen");
   assert.deepEqual(await sentNotes(), ["hej", "mer"]);
   assert.equal(await page.isVisible("#kept"), false);
 });
@@ -509,7 +700,7 @@ test("a long kept note can be read and dismissed on a phone", async (page) => {
   await cmd("fail", { "POST /api/recordings/current/notes": { status: 500 } });
   await page.fill("#note", "ord ".repeat(480));
   await page.click("#stop");
-  await see(page, "h1", "Bearbetar inspelningen");
+  await see(page, "h1", "Sparar inspelningen");
   const box = await page.locator("#kept textarea").boundingBox();
   assert.ok(box.height < 300 && box.x >= 0 && box.x + box.width <= 380);
   await shot(page, "kept-dark-380");
@@ -701,7 +892,7 @@ test("the keyboard focus survives start and stop", async (page) => {
   assert.equal(await focused(page), "H1");
   await page.focus("#stop");
   await page.keyboard.press("Enter");
-  await see(page, "h1", "Bearbetar inspelningen");
+  await see(page, "h1", "Sparar inspelningen");
   assert.equal(await focused(page), "H1");
 }, { noise: ["500"] });
 
@@ -780,6 +971,60 @@ test("sessions without actions, summary or original", async (page) => {
   await see(page, "h1", "Inspelningen finns inte");
 }, { noise: ["404"] });
 
+test("actions and decisions show without a summary, too", async (page) => {
+  await page.route(`**/api/sessions/${RELEASE}`, async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...(await response.json()), has_summary: false, summary: null, summary_html: null } });
+  });
+  await open(page, `#mote-${RELEASE}`);
+  await see(page, "[aria-selected=true]", "Sammanfattning"); // not hidden behind a tab
+  await see(page, ".panel", "Ingen sammanfattning än");
+  await see(page, ".panel", "Rätta inloggningsfelet");
+  await see(page, ".panel", "senast 2027-01-08");
+  await see(page, ".panel", "Releasen flyttas till den 14 januari");
+  await shot(page, "actions-only");
+});
+
+test("text that isn't on the disk is told about on the overview and on the session page", async (page) => {
+  await cmd("set", { status: { unsaved: [SECRET] } });
+  await open(page);
+  await see(page, "#view [role=alert]", "disken var full");
+  assert.ok(!(await page.innerText("#view [role=alert]")).includes("Lönesamtal"));
+  await page.route(`**/api/sessions/${SECRET}`, async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...(await response.json()), unsaved: [{ at: 61, text: "Bara här.", uncertain: [] }] } });
+  });
+  await shot(page, "unsaved-overview");
+  await page.click("#view [role=alert] a");
+  await eventually(async () => assert.equal(await page.inputValue("#unsaved"), "[00:01:01] Bara här."));
+  await shot(page, "unsaved-session");
+  await page.unroute(`**/api/sessions/${SECRET}`);
+  await eventually(async () => assert.equal(await page.locator("#unsaved").count(), 0)); // it is saved now
+});
+
+test("narrow in English: the menu fits while recording, and the next recording takes the message away", async (page) => {
+  await page.setViewportSize({ width: 380, height: 800 });
+  await startRecording(page);
+  await page.click("#lang");
+  const box = (selector) => page.locator(selector).boundingBox();
+  await see(page, "#recbtn", "Recording…");
+  const [logo, language, button] = [await box(".logo"), await box("#lang"), await box("#recbtn")];
+  assert.ok(logo.x + logo.width <= language.x && language.x + language.width <= button.x);
+  await emit("line", { id: 1, at: 1, text: "Hej.", uncertain: [] });
+  await cmd("finish");
+  await see(page, "#toast", "saved");
+  await see(page, "#work", "Processing the text");
+  const [work, home] = [await box("#work"), await box("#menu-overview")];
+  assert.ok(Math.abs(work.y + work.height / 2 - home.y - home.height / 2) < 4); // one row
+  await shot(page, "narrow-menu-en");
+  await cmd("job", { status: "done" });
+  await page.click("#recbtn");
+  await page.click("#start");
+  await page.waitForSelector("#stage");
+  assert.equal(await page.locator("#toast button").count(), 0);
+  await page.click("#lang");
+});
+
 test("retry on the session page", async (page) => {
   await cmd("set", { status: { cloud: true, backend: "claude" } });
   await cmd("fail", { [`POST /api/sessions/${BUDGET}/process`]: { status: 409, code: "cloud_consent_required", times: 1 } });
@@ -829,8 +1074,8 @@ test("a job the server has forgotten, one that fails and one that is cancelled",
   await cmd("fail", {});
   await page.click("#retry");
   await eventually(async () => assert.equal(await cmd("jobs"), 2));
-  await cmd("job", { status: "failed", error: "Modellen finns inte." });
-  await see(page, ".note", "Bearbetningen misslyckades. Modellen finns inte.");
+  await cmd("job", { status: "failed", error: { code: "new_code", message: "Något nytt." } });
+  await see(page, ".note", "Bearbetningen misslyckades. Något nytt.");
   await page.click("#retry");
   await eventually(async () => assert.equal(await cmd("jobs"), 3));
   await cmd("job", { status: "cancelled" });
@@ -921,7 +1166,15 @@ test("narrow and dark: nothing sticks out and the contrast is enough", async (pa
   await startRecording(page);
   await emit("line", { id: 1, at: 1, text: "Hej där Erik.", uncertain: ["erik"] });
   await see(page, "#live", "Hej där");
+  await emit("note", { at: 1, text: "Fråga Erik" });
+  await see(page, "#notes", "Fråga Erik");
   await check("live");
+  const top = async (selector) => (await page.locator(selector).boundingBox()).y;
+  assert.ok((await top("#note")) < (await top("#live")));
+  await cmd("state", { state: "loading", session_id: null });
+  await emit("download", { done: 270000000, total: 1080000000 });
+  await see(page, "#waiting", "270");
+  await check("waiting");
   await cmd("state", { state: "failed", error: "Fel" });
   await see(page, "h1", "avbröts");
   await check("failed");

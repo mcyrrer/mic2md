@@ -4,7 +4,7 @@ import { day, duration, failedText, listTitle, openActions, time } from "../form
 import { t } from "../i18n.js";
 import { retrySession } from "../process.js";
 import { overviewHash, sessionHash } from "../router.js";
-import { toast } from "../shell.js";
+import { currentStatus, jobOf, pageTitle, toast } from "../shell.js";
 
 const PAGE = 50;
 
@@ -12,7 +12,7 @@ export default {
   key: () => "",
 
   async mount(ctx, params) {
-    document.title = `${t("overview")} – mic2md`;
+    pageTitle(t("overview"));
     let filter = params;
     let items = [];
     let total = 0;
@@ -26,12 +26,24 @@ export default {
     const tagFilter = h("div", { class: "row" });
     const filters = h("div", { class: "row filters", hidden: true }, choose, tagFilter);
     const aside = h("div", { class: "stack big" });
+    const unsaved = h("div");
     const cols = h("div", { class: "cols" }, h("section", { class: "stack" }, h("h2", null, t("recent")), h("div", null, filters, list)), aside);
-    fill(ctx.el, h("div", { class: "head" }, h("h1", null, t("overview"))), cols);
+    fill(ctx.el, h("div", { class: "head" }, h("h1", null, t("overview"))), unsaved, cols);
+    ctx.listen(window, "mic2md:status", drawUnsaved);
+    drawUnsaved();
     const calendar = h("div");
     const actions = h("div");
     fill(aside, calendar, actions);
     loadCalendar();
+
+    /** Text that is only in the server's memory. Without titles, as one may be sensitive. */
+    function drawUnsaved() {
+      const ids = currentStatus()?.unsaved ?? [];
+      if (unsaved.dataset.ids === ids.join()) return; // or a link would lose the focus
+      unsaved.dataset.ids = ids.join();
+      fill(unsaved, ids.length > 0 && h("div", { class: "note split", role: "alert" }, h("p", { class: "warn" }, t("unsaved_warning")),
+        h("div", { class: "row" }, ids.map((id) => h("a", { class: "btn", href: sessionHash(id) }, t("open_saved"))))));
+    }
 
     async function load({ more = false } = {}) {
       const mine = ++question;
@@ -83,12 +95,12 @@ export default {
     function row(item) {
       const about = [day(item.started), item.duration !== null && duration(item.duration),
         item.type === "thoughts" && t("type_thoughts").toLowerCase(), item.participants.join(", ")].filter(Boolean).join(", ");
-      const retry = retries.get(item.id);
+      const retry = jobOf(item.id) ? { busy: true, message: t(jobOf(item.id).status === "waiting" ? "process_queued" : "process_running") } : retries.get(item.id);
       return h("li", { class: `t-${item.type}`, "data-id": item.id }, item.duplicate ? duplicate(item, about) : [h("a", { href: sessionHash(item.id), id: `s-${item.id}` },
           h("b", null, listTitle(item)), h("time", { datetime: item.started }, time(item.started)),
           h("p", null, about), item.tags.length > 0 && h("p", null, item.tags.join(", "))),
-        item.failed_steps.length > 0 && h("div", { class: "retry" },
-          h("p", null, failedText(item.failed_steps)),
+        (item.failed_steps.length > 0 || retry?.busy) && h("div", { class: "retry" },
+          !retry?.busy && h("p", null, failedText(item.failed_steps)),
           h("p", { class: "dim", role: "status" }, retry?.message),
           !retry?.busy && h("button", { type: "button", id: `retry-${item.id}`, "aria-describedby": `s-${item.id}`, onclick: () => again(item) }, t("retry")))]);
     }
@@ -127,6 +139,7 @@ export default {
         h("div", null, h("a", { class: "btn", href: "#spela-in" }, t("prepare")))));
     }
 
+    ctx.listen(window, "mic2md:jobs", () => keepFocus(draw));
     ctx.listen(window, "mic2md:sessions", () => load());
     await load();
     return {

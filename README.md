@@ -60,10 +60,11 @@ Index updated: ~/Documents/mic2md/index.md
   (a fast Whisper pass that only encodes the audio so far).
   Each sentence is committed as soon as you pause. Pass `--transcript`/`-t` to also print each
   finished sentence to the terminal as it's saved.
-- **Local web page and API.** `mic2md web` opens a page on `127.0.0.1` that lists every session and
-  shows its summary, text, original and notes. Other programs on this computer can read the same
-  things with a key. The API can also search in all sessions, import texts, and export a session to
-  Markdown, Word or a page to print; see [docs/api.md](docs/api.md).
+- **Local web page and API.** `mic2md web` opens a page on `127.0.0.1` where you record a meeting with
+  live text and notes, and read every session: summary, actions, text, original and notes. A recording
+  goes on if you close the page. Other programs on this computer can do the same with a key. The API can
+  also search in all sessions, import texts, and export a session to Markdown, Word or a page to print;
+  see [docs/api.md](docs/api.md).
 - **Neural speech detection.** [Silero VAD](https://github.com/snakers4/silero-vad) decides
   when you're speaking, so fans, typing and room noise don't start or cut off sentences.
   `--vad energy` switches to a simple loudness threshold instead.
@@ -115,7 +116,7 @@ Index updated: ~/Documents/mic2md/index.md
   deadline) and decisions, in a list of their own below the summary, as tasks that work in
   Obsidian: `- [ ] Fix the login bug (owner: Erik Lund?; due: 2026-01-08; at: 00:09:20)`. The `?`
   means that the LLM guessed the owner; remove it to confirm. Only a deadline that is certainly
-  one date becomes `due:`; "next week" stays in the text. Tick off, edit, add or remove lines as you
+  one date becomes `due:`; "next week" or "before Friday" stays in the text. Tick off, edit, add or remove lines as you
   like: running it again keeps yours and only replaces suggestions you haven't touched. If the
   list can't be made, the summary has sections for decisions and actions instead.
 - **Import from elsewhere.** `polish` and `summarize` also take a file from outside the
@@ -193,7 +194,7 @@ mic2md summarize ~/Downloads/teams-transcript.md   # import a file from elsewher
 mic2md tag FILE...                      # (re-)tag specific notes
 mic2md tag --all                        # add tags to every note the LLM hasn't tagged
 mic2md reindex                          # rebuild index.md
-mic2md web                              # browse sessions in a local web page, with an API
+mic2md web                              # record and read in a local web page, with an API
 mic2md models                           # list models and which are downloaded
 ```
 
@@ -216,7 +217,7 @@ Without a command, `mic2md` records, polishes and summarizes. `p` and `s` are sh
 | `notes` (`n`) | Paste a transcript (end with Ctrl+D, or pipe it in) and save it as a session without any LLM pass; asks for date, language, type and meeting |
 | `tag [FILE...] [--all]` | Add topic tags. Named files are always re-tagged; `--all` picks every session without LLM tags. Your own tags are kept |
 | `reindex` | Rebuild `index.md`, move sessions saved by older versions into `transcripts/meeting/YYYY-MM/` and clear the search index |
-| `web` (`w`) | Serve a web page and an [API](docs/api.md) for your sessions on `127.0.0.1` (`--port/-p`, default 8765). Opens the browser signed in; `--no-open` prints the sign-in link instead. Run it again to sign in once more while it runs. Ctrl+C stops it |
+| `web` (`w`) | Record and read your sessions in a web page, with an [API](docs/api.md), on `127.0.0.1` (`--port/-p`, default 8765). Opens the browser signed in; `--no-open` prints the sign-in link instead. Run it again to sign in once more while it runs. Ctrl+C stops it, and saves a recording in progress first. Recordings use `-m`, `--model-path`, `--vad`, `--threshold`, `--silence-ms` and `--beam-size` from before the command. macOS asks whether your terminal may use the microphone and the calendar |
 | `settings` | Show your settings and where each comes from. `settings set NAME VALUE` saves one, `settings unset NAME` goes back to the default |
 | `models` | List Whisper models and which are downloaded |
 

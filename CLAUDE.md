@@ -21,6 +21,7 @@ uv run mic2md --no-llm -m base.en     # quick run: small model, no Ollama
 uv run pytest                         # unit tests (no mic, model or Ollama needed)
 uv run ruff check . && uv run ruff format .
 node tests/ui/ui.test.js              # web UI in Chromium against a fake API (needs Playwright)
+node tests/ui/real.test.js            # the same UI against the real server, with fake mic, Whisper, Ollama
 python tests/ui/fake_server.py --demo # click around in the web UI with a simulated recording
 uv tool install --reinstall .         # install/update the global `mic2md` command
 ```
@@ -71,6 +72,12 @@ src/mic2md/
     texts.py      /api/glossary and /api/templates
     readiness.py  `problems` in the status: what is missing, as codes
     sessions.py   SessionStore (list with cache, one session) and its router
+    recordings.py RecordingManager (one recording; its LLM steps become a job) and its router
+    feed.py       Feed: events from the recording thread to SSE listeners, with ids and replay
+    jobs.py       JobManager: a queue of LLM steps, one job at a time, and its router
+    downloads.py  Downloads: speech recognition models, one download per model, and its router
+    cloud.py      CloudGuard: agree() when the user asks, verify() before every send
+    inputs.py     microphones and calendar for the form
     search.py     GET /api/search
     limits.py     BodyLimitMiddleware: 1 MB per request body, 2 MB for an import
     importing.py  POST /api/import, through writer.import_document
@@ -127,7 +134,7 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   - keeps the steps that didn't finish in `failed:` (front matter), also those never run because an
     earlier one failed, until they succeed. Only `tags` and `actions` may fail without stopping it;
   - runs `llm.check` first and reads the file after it: nothing slow between the consent check and the
-    sending. `before_send` is called last of all, before every step; if it raises, nothing more is sent;
+    sending. `before_send` is called last of all, before every step and every part of a long text; if it raises, nothing more is sent;
   - returns a `Result`; it never raises for a failed step. A callback that raises is ignored.
 - **Recording** (`engine.py`): one thread loads, uses and closes the model. The mic callback only
   enqueues. Every line is on disk before its event is sent. A callback that raises is ignored, and
@@ -203,10 +210,12 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   the only store: Obsidian and `PATCH /api/sessions/{id}/actions/{n}` edit the same lines. The comment
   `mic2md:suggested` holds hashes of what the LLM wrote. A line that still matches is the LLM's and
   `merge()` may replace it; any other line is the user's and is never changed, dropped or doubled, and
-  what the user edited or removed isn't suggested again. `writer.find_actions` also finds a block that
-  has lost a marker. `parse_document` strips it, so it never reaches a model. Text from outside goes
-  through `clean_text`/`clean_owner`. The model gives deadlines as they were said; only
-  `deadlines.resolve` makes dates. A summary of a session that has been through this step
+  what the user edited (also by indenting) or removed isn't suggested again. `writer.find_actions` also
+  finds a block that has lost a marker. A block or task lines that the user moved into the summary go
+  back to the block before the summary is replaced (`writer._rescue_actions`), so `insert_summary` makes
+  the model's own checkboxes plain list items. `parse_document` strips the block, so it never reaches a
+  model. Text from outside goes through `clean_text`/`clean_owner`. The model gives deadlines as they
+  were said: words that aren't in what it read are dropped, and only `deadlines.resolve` makes dates. A summary of a session that has been through this step
   (`actions_model:`) gets a prompt without decisions and actions (`llm.summary_prompt`).
 - **Typed notes**: `n` while recording opens an editor (`RecordingScreen.handle_keys`, keys from
   `keys.KeyReader`, which uses cbreak so Ctrl+C still works) and saves with
@@ -242,7 +251,8 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   everything under `/api` needs the key. Raise `errors.ApiError(status, code, message)`; never put
   request input or paths in a message. Turn an id into a path only with `index.find_session`.
   HTML comes only from `server.markdown.render`. List items of sensitive sessions have no title,
-  tags or participants, and their actions and decisions no text or owner. Every `StreamingResponse` goes through `app.state.lifecycle.stream(...)`, or
+  tags or participants, and their actions and decisions no text or owner, and no deadline that
+  isn't a date. Decide that from the bytes you read, not from an item listed earlier. Every `StreamingResponse` goes through `app.state.lifecycle.stream(...)`, or
   Ctrl+C hangs; work before stopping goes in `lifecycle.on_stop(...)`. Never send the key to a
   server that hasn't proved that it knows it (`running.login_code`). FastAPI's docs pages (CDN), telemetry and uvicorn's access log stay off. A new part of the
   API is a module with `create_router(...)`, included in `create_app`.
@@ -263,6 +273,24 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
 - **Summary templates**: `llm.summary_template(type)` is the part you can replace, `llm.summary_prompt(...,
   template=)` puts yours between the fixed first lines and rules. Decisions and actions are never in it. Without
   a template the prompt is exactly the built-in one.
+- **Recording in the server**: `RecordingManager` changes its state and publishes the event under one
+  `feed.lock`, so that a snapshot and the events after it fit together; nothing slow may run under it.
+  `state` only goes forward. The engine's `done`/`failed` isn't shown: `_follow` sets the last
+  state when the session is listed and its LLM steps are in the queue, so the next recording can start.
+  `partial`, `level` and `download` go through `publish_latest`. Lines that a full disk refused stay in
+  `_unsaved` and are written by `save_unsaved` (every 10 s, next start or end, `process`, shutdown); what is left is handed
+  to `rescue`, which shows text only in a real terminal.
+- **Errors from the LLM** reach the browser only as `errors.llm_problem`: a code (translated as `error_<code>` in
+  `i18n.js`) and a message from a list of harmless ones. A new message in `llm.py` needs a row there.
+  Error texts to the browser or the log are fixed ones or go through `errors.public_text`.
+  PortAudio is restarted to find new devices (`list_input_devices(refresh=True)`) only when nothing
+  records, under `_sound`.
+- **Stopping the server**: `lifecycle.on_stop(hook, essential=True)` is waited for however often Ctrl+C
+  is pressed; saving a recording and ending the LLM steps is such a hook. SIGTERM and SIGHUP do the same.
+  Every `StreamingResponse` goes through `lifecycle.stream`.
+- **Cloud in the server**: `CloudGuard.agree` compares `cloud_shown` with the truth and returns a `Consent`
+  for one backend, model and address. `JobManager` calls `verify` before every run; it raises `Refused` when
+  the destination changed or can't be checked. Run LLM steps in the server only through `JobManager`.
 - **Cloud consent**: `pipeline.check_consent` decides, inside `process_session`; the commands
   ask `cli._may_send` first, so that you can say yes. For a sensitive session whose text would leave the computer (`llm.leaves_machine`: claude, copilot,
   Ollama on another host or an Ollama `*cloud` model; else `llm.is_remote_model` asks the server
@@ -351,8 +379,8 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   if the text needs it, the model has it (`/api/show`) and the computer has ~24 GB of memory. It drops
   what doesn't fit without a word, so we send `truncate: false, shift: false`, and check the token
   counts of its last message for versions that don't know those. `TooLong` makes the step start again
-  with shorter parts, at most twice. One failed part fails the step. `before_part` asks for consent
-  again before each further part. A new step must go through `Calls` too.
+  with shorter parts, at most twice. One failed part fails the step. `Calls.chat` calls `before_part`
+  (consent, `before_send`) before every call of a step but its first, also after starting over. A new step must go through `Calls` too.
 - **Fullscreen view** (default; `--no-fullscreen`, or stderr not a TTY, gives the inline
   status line): `cli.Screen` (KeyReader + `Live(screen=True)`) on the alternate screen.
   `_record` puts it on the caller's `ExitStack`, so it stays up from recording through

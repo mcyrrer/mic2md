@@ -1,8 +1,8 @@
-// New recording: the form, the live view, the processing steps and a failed recording.
+// New recording: the form, the wait for the model, the live view, the end and a failed recording.
 import { errorText, get, post } from "../api.js";
-import { fill, h, icon } from "../dom.js";
+import { fill, h, icon, keepFocus } from "../dom.js";
 import { clock, destination, marked, number } from "../format.js";
-import { lang, t } from "../i18n.js";
+import { lang, plural, t } from "../i18n.js";
 import * as notes from "../notes.js";
 import { askCloudConsent } from "../process.js";
 import { focusHeading, sessionHash } from "../router.js";
@@ -42,7 +42,7 @@ export default {
   key: () => "",
 
   async mount(ctx) {
-    document.title = `${t("record")} – mic2md`;
+    shell.pageTitle(t("record"));
     fill(ctx.el, h("p", { class: "dim", role: "status" }, t("loading")));
     const page = { ctx, following: false };
     // Also one started in another tab, or here just before the page was drawn again.
@@ -61,6 +61,21 @@ function stage(ctx, ...children) {
   const had = ctx.el.contains(document.activeElement);
   fill(ctx.el, ...children);
   if (had) focusHeading(ctx.el);
+}
+
+const mb = (bytes) => number(Math.round(bytes / 1e6));
+
+/** A bar for the bytes of a model. */
+function downloadBar() {
+  const bar = h("progress", { "aria-label": t("downloading") });
+  const text = h("p", { class: "dim" });
+  return {
+    el: h("div", { class: "stack tight" }, bar, text),
+    update({ done, total }) {
+      if (total) Object.assign(bar, { max: total, value: done });
+      text.textContent = total ? t("download_progress", { done: mb(done), total: mb(total) }) : t("download_size", { done: mb(done) });
+    },
+  };
 }
 
 // ---------------------------------------------------------------- form
@@ -135,7 +150,9 @@ function showForm(page, message) {
   const language = select("f-lang", [["sv", t("lang_sv")], ["en", t("lang_en")]], form.language, (value) => {
     form.language = value;
     lastLanguage(value);
+    showModel();
   });
+  const model = h("div", { class: "w", id: "model" });
   const mic = h("select", { id: "f-mic", "aria-describedby": "mic-help" }, h("option", { value: "" }, t("default_mic")));
   const micHelp = h("small", { id: "mic-help", role: "status" });
   const sensitive = h("input", { type: "checkbox", id: "f-sensitive", checked: form.sensitive, onchange: () => { form.sensitive = sensitive.checked; } });
@@ -160,7 +177,7 @@ function showForm(page, message) {
         calendar,
         h("div", { class: "field w" }, h("label", { for: "f-title" }, t("title")), title, titleHelp),
         peopleField, picker.el,
-        h("label", null, t("filter_type"), type), h("label", null, t("language"), language),
+        h("label", null, t("filter_type"), type), h("label", null, t("language"), language), model,
         h("div", { class: "field w" }, h("label", { for: "f-mic" }, t("microphone")), mic, micHelp),
         h("label", { class: "ck w" }, sensitive, t("sensitive")),
         h("div", { class: "w stack" }, problem, h("div", null, start))),
@@ -169,7 +186,55 @@ function showForm(page, message) {
   showType();
   loadDevices();
   loadCalendar();
+  loadModels();
   if (starting) wait();
+
+  // The model for speech recognition is large, so say if it has to be fetched first.
+  let models = [];
+  let modelShown = ""; // the box is made anew only when it is another one: it has buttons
+  let bar = null;
+
+  async function loadModels() {
+    for (;;) {
+      try {
+        models = (await get("/api/models", { signal: ctx.signal })).items;
+      } catch {
+        if (ctx.left) return;
+      }
+      showModel();
+      if (!models.some((m) => m.download)) return;
+      await ctx.sleep(700);
+    }
+  }
+
+  async function modelCall(what) {
+    const { language: code } = form;
+    try {
+      const answer = await post(`/api/models/${code}/${what}`);
+      models = models.map((m) => (m.language === code ? answer : m));
+      showModel();
+      if (answer.download) loadModels().catch(() => {});
+    } catch (error) {
+      if (!ctx.left) problem.textContent = error.message;
+    }
+  }
+
+  function showModel() {
+    const now = models.find((m) => m.language === form.language);
+    const kind = !now || now.downloaded ? "" : now.download ? "loading" : now.error ? "failed" : "missing";
+    const key = kind && `${kind} ${now.language}`;
+    if (key !== modelShown) {
+      modelShown = key;
+      const vars = kind && { language: t(`lang_${now.language}`).toLowerCase(), size: number(now.size_mb) };
+      const button = (what, text) => h("button", { type: "button", id: "model-button", onclick: () => modelCall(what) }, t(text));
+      bar = kind === "loading" ? downloadBar() : null;
+      keepFocus(() => fill(model, kind && h("div", { class: "note stack" },
+        kind === "failed" && h("p", { class: "warn", role: "alert" }, errorText(now.error)),
+        h("p", null, t(kind === "loading" ? "model_loading" : "model_missing", vars)), bar?.el,
+        h("div", null, kind === "loading" ? button("cancel", "cancel") : button("download", kind === "failed" ? "retry" : "model_download")))));
+    }
+    bar?.update(now.download);
+  }
 
   /** Thoughts have no participants and nothing to do with the calendar. */
   function showType() {
@@ -274,24 +339,24 @@ function followRecording(page, first) {
   const { ctx } = page;
   page.following = true;
   let rec = first;
-  let view = null; // what is on screen: {name, update(what, data)}
+  let view = null; // what is on screen: {key, el, update(what, data)}
   let clockBase = 0; // performance.now() when the recording was at 0 seconds
   let source = null;
   let over = false;
   let lostTimer = 0;
   let tries = 0;
   let lastNote = -1;
-  const said = h("p", { class: "sr", role: "status" });
+  let hadSession = false; // the microphone has been on
   const lost = h("p", { class: "note split", hidden: true }, t("reconnecting"));
   const content = h("div");
   let refocus = ctx.el.contains(document.activeElement); // the first heading comes with show()
-  stage(ctx, lost, content, said);
+  stage(ctx, lost, content);
 
   const setClock = (elapsed) => { clockBase = performance.now() - elapsed * 1000; };
   const elapsed = () => (rec.state === "recording" ? (performance.now() - clockBase) / 1000 : rec.elapsed);
 
   function apply(next) {
-    rec = { ...next, lines: [...next.lines], notes: [...next.notes], steps: [...next.steps] };
+    rec = { ...next, lines: [...next.lines], notes: [...next.notes] };
     setClock(rec.elapsed);
     lastNote = -1;
     show();
@@ -302,13 +367,17 @@ function followRecording(page, first) {
   function show() {
     if (over) return;
     shell.heard(rec);
-    const name = { loading: "live", recording: "live", finishing: "steps", processing: "steps" }[rec.state];
-    if (name) {
-      if (view?.name !== name) {
+    if (rec.state === "loading") hadSession = false; // maybe the next one
+    hadSession ||= !!rec.session_id;
+    const views = { loading: waitView, recording: liveView, finishing: endView };
+    if (Object.hasOwn(views, rec.state)) {
+      // Another recording may have begun while this tab was hidden: then everything is drawn anew.
+      const key = JSON.stringify([rec.state, rec.session_id, rec.title, rec.tags, rec.sensitive, rec.use_llm]);
+      if (view?.key !== key) {
         const had = refocus || content.contains(document.activeElement);
         refocus = false;
         view?.leave?.();
-        view = name === "live" ? liveView() : stepsView();
+        view = { key, ...views[rec.state]() };
         fill(content, view.el);
         view.update("all");
         if (had) focusHeading(content);
@@ -319,15 +388,15 @@ function followRecording(page, first) {
     end();
     if (rec.state === "failed") showFailed(page, rec);
     else if (rec.state === "done" && rec.session_id) {
-      shell.toast(t("recording_done"));
+      shell.toast(t("recording_saved"));
       ctx.go(sessionHash(rec.session_id));
-    } else showForm(page, t(rec.state === "done" ? "recording_empty" : "recording_gone"));
+    } else showForm(page, t(rec.state !== "done" ? "recording_gone" : hadSession ? "recording_empty" : "recording_cancelled"));
   }
 
   function end() {
     over = true;
     page.following = false;
-    source?.close();
+    disconnect();
     clearTimeout(lostTimer);
   }
 
@@ -335,10 +404,15 @@ function followRecording(page, first) {
   ctx.listen(document, "visibilitychange", () => {
     if (over) return;
     if (document.hidden) {
-      source?.close();
+      disconnect();
       connected();
     } else connect();
   });
+
+  function disconnect() {
+    source?.close();
+    shell.setStreaming(false);
+  }
 
   function connected() {
     clearTimeout(lostTimer);
@@ -349,9 +423,12 @@ function followRecording(page, first) {
 
   function connect() {
     if (over || ctx.left || document.hidden) return;
-    source?.close();
+    disconnect();
     source = new EventSource(`${RECORDING}/events`);
-    source.onopen = connected;
+    source.onopen = () => {
+      connected();
+      shell.setStreaming(true);
+    };
     const on = (name, fn) => source.addEventListener(name, (e) => {
       if (over) return;
       fn(JSON.parse(e.data), Number(e.lastEventId));
@@ -379,11 +456,9 @@ function followRecording(page, first) {
       view?.update("note", note);
     });
     on("level", (data) => view?.update("level", data));
-    on("step", (step) => {
-      const old = rec.steps.find(({ name }) => name === step.name);
-      if (old) Object.assign(old, step);
-      else rec.steps.push(step);
-      view?.update("step", step);
+    on("download", (progress) => {
+      rec.download = progress;
+      view?.update("download");
     });
     on("problem", (data) => {
       rec.error = data;
@@ -391,6 +466,7 @@ function followRecording(page, first) {
     });
     source.onerror = () => {
       if (over) return;
+      shell.setStreaming(false);
       lostTimer ||= setTimeout(() => { lost.hidden = false; }, 1500);
       // The browser reconnects by itself unless the server answered with an error.
       if (source.readyState === EventSource.CLOSED) ctx.timeout(reopen, Math.min(5000, 500 * 2 ** tries++));
@@ -411,12 +487,74 @@ function followRecording(page, first) {
   apply(first);
   connect();
 
+  /** Stop, also while the model loads. `button` tells that it is on its way. */
+  async function stopRecording(button, problem, waiting) {
+    if (button.getAttribute("aria-disabled")) return;
+    const text = button.textContent;
+    // Not `disabled`, which would take the keyboard focus away.
+    button.setAttribute("aria-disabled", "true");
+    button.textContent = waiting;
+    problem.hidden = true;
+    try {
+      // A note that is still being written is saved, as Ctrl+C does in the terminal.
+      const next = await notes.sendAll(() => post(`${RECORDING}/stop`));
+      if (!over && shell.LIVE.includes(rec.state)) apply(next);
+    } catch (error) {
+      if (error.code === "not_recording" && !over) {
+        const now = await shell.fetchRecording({ signal: ctx.signal }).catch(() => null);
+        if (now && !over) apply(now);
+      } else {
+        problem.textContent = `${t("stop_failed")} ${error.message}`;
+        problem.hidden = false;
+      }
+    } finally {
+      button.removeAttribute("aria-disabled");
+      button.textContent = text;
+    }
+  }
+
+  /** Before the microphone is on. It must not look like a recording. */
+  function waitView() {
+    const text = h("p", { role: "status" });
+    const place = h("div");
+    const problem = h("p", { class: "warn", role: "alert", hidden: true });
+    const cancel = h("button", { id: "cancel", type: "button", onclick: () => stopRecording(cancel, problem, t("cancelling")) }, t("cancel"));
+    let bar = null;
+    const update = () => {
+      const key = t(rec.download ? "downloading" : "loading_model");
+      if (text.textContent !== key) text.textContent = key;
+      if (!!bar !== !!rec.download) {
+        bar = rec.download ? downloadBar() : null;
+        fill(place, bar?.el);
+      }
+      bar?.update(rec.download);
+    };
+    return {
+      update,
+      el: h("div", { id: "waiting", class: "stack" }, h("h1", null, t("wait_title")), rec.title && h("p", null, rec.title),
+        text, place, problem, h("div", null, cancel)),
+    };
+  }
+
+  /** The microphone is off, and the last words are on their way; or the start is being cancelled. */
+  function endView() {
+    const problem = h("p", { class: "note warn", role: "alert", hidden: true });
+    return {
+      update() {
+        problem.hidden = !rec.error;
+        if (rec.error) problem.textContent = errorText(rec.error);
+      },
+      el: rec.session_id
+        ? h("div", { class: "stack" }, h("h1", null, t("finishing_title")), h("p", { role: "status" }, t("finishing_text")), problem)
+        : h("div", { class: "stack" }, h("h1", null, t("cancelling")), problem),
+    };
+  }
+
   function liveView() {
-    let busy = false;
     let drawn = false;
     const clockEl = h("div", { id: "clock", role: "timer" });
-    const loading = h("p", { role: "status" });
-    const stop = h("button", { id: "stop", type: "button", onclick: stopRecording }, t("stop"));
+    const stop = h("button", { id: "stop", type: "button", onclick: () => stopRecording(stop, problem, t("stopping")) }, t(rec.use_llm ? "stop" : "stop_plain"));
+    const missing = h("p", { class: "note split", role: "status", hidden: true });
     const bars = Array.from({ length: BARS }, () => h("i"));
     const problem = h("p", { class: "note split warn", role: "alert", hidden: true });
     const lines = h("div");
@@ -458,34 +596,13 @@ function followRecording(page, first) {
       bars[BARS - 1].className = speaking ? "on" : "";
     }
 
-    async function stopRecording() {
-      if (busy) return;
-      busy = true;
-      // Not `disabled`, which would take the keyboard focus away.
-      stop.setAttribute("aria-disabled", "true");
-      stop.textContent = t("stopping");
-      problem.hidden = true;
-      try {
-        // A note that is still being written is saved, as Ctrl+C does in the terminal.
-        const next = await notes.sendAll(() => post(`${RECORDING}/stop`));
-        if (!over && shell.LIVE.includes(rec.state)) apply(next);
-      } catch (error) {
-        if (error.code === "not_recording" && !over) {
-          const now = await shell.fetchRecording({ signal: ctx.signal }).catch(() => null);
-          if (now && !over) apply(now);
-        } else {
-          problem.textContent = `${t("stop_failed")} ${error.message}`;
-          problem.hidden = false;
-        }
-      } finally {
-        busy = false;
-        stop.removeAttribute("aria-disabled");
-        stop.textContent = t("stop");
-      }
+    function sendNote(e) {
+      e.preventDefault();
+      notes.send();
     }
 
     const tick = () => { clockEl.textContent = clock(elapsed()); };
-    const stopTick = ctx.interval(() => (over || view?.name !== "live" ? stopTick() : tick()), 250);
+    const stopTick = ctx.interval(() => (over || view?.el !== el ? stopTick() : tick()), 250);
 
     const update = {
       all() {
@@ -502,7 +619,9 @@ function followRecording(page, first) {
         drawn = true;
       },
       state() {
-        loading.textContent = rec.state === "loading" ? t("loading_model") : "";
+        missing.hidden = !rec.missing;
+        if (rec.missing) missing.textContent = `${plural("missing", rec.missing)} ${t("missing_retry")}`;
+        update.problem(); // a microphone that came back
         tick();
       },
       partial: () => keepBottom(() => { partial.textContent = rec.partial ? `${rec.partial}…` : t("listening"); }),
@@ -511,59 +630,51 @@ function followRecording(page, first) {
       level,
       problem() {
         problem.hidden = !rec.error;
-        if (rec.error) problem.textContent = errorText(rec.error);
+        // The server goes on trying to open the microphone while the recording lasts.
+        if (rec.error) problem.textContent = rec.error.code === "mic" ? t("mic_retrying") : errorText(rec.error);
       },
     };
 
-    return {
-      name: "live",
-      leave,
-      update: (what, data) => update[what]?.(data),
-      el: h("div", null,
+    const el = h("div", null,
         h("div", { id: "stage" },
           h("div", { class: "head" }, h("div", { class: "stack tight" }, h("h1", null, rec.title || t("untitled")),
-            (rec.tags.length > 0 || rec.sensitive) && h("p", { class: "row" }, rec.sensitive && [icon("lock"), t("sensitive_mark")], rec.tags.join(", ")),
-            clockEl, loading), stop),
+            (rec.tags.length > 0 || rec.sensitive) && h("p", { class: "row" }, rec.sensitive && h("span", { class: "row" }, icon("lock"), t("sensitive_mark")),
+              rec.tags.length > 0 && h("span", null, rec.tags.join(", "))),
+            clockEl), stop),
           h("div", { id: "bars", "aria-hidden": "true" }, bars)),
-        problem,
-        h("div", { class: "cols" },
-          h("section", { class: "stack tight" }, h("h2", null, t("live_text")), live),
+        problem, missing,
+        h("div", { class: "cols notes-first" },
           h("section", { class: "stack" }, h("h2", null, t("own_notes")),
-            h("form", { id: "noteform", class: "stack tight", onsubmit: (e) => { e.preventDefault(); notes.send(); } }, h("label", null, t("new_note"), note), noteProblem,
+            h("form", { id: "noteform", class: "stack tight", onsubmit: sendNote }, h("label", null, t("new_note"), note), noteProblem,
               h("div", null, h("button", null, t("save_note")))),
-            noteList))),
-    };
-  }
-
-  function stepsView() {
-    const list = h("ul", { class: "steps" });
-    const MARK = { done: "✓", running: "●", failed: "✕" };
-    const row = ({ name, status, chars }) => h("li", { class: status }, h("span", { "aria-hidden": "true" }, MARK[status] ?? "○"),
-      h("span", null, t(`step_${name}`), h("span", { class: "sr" }, `, ${t(`status_${status}`)}`),
-        status === "running" && chars > 0 && h("small", null, ` ${t("chars", { n: number(chars) })}`),
-        ["failed", "cancelled", "skipped"].includes(status) && h("small", { "aria-hidden": "true" }, ` ${t(`status_${status}`)}`)));
-    const redraw = () => fill(list, row({ name: "last_words", status: rec.state === "finishing" ? "running" : "done" }), rec.steps.map(row));
-    return {
-      name: "steps",
-      update(what, step) {
-        if (what === "level" || what === "partial") return;
-        redraw();
-        // Say when a step begins or fails, not every batch of characters.
-        const text = what === "step" ? `${t(`step_${step.name}`)}, ${t(`status_${step.status}`)}` : "";
-        if (text && said.textContent !== text) said.textContent = text;
-      },
-      el: h("div", null, h("h1", null, t("processing_title")), list, h("p", { class: "dim" }, t("raw_saved"))),
-    };
+            noteList),
+          h("section", { class: "stack tight" }, h("h2", null, t("live_text")), live)));
+    return { leave, el, update: (what, data) => update[what]?.(data) };
   }
 }
 
 // ---------------------------------------------------------------- failed
 
+/** After a problem with the disk, the text in the page may be all there is. */
+function unsavedText(rec) {
+  if (rec.error?.code !== "disk" || !(rec.lines.length || rec.notes.length)) return null;
+  const text = h("textarea", { id: "unsaved", readonly: true, rows: 10 });
+  const stamp = ({ at }) => (at === null ? "" : `[${clock(at)}] `);
+  text.value = [...rec.lines.map((line) => [line.at, stamp(line) + line.text]),
+    ...rec.notes.map((note) => [note.at, `${stamp(note)}${t("note_mark")}: ${note.text}`])]
+    .sort(([a], [b]) => (a ?? 0) - (b ?? 0)).map(([, row]) => row).join("\n");
+  return h("label", null, t("unsaved_text"), text);
+}
+
 function showFailed(page, rec) {
   const { ctx } = page;
-  stage(ctx, h("div", { class: "stack" }, h("h1", null, t("recording_failed")),
+  const heard = rec.session_id || rec.lines.length > 0 || rec.notes.length > 0;
+  const saved = !heard ? null : rec.error?.code === "disk" ? "recording_failed_disk" : rec.session_id ? "recording_failed_text" : "recording_failed_empty";
+  stage(ctx, h("div", { class: "stack" }, h("h1", null, t(heard ? "recording_failed" : "recording_not_started")),
     h("p", { class: "note warn", role: "alert" }, errorText(rec.error)),
-    h("p", null, t(rec.session_id ? "recording_failed_text" : "recording_failed_empty")),
+    saved && h("p", null, t(saved)),
+    rec.missing > 0 && h("p", null, plural("missing", rec.missing)),
+    unsavedText(rec),
     h("div", { class: "row" },
       rec.session_id && h("a", { class: "btn pri", href: sessionHash(rec.session_id) }, t("open_saved")),
       h("button", { type: "button", id: "again", onclick: () => {

@@ -17,7 +17,7 @@ from mic2md import cli, index, llm, models
 from mic2md.server import app as server
 from mic2md.server import markdown, sessions
 from mic2md.server.auth import Auth
-from mic2md.server.schemas import ErrorDetail
+from mic2md.server.recordings import RecordingDeps
 from mic2md.writer import SessionType, raw_path, session_path, write_final
 
 KEY = "0123456789abcdef" * 4
@@ -67,7 +67,8 @@ def auth():
 
 def _client(out, auth, static, headers=None, **deps):
     deps.setdefault("check_llm", lambda *a, **k: None)
-    deps.setdefault("list_devices", lambda: [(0, "Built-in", True)])
+    devices = lambda refresh=False: [(0, "Built-in", True)]  # noqa: E731
+    deps.setdefault("recording", RecordingDeps(list_devices=devices))
     app = server.create_app(out, port=PORT, deps=server.Deps(auth=auth, static_dir=static, **deps))
 
     # Stands in for the writing calls that come later.
@@ -104,12 +105,40 @@ def _code(response):
 @pytest.mark.parametrize(
     "path",
     ["/api/status", "/api/sessions", "/api/sessions/x", "/api/tags", "/api/openapi.json"]
+    + ["/api/devices", "/api/calendar/current", "/api/settings", "/api/jobs/x"]
+    + ["/api/recordings/current", "/api/recordings/current/events"]
     + ["/api", "/api/", "/api/unknown", "/api/../api/sessions", "/%61pi/sessions"],
 )
 def test_api_needs_a_key(anonymous, path):
     r = anonymous.get(path)
     assert _code(r) == (401, "unauthorized")
     assert r.headers["www-authenticate"] == "Bearer"
+
+
+def test_every_call_in_the_api_needs_a_key(anonymous, client, auth):
+    """Also the ones that are added later."""
+    paths = client.get("/api/openapi.json").json()["paths"]
+    calls = [(method, path) for path, methods in paths.items() for method in methods]
+    assert {("post", "/api/recordings"), ("post", "/api/import"), ("get", "/api/search")} < {*calls}
+    assert len(calls) >= 25
+    for method, path in calls:
+        path = path.replace("{", "").replace("}", "")
+        assert _code(anonymous.request(method, path)) == (401, "unauthorized"), path
+        if method != "get":  # with the cookie alone, as another page could
+            anonymous.cookies.set("mic2md_session", auth.cookie)
+            assert _code(anonymous.request(method, path)) == (403, "forbidden"), path
+            anonymous.cookies.clear()
+
+
+def test_every_call_that_writes_has_a_size_limit(client):
+    paths = client.get("/api/openapi.json").json()["paths"]
+    calls = [(m, path) for path, methods in paths.items() for m in methods if m != "get"]
+    assert len(calls) >= 10
+    for method, path in calls:
+        size = (2 if path == "/api/import" else 1) * 1024 * 1024
+        path = path.replace("{", "").replace("}", "")
+        r = client.request(method, path, content=b" " * (size + 1))
+        assert _code(r) == (413, "too_large"), path
 
 
 @pytest.mark.parametrize(
@@ -349,6 +378,7 @@ def test_status(client, out):
         "llm_message": "",
         "recording": False,
         "problems": [],
+        "unsaved": [],
     }
 
 
@@ -357,19 +387,20 @@ def test_status_reports_a_failed_check_and_remembers_it(out, auth, static):
 
     def check(url, model, timeout, backend):
         calls.append((model, timeout, backend))
-        raise llm.LLMError("not here")
+        raise llm.LLMError("Ollama model `x` is not installed. Run ollama pull x")
 
     client = _client(out, auth, static, BEARER, backend="claude", model="opus", check_llm=check)
     for _ in range(3):
         body = client.get("/api/status").json()
-        assert body["cloud"] and not body["llm_ok"] and body["llm_message"] == "not here"
+        assert body["cloud"] and not body["llm_ok"] and "not installed" in body["llm_message"]
+        assert body["llm_code"] == "llm_model_missing"
     assert calls == [("opus", 1.0, "claude")]
 
 
 def test_llm_status_does_not_wait_for_a_slow_check():
     release, calls = threading.Event(), []
 
-    def check():
+    def check(subject):
         calls.append(1)
         release.wait(10)
 
@@ -381,11 +412,11 @@ def test_llm_status_does_not_wait_for_a_slow_check():
     for _ in range(100):
         if status.get()[0]:
             break
-    assert status.get() == (True, ErrorDetail(code="", message="")) and len(calls) == 1
+    assert status.get()[0] and len(calls) == 1
 
 
 def test_llm_status_survives_an_unexpected_error():
-    def check():
+    def check(subject):
         raise ValueError("odd")
 
     ok, problem = server.LlmStatus(check).get()
@@ -880,7 +911,9 @@ def test_cli_opens_the_browser_and_takes_llm_options(out, tmp_path, monkeypatch)
         server, "create_app", lambda *a, **k: seen.append(k["deps"]) or create(*a, **k)
     )
     monkeypatch.setattr(server, "make_server", lambda app: Fake())
-    result = CliRunner().invoke(cli.app, ["-b", "claude", "web", "-o", str(out), "-p", "0"])
+    before = ["-b", "claude", "-m", "base.en", "--silence-ms", "500"]
+    args = [*before, "web", "-o", str(out), "-p", "0", "--no-keep-raw"]
+    result = CliRunner().invoke(cli.app, args)
     assert result.exit_code == 0, result.output
     assert re.fullmatch(r"http://127\.0\.0\.1:\d+/login\?code=\S{43,}", opened[0])
     code = opened[0].split("=")[1]
@@ -888,6 +921,8 @@ def test_cli_opens_the_browser_and_takes_llm_options(out, tmp_path, monkeypatch)
     assert seen[0].auth.redeem(code)
     cfg = seen[0].llm_config()
     assert (cfg.backend, cfg.model) == ("claude", "sonnet")
+    config = seen[0].recording_config("en")
+    assert (config.model_size, config.silence_ms, config.keep_raw) == ("base.en", 500, False)
 
 
 def _raw_request(port, head):

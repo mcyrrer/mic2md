@@ -31,7 +31,7 @@ const notFound = {
   name: "unknown",
   view: {
     mount(ctx) {
-      document.title = "mic2md";
+      shell.pageTitle("");
       fill(ctx.el, message(t("not_found_title"), h("a", { href: "#oversikt" }, t("to_overview"))));
     },
   },
@@ -58,7 +58,7 @@ const router = new Router(main, ROUTES, {
 hooks.unauthorized = () => {
   router.leave();
   shell.pause();
-  document.title = "mic2md";
+  shell.pageTitle("");
   fill(main, message(t("auth_title"), h("p", null, t("auth_text")),
     h("div", null, h("button", { type: "button", class: "pri", onclick: () => router.again() }, t("retry")))));
   focusHeading(main);

@@ -13,7 +13,7 @@ without their knowledge, and (4) a web page or another local user reaching `mic2
 
 ## The local web server
 
-`mic2md web` (`src/mic2md/server/`) can read every session, so each request is checked before
+`mic2md web` (`src/mic2md/server/`) can read every session and turn on the microphone, so each request is checked before
 anything else sees it (`auth.AccessMiddleware`):
 
 - **Address**: the socket is bound to `127.0.0.1`. Other computers can't connect.
@@ -35,6 +35,22 @@ anything else sees it (`auth.AccessMiddleware`):
 - **Content**: Markdown is rendered with HTML and images off, and only `http`, `https`, `mailto` and
   `#fragment` links. The content security policy allows only the server's own files and no inline
   script or style.
+- **Recording**: only through a call with the key or the cookie, like everything else. It goes on when
+  the browser is closed, so look at the terminal or the page to know that it has stopped. The terminal
+  says when the microphone goes on and off, and every page has a dot first in its title meanwhile.
+- **Cloud**: the server decides, not the page (`server/cloud.py`). A request says what the user was
+  shown, and is refused if that is no longer true; a sensitive session also needs `allow_cloud`. It
+  is checked again just before each step, and each part of a long text, is sent: if the backend, model or address is another one
+  than the user accepted, or Ollama doesn't say where the model runs, nothing is sent. `allow_cloud`
+  doesn't cover a cloud that shows up after a start when the text was to stay here. What remains is the
+  moment between the check and the call: an Ollama that starts to pass the model on just then isn't
+  noticed until the next step.
+- **Stopping**: Ctrl+C, SIGTERM and closing the terminal window save the recording first, also when
+  pressed again, and end `claude` or `copilot` with the server.
+- **Error texts** are the server's own, or cut to what can't hold a path, a password from a URL or
+  output of a model (`errors.public_text`). Details of a failed `claude` or `copilot` are only shown by
+  the commands in the terminal. If the disk was full when the server stops, the lines that are not in
+  the file are printed, but only to a terminal; otherwise only how many they are.
 - **Size**: a request body is counted while it arrives and refused above 1 MB (2 MB for an import), after
   the key has been checked and before anything reads it.
 - **Exports** (`GET …/export`) go through the same checks as all of `/api`. The page to print has a policy
@@ -66,8 +82,9 @@ Limits:
   watches the process list could try to use it first. Then your own sign-in fails.
 - Browsers share cookies between ports on the same host name. If you open another web server on
   `127.0.0.1` in the browser where you are signed in, that server receives the cookie. None of the
-  checks above stop it: it isn't a page in a browser, and can call the API itself and read your
-  sessions until `mic2md web` stops. Only run local servers that you trust at the same time.
+  checks above stop it: it isn't a page in a browser, and can call the API itself until
+  `mic2md web` stops: read your sessions, start the microphone and read along, and run LLM steps, which with
+  a cloud backend sends text there. Only run local servers that you trust at the same time.
 - Another program can use up the connections: ones that send nothing are never closed. The server
   raises its limit to 4096 open files, then lets new connections wait, and works again when others
   close. The log gets one line a minute.

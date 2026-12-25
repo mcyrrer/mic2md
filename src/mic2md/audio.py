@@ -239,10 +239,17 @@ class MicStream:
             return False
 
 
-def list_input_devices() -> list[tuple[int, str, bool]]:
-    """Return (index, name, is_default) for every device with input channels."""
+def list_input_devices(refresh: bool = False) -> list[tuple[int, str, bool]]:
+    """Return (index, name, is_default) for every device with input channels.
+
+    PortAudio looks for devices only when it starts. ``refresh`` starts it again, so that a program
+    that runs for long finds a new headset, and the new default. It breaks open streams, so never do
+    that while something records in this process."""
     import sounddevice as sd
 
+    if refresh:
+        sd._terminate()
+        sd._initialize()
     default_in = sd.default.device[0]
     return [
         (i, d["name"], i == default_in)

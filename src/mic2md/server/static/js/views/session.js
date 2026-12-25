@@ -1,10 +1,10 @@
 import { get, sessionPath } from "../api.js";
 import { fill, h, icon, keepFocus, serverHtml } from "../dom.js";
 import { clock, day, duration, failedText, marked, time } from "../format.js";
-import { t } from "../i18n.js";
-import { followJob, jobMessage, retrySession } from "../process.js";
+import { plural, t } from "../i18n.js";
+import { followJob, isBusy, jobMessage, jobProgress, retrySession, stepsFor } from "../process.js";
 import { overviewHash, sessionHash } from "../router.js";
-import { toast } from "../shell.js";
+import { currentRecording, pageTitle, recordingNotice, refreshJobs, toast } from "../shell.js";
 
 const TABS = [
   ["sammanfattning", "tab_summary"], ["putsad", "tab_polished"], ["original", "tab_original"], ["anteckningar", "tab_notes"],
@@ -14,26 +14,32 @@ export default {
   key: ({ id }) => id,
 
   async mount(ctx, params) {
-    document.title = "mic2md";
+    pageTitle("");
     fill(ctx.el, h("p", { class: "dim", role: "status" }, t("loading")));
     let session = await get(sessionPath(params.id), { signal: ctx.signal });
     let { tab, at } = params;
-    let retry = null; // {busy, message}
+    let retry = ""; // why the last try gave nothing, if the session can't tell
     let gone = null; // id of a job that has stopped, whatever the session says
+    let following = false;
+    const progress = jobProgress();
+    const live = () => currentRecording()?.session_id === session.id;
 
     const head = h("div");
     const notice = h("div");
+    const edited = h("p", { id: "edited", class: "note split warn", role: "status", hidden: true });
     const tabs = h("div", { class: "tabs", role: "tablist", "aria-label": t("session_tabs") });
     const panel = h("div", { class: "panel", role: "tabpanel", id: "panel", tabindex: "0" });
-    fill(ctx.el, head, notice, tabs, panel);
+    fill(ctx.el, head, edited, notice, tabs, panel);
 
-    const shown = () => tab ?? (session.has_summary ? "sammanfattning" : session.polished ? "putsad" : "original");
+    // Decisions and actions are in that tab, too.
+    const inSummary = (s) => s.has_summary || s.actions.length > 0 || s.decisions.length > 0;
+    const shown = () => tab ?? (inSummary(session) ? "sammanfattning" : session.polished ? "putsad" : "original");
 
     function draw() {
       const s = session;
       const title = s.title || t(s.sensitive ? "private_title" : "untitled");
       // The browser's tab and history count as lists: no sensitive title there.
-      document.title = `${s.sensitive ? t("private_title") : title} – mic2md`;
+      pageTitle(s.sensitive ? t("private_title") : title);
       const about = [`${day(s.started)} ${time(s.started)}`, s.duration !== null && duration(s.duration),
         s.type === "thoughts" && t("type_thoughts").toLowerCase()].filter(Boolean).join(", ");
       keepFocus(() => {
@@ -50,12 +56,39 @@ export default {
     }
 
     function drawNotice() {
-      const busy = retry?.busy || session.job?.status === "running";
+      edited.textContent = recordingNotice(session.id);
+      edited.hidden = !edited.textContent;
+      if (live()) {
+        const state = currentRecording().state;
+        fill(notice, h("div", { class: "note split" }, h("p", { role: "status" }, t(state === "finishing" ? "session_finishing" : "session_live")),
+          h("a", { class: "btn", href: "#spela-in" }, t("to_recording"))));
+        return;
+      }
+      if (isBusy(session.job)) {
+        progress.update(session.job);
+        if (notice.firstChild !== progress.el) fill(notice, progress.el);
+        return;
+      }
       const failed = session.failed_steps.length > 0;
-      fill(notice, (failed || busy || retry?.message) && h("div", { class: "note split" },
-        h("div", null, failed && h("p", { class: "warn" }, failedText(session.failed_steps)),
-          h("p", { role: "status" }, busy ? t("process_running") : retry?.message)),
-        failed && !busy && h("button", { type: "button", id: "retry", class: "pri", onclick: again }, t("retry"))));
+      const why = failed && session.job ? jobMessage(session.job) : "";
+      const cancelled = session.job?.status === "cancelled";
+      const fresh = !failed && !session.job && stepsFor(session).length > 0; // nobody has tried yet
+      const missing = session.missing > 0 && plural("missing", session.missing);
+      const message = retry || why;
+      const waiting = unsaved();
+      fill(notice, waiting, !waiting && (failed || message || missing || fresh) && h("div", { class: "note split" },
+        h("div", null, missing && h("p", null, missing), failed && !cancelled && h("p", { class: "warn" }, failedText(session.failed_steps)),
+          fresh && !message && h("p", null, t("not_processed")),
+          h("p", { role: "status" }, message)),
+        (failed || fresh) && h("button", { type: "button", id: "retry", class: "pri", onclick: again }, t(cancelled || fresh ? "process_again" : "retry"))));
+    }
+
+    /** Lines that are only in the server's memory, since the disk was full. */
+    function unsaved() {
+      if (!session.unsaved?.length) return null;
+      const text = h("textarea", { id: "unsaved", readonly: true, rows: Math.min(10, session.unsaved.length + 1), lang: session.language });
+      text.value = session.unsaved.map((line) => `${line.at === null ? "" : `[${clock(line.at)}] `}${line.text}`).join("\n");
+      return h("div", { class: "note stack", id: "unsaved-note" }, h("p", { class: "warn", role: "alert" }, t("unsaved_warning")), h("label", null, t("unsaved_text"), text));
     }
 
     function drawTabs() {
@@ -155,43 +188,69 @@ export default {
       return true;
     }
 
-    async function again() {
-      retry = { busy: true };
-      const had = document.activeElement?.id === "retry";
-      drawNotice();
-      const result = await retrySession(ctx, session);
-      if (ctx.left) return;
-      await finished(result);
-      if (had && document.activeElement === document.body) (document.getElementById("retry") ?? panel).focus({ preventScroll: true });
+    async function again({ currentTarget: button }) {
+      if (following) return;
+      following = true;
+      retry = "";
+      button.setAttribute("aria-disabled", "true"); // not `disabled`, which loses the focus
+      button.textContent = t("starting");
+      const result = await retrySession(ctx, session, working);
+      if (!ctx.left) await finished(result);
+    }
+
+    /** Show how far a job has come, and what each step has given. */
+    function working(job) {
+      const count = ({ steps = [] } = {}) => steps.filter(({ status }) => status === "done").length;
+      const more = session.job?.id === job.id && count(job) > count(session.job);
+      session.job = job;
+      if (isBusy(job)) keepBox(drawNotice);
+      if (more && isBusy(job)) reload();
+    }
+
+    /** Redraw the box, and keep the keyboard focus in it if it was there. */
+    function keepBox(redraw) {
+      const had = notice.contains(document.activeElement);
+      redraw();
+      if (had && !notice.contains(document.activeElement)) (notice.querySelector("button") ?? panel).focus({ preventScroll: true });
     }
 
     /** Say how the steps went and show what they changed. */
     async function finished(result) {
-      retry = { busy: false, message: result?.status === "done" ? "" : (result?.message ?? "") };
+      following = false;
+      refreshJobs(); // for the menu
+      retry = ["refused", "unknown", "lost"].includes(result?.status) ? result.message : "";
       if (result?.status === "done") toast(result.message);
       session.job = null;
       gone = result?.id ?? gone;
-      if (!result || result.status === "refused") drawNotice();
+      if (!result || result.status === "refused") keepBox(drawNotice);
       else await reload();
+      follow(); // one that has begun since
     }
 
     async function reload() {
+      let next;
       try {
-        session = await get(sessionPath(session.id), { signal: ctx.signal });
-        if (session.job?.id === gone) session.job = null;
-        draw();
+        next = await get(sessionPath(session.id), { signal: ctx.signal });
       } catch (error) {
-        if (!ctx.left) toast(error.message);
+        if (!ctx.left && error.status !== 0) toast(error.message);
+        return;
       }
+      if (next.job?.id === gone && isBusy(next.job)) next.job = null;
+      const same = next.revision !== undefined && next.revision === session.revision;
+      // A step may have gone further while this answer was on its way.
+      if (following && session.job?.id === next.job?.id) next.job = session.job;
+      session = next;
+      keepBox(same ? drawNotice : draw);
     }
 
-    /** A job started elsewhere: wait for it and show the result. */
+    /** A job started elsewhere, such as after the recording: wait for it and show the result. */
     async function follow() {
-      if (session.job?.status !== "running") return;
+      if (following || !isBusy(session.job)) return;
+      following = true;
       const { id } = session.job;
       let last;
       try {
-        last = await followJob(ctx, session.job);
+        last = await followJob(ctx, session.job, working);
       } catch (error) {
         last = { status: "unknown", message: error.message };
       }
@@ -199,6 +258,16 @@ export default {
       await finished({ id, status: last.status, message: last.message ?? jobMessage(last) });
     }
 
+    // The text grows while it is being recorded, and is complete when that has ended.
+    let wasLive = live();
+    const catchUp = () => reload().then(follow);
+    ctx.listen(window, "mic2md:state", () => {
+      if (live() || wasLive) catchUp();
+      else keepBox(drawNotice);
+      wasLive = live();
+    });
+    ctx.listen(window, "mic2md:jobs", () => following || catchUp());
+    ctx.interval(() => (live() || session.unsaved?.length) && !document.hidden && catchUp(), 3000);
     ctx.listen(window, "mic2md:session", (e) => e.detail === session.id && reload());
     draw();
     follow();

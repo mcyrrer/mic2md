@@ -105,11 +105,16 @@ stdin and read stderr.
 
 - **`server/`** — `mic2md web`: a FastAPI app on `127.0.0.1` with a JSON API for the sessions and the
   static web UI. `auth.py` checks every request in one middleware, `sessions.py` reads the files (the
-  list is cached per file by time and size), `markdown.py` makes harmless HTML. Holds no state of its
-  own that matters: Markdown files stay the source of truth. Imported only by that command.
+  list is cached per file by time and size), `markdown.py` makes harmless HTML. `recordings.py` owns the
+  one recording: the engine's events go through `feed.py` to any number of browsers, and `jobs.py` runs
+  the LLM steps from a queue, one job at a time, after `cloud.py` has checked where the text goes.
+  `downloads.py` fetches speech recognition models. A recording ends when its file is complete; its LLM
+  steps are then an ordinary job, so the next meeting can start at once. State is only kept in
+  memory: Markdown files stay the source of truth. Imported only by that command.
 - **`search.py`** — Full-text search in the sessions (SQLite FTS5). The database is a cache outside
-  the output folder, compared with the files before every search. A thread builds it in small batches from when
-  the server starts; searches answer from what is there.
+  the output folder, compared with the files before every search, so a new recording or a finished step
+  is found at once. A thread builds it in small batches from when the server starts; searches answer
+  from what is there.
 - **`settings.py`** — The user's config folder and the API key in it, and where the search index is.
 - **`preferences.py`** — `settings.json`: every setting with its default and check, a reading that never
   fails, and one way to change it. The CLI gets it as Click's `default_map`, the server reads it at every use.
@@ -151,7 +156,8 @@ stdin and read stderr.
    free session-name slot; the original file is never modified or deleted.
 7. **Models** (`mic2md models`) — Lists the Whisper model registry and cache status;
    pure read, no recording/LLM involved.
-8. **Web** (`mic2md web` / `w`) — Serves the UI and the API until Ctrl+C. Reads only.
+8. **Web** (`mic2md web` / `w`) — Serves the UI and the API until Ctrl+C: reads
+   sessions, records, and runs LLM steps. Ctrl+C during a recording saves it first.
 
 ## Domain Rules & Invariants
 

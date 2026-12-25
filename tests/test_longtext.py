@@ -7,7 +7,7 @@ import re
 import httpx
 import pytest
 
-from mic2md import llm, longtext, pipeline
+from mic2md import actions, llm, longtext, pipeline
 from mic2md.longtext import estimate_tokens, join, split, tail
 from mic2md.writer import extract_summary, parse_document, raw_path, split_front_matter
 
@@ -259,6 +259,90 @@ def test_marked_sensitive_between_the_parts(tmp_path, server, session, monkeypat
     assert len(server.calls) == 1 and "sensitive" in result.errors["polish"]
 
 
+def test_consent_is_asked_before_every_call_but_the_first(tmp_path, server, session):
+    asked = []  # how many calls there were each time
+    run = lambda step: pipeline.process_session(  # noqa: E731
+        session, tmp_path, CFG, [step], before_send=lambda: asked.append(len(server.calls))
+    )
+    for step in ("polish", "summary", "actions"):
+        if step == "actions":
+            server.answer = lambda *a: '{"actions": [], "decisions": []}'
+        asked.clear()
+        server.calls.clear()
+        assert run(step).done == [step]
+        assert len(server.calls) > 2 and asked == list(range(len(server.calls)))
+
+
+@pytest.mark.parametrize("backend", ["ollama", "claude"])
+def test_consent_is_asked_again_when_it_starts_over(monkeypatch, backend):
+    done, asked = [], []
+
+    def chat(messages, *args, **options):
+        done.append(messages)
+        if len(done) == 1:
+            raise llm.TooLong
+        return "# T"
+
+    monkeypatch.setattr(llm, "chat", chat)
+    monkeypatch.setattr(llm, "model_context", lambda *a: 16384)
+    before = lambda: asked.append(len(done))  # noqa: E731
+    llm.polish(_lines(3), "sv", model="m", backend=backend, before_part=before)
+    assert len(done) == 2 and asked == [1]
+
+
+def test_ollama_is_told_not_to_cut(server):
+    llm.extract_tags(_lines(3), "sv", model="m")
+    body = server.calls[0][2]
+    assert body["truncate"] is False and body["shift"] is False
+
+
+@pytest.mark.parametrize("window", [2048, 4096])
+def test_short_texts_fit_in_a_small_window(monkeypatch, window):
+    server = Ollama(monkeypatch, context=window)
+    text = _lines(12)
+    llm.summarize(text, "sv", model="m")
+    llm.extract_tags(text, "sv", model="m")
+    server.answer = lambda *a: '{"actions": [], "decisions": []}'
+    actions.suggest(text, "sv", model="m")
+    assert len(server.calls) == 3
+    server.answer = server.default_answer
+    assert _words(llm.polish(_lines(60), "sv", model="m")) == _words(_lines(60))
+
+
+@pytest.mark.parametrize(
+    "last, cut",
+    [
+        ({"prompt_eval_count": 4000}, True),
+        ({"prompt_eval_count": 5100}, False),
+        ({}, False),
+        ({"prompt_eval_count": 0}, False),
+        ({"prompt_eval_count": None}, False),
+        ({"prompt_eval_count": 12}, False),  # only what wasn't in the cache
+        ({"prompt_eval_count": 1500, "prompt_eval_cached_count": 8000}, False),
+    ],
+)
+def test_far_fewer_tokens_read_than_sent(last, cut):
+    if not cut:
+        return llm._check_counts({"eval_count": 9, **last}, 16_384, 10_000)
+    with pytest.raises(llm.TooLong):
+        llm._check_counts({"eval_count": 9, **last}, 16_384, 10_000)
+
+
+def test_an_old_server_with_less_room_than_asked(monkeypatch):
+    """It doesn't say how much the model holds, and cuts off the start without a word."""
+    Ollama(monkeypatch, context=3000, old=True)
+    monkeypatch.setattr(llm, "model_context", lambda *a: None)
+    text = _lines(300)
+    assert _words(llm.polish(text, "sv", model="m")) == _words(text)
+
+
+@pytest.mark.parametrize("name", ["claude", "copilot"])
+def test_a_cli_that_says_the_text_is_too_long(name):
+    for detail in ("Prompt is too long", llm._TOO_LONG):
+        assert isinstance(llm._cli_error(name, 1, detail, "x"), llm.TooLong)
+    assert not isinstance(llm._cli_error(name, 1, "Not logged in", "x"), llm.TooLong)
+
+
 def test_a_cli_only_gets_parts_far_later(tmp_path, monkeypatch):
     calls = []
 
@@ -347,6 +431,35 @@ def test_join():
         f"{first}\n\nJa.\n\n```\n# kod\n```\n\nC.\n\n## Slut\n\nD."
     )
     assert longtext.last_heading(first) == "Budget"
+
+
+def test_join_only_removes_what_the_model_repeated():
+    said = "Ja, det är precis så som vi har tänkt hela tiden."
+    # Not from further back, and not something short.
+    first, second = f"# T\n\n{said}\n\nB.", f"{said}\n\nC."
+    assert join([first, second]) == f"{first}\n\n{second}"
+    assert join(["# T\n\nJa, precis.", "Ja, precis.\n\nC."]).count("Ja, precis.") == 2
+    # A run at the very end.
+    assert join([f"# T\n\n{said}\n\nB.", f"{said}\n\nB.\n\nC."]) == f"{first}\n\nC."
+    # Unless that is what was said in this part too.
+    first, second = f"# T\n\n{said}", f"{said}\n\nC."
+    raw = ["[00:00:01] ja det är precis så som vi har tänkt hela tiden", "[00:00:09] c"]
+    assert join([first, second], raw) == f"{first}\n\nC."
+    raw[1] = raw[0] + "\n\n" + raw[1]
+    assert join([first, second], raw) == f"{first}\n\n{second}"
+
+
+def test_the_same_sentence_over_and_over_is_all_kept(server):
+    line = "Detta är exakt samma mening som upprepas gång på gång av talaren."
+    server.answer = lambda *said: server.default_answer(*said).split("\n\n", 1)[1]  # no title
+    result = llm.polish("\n\n".join(f"[00:00:01] {line}" for _ in range(1000)), "sv", model="m")
+    assert result.count(line) == 1000 and len(server.calls) > 2
+
+
+def test_split_always_ends():
+    for text in ("# a\n" * 500, "# a\n\n" * 500 + "b", "#" * 3000, "\n" * 900, "# å" * 900):
+        for size in (1, 2, 5, 40):
+            assert "".join("".join(split(text, size)).split()) == "".join(text.split())
 
 
 def test_estimate_and_split_take_linear_time():

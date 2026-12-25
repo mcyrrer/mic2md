@@ -143,15 +143,21 @@ tests, and the API is documented in `docs/api.md` and
 
 ### 8. API: recording and live text (L)
 
-- [ ] `POST /api/recordings` with title, participants, type, language, mic, tags and sensitive.
+- [x] `POST /api/recordings` with title, participants, type, language, mic, tags and sensitive.
   A second start gives 409.
-- [ ] `GET /api/recordings/current`, `.../events` (SSE), `POST .../notes`, `POST .../stop`.
-- [ ] `GET /api/calendar/current` and `GET /api/devices` for the form.
-- [ ] After stop, the pipeline runs as a job whose state survives a page reload.
-- [ ] Stopping the server during a recording saves the text first.
+- [x] `GET /api/recordings/current`, `.../events` (SSE), `POST .../notes`, `POST .../stop`.
+- [x] `GET /api/calendar/current` and `GET /api/devices` for the form.
+- [x] After stop, the pipeline runs as a job whose state survives a page reload. Jobs wait in a queue, so
+  the next recording can start at once.
+- [x] The speech recognition model can be downloaded from the form, with progress and cancel.
+- [x] Stopping the server during a recording saves the text first.
 
 **Done when:** a script can start, follow, annotate and stop a recording, and a client that
 reconnects gets the lines it missed.
+
+*Still to do by hand: a recording on a Mac. Tried so far on Linux, with a fake mic, Whisper and Ollama:
+the microphone and calendar permissions, the list of microphones when one is plugged in, and whether live
+text keeps up with the server in the same process.*
 
 ### 9. UI: shell and overview (M)
 
@@ -222,6 +228,7 @@ Today they are free text in the summary. The status you set must live in the Mar
 
 ### 15. UI: actions view and timeline (M)
 
+- [x] Read-only lists beside the summary on the session page, also without a summary.
 - [ ] All open actions, owners to confirm, done and decisions, across sessions.
 - [ ] Open actions on the overview.
 - [ ] The timeline on the session page, with decisions, actions and notes as stations. Older
@@ -250,7 +257,7 @@ print view for PDF and copying to the clipboard remain.
   is done.)
 - [ ] Create a new API key. (The API is done.)
 - [ ] The settings page.
-- [ ] Recordings and jobs from the web (item 8) use `LiveSettings`, not values copied at the start.
+- [x] Recordings and jobs from the web (item 8) use `LiveSettings`, not values copied at the start.
 
 **Done when:** the CLI and the UI use the same settings.
 

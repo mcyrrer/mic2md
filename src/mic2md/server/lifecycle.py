@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import logging
-from collections.abc import AsyncGenerator, Awaitable, Callable
+import signal
+import threading
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 from typing import TypeVar
 
 import uvicorn
 
 T = TypeVar("T")
+Hook = Callable[[], Awaitable[None]]
 _END = object()
 # For the request that is being answered: set when the key or cookie it came with stops working.
 REVOKED: contextvars.ContextVar[asyncio.Event | None] = contextvars.ContextVar(
@@ -21,13 +25,15 @@ log = logging.getLogger("mic2md.server")
 
 class Lifecycle:
     """On the first Ctrl+C: ``stopping`` becomes true, the hooks run (streams are still open, so
-    clients can follow along), then the streams end. A second Ctrl+C doesn't wait for the hooks.
-    """
+    clients can follow along), then the streams end. A second Ctrl+C sets ``impatient`` and doesn't
+    wait for the hooks, except the essential ones."""
 
     def __init__(self) -> None:
         self.stopping = False
-        self._hooks: list[Callable[[], Awaitable[None]]] = []
+        self.impatient = False
         self._start_hooks: list[Callable[[], None]] = []
+        self._hooks: list[Hook] = []
+        self._essential: list[Hook] = []
         self._streams_end = asyncio.Event()
 
     def on_start(self, hook: Callable[[], None]) -> None:
@@ -41,13 +47,14 @@ class Lifecycle:
             except Exception:  # the server works without it
                 log.exception("Starting: a step failed")
 
-    def on_stop(self, hook: Callable[[], Awaitable[None]]) -> None:
-        """Run ``hook`` when the server stops, e.g. to save a recording. It runs in the event loop,
-        so slow work belongs in a thread."""
-        self._hooks.append(hook)
+    def on_stop(self, hook: Hook, *, essential: bool = False) -> None:
+        """Run ``hook`` when the server stops. It runs in the event loop, so slow work belongs in a
+        thread. ``essential``: the server never exits before it is done, e.g. saving a recording.
+        """
+        (self._essential if essential else self._hooks).append(hook)
 
-    async def _run_hooks(self) -> None:
-        for hook in self._hooks:
+    async def _run(self, hooks: list[Hook]) -> None:
+        for hook in hooks:
             try:
                 await hook()
             except Exception:  # the other hooks still have to run
@@ -55,12 +62,13 @@ class Lifecycle:
 
     async def stop(self, impatient: Callable[[], bool] = lambda: False) -> None:
         self.stopping = True
-        hooks = asyncio.ensure_future(self._run_hooks())
-        while not (await asyncio.wait({hooks}, timeout=0.1))[0]:
-            if impatient():
-                hooks.cancel()
-                await asyncio.wait({hooks})
-                break
+        others = asyncio.ensure_future(self._run(self._hooks))
+        running = {others, asyncio.ensure_future(self._run(self._essential))}
+        while running:
+            running = (await asyncio.wait(running, timeout=0.1))[1]
+            if impatient() and not self.impatient:
+                self.impatient = True
+                others.cancel()
         self._streams_end.set()
 
     async def stream(self, source: AsyncGenerator[T, None]) -> AsyncGenerator[T, None]:
@@ -104,6 +112,23 @@ class Server(uvicorn.Server):
     def __init__(self, config: uvicorn.Config, lifecycle: Lifecycle) -> None:
         super().__init__(config)
         self.lifecycle = lifecycle
+
+    @contextlib.contextmanager
+    def capture_signals(self) -> Iterator[None]:
+        """Closing the terminal window (SIGHUP) stops the server like Ctrl+C does."""
+        if (
+            threading.current_thread() is not threading.main_thread()
+            or signal.getsignal(signal.SIGHUP) is not signal.SIG_DFL  # e.g. nohup
+        ):
+            with super().capture_signals():
+                yield
+            return
+        signal.signal(signal.SIGHUP, self.handle_exit)
+        try:
+            with super().capture_signals():
+                yield
+        finally:
+            signal.signal(signal.SIGHUP, signal.SIG_DFL)
 
     def handle_exit(self, sig, frame) -> None:
         super().handle_exit(sig, frame)

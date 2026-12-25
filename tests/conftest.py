@@ -3,8 +3,9 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _own_config_dir(tmp_path_factory, monkeypatch):
-    """Locks and keys go to a folder of their own, never to the real ~/.config/mic2md."""
+    """Locks, keys and models go to a folder of their own, never to the real ones."""
     monkeypatch.setenv("MIC2MD_CONFIG_DIR", str(tmp_path_factory.mktemp("config")))
+    monkeypatch.setenv("MIC2MD_CACHE_DIR", str(tmp_path_factory.mktemp("cache")))
 
 
 def save_polished(writer, polished, model, ended, *, keep_original=True):

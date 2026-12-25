@@ -240,7 +240,10 @@ class LLMError(RuntimeError):
 class TooLong(LLMError):
     """The model can't hold the text (or the answer to it). It works with a shorter one."""
 
-    def __init__(self, reason: str = "The text is too long for the model.") -> None:
+    def __init__(
+        self, reason: str = "The text is too long for the model.", room: int | None = None
+    ) -> None:
+        self.room = room  # how many tokens it did read, if that shows how much it can
         super().__init__(reason)
 
 
@@ -609,6 +612,9 @@ _SUMMARY_ROOM = 3_000
 _TAGS_ROOM = 400
 _BEFORE_ROOM = 300
 _MIN_PART = 500
+# Small windows have less room for each of these.
+_MAX_ANSWER_SHARE = 4
+_MIN_PART_SHARE = 8
 
 
 def _has_room(url: str, model: str) -> bool:
@@ -658,13 +664,17 @@ class Calls:
         self._shrink = 1  # how much shorter than estimated the texts must be
         self._limit: int | None = None
         self._asked = False
+        self._sent = False
 
     def run(self, step: Callable[[], str | list[str] | dict]):
         """``step()``, again with shorter parts if the model had less room than estimated."""
         while True:
             try:
                 return step()
-            except TooLong:
+            except TooLong as e:
+                if e.room and e.room < self.window:
+                    self._limit, self._asked = e.room, True
+                    continue
                 if self._shrink >= 4:
                     raise
                 self._shrink *= 2
@@ -690,17 +700,23 @@ class Calls:
         tokens = estimate_tokens(text)
         other = sum(estimate_tokens(m["content"]) + 20 for m in messages) - tokens + answer
         self.window = self._choose_window(other + copies * tokens)
+        other -= max(0, answer - self.window // _MAX_ANSWER_SHARE)
         size = (self.window // self._shrink - other) // copies
         if copies > 1 and self.backend != OLLAMA:
             size = min(size, _CLI_MAX_POLISH // self._shrink)
         if tokens <= size:
             return None
-        size -= _BEFORE_ROOM + 200  # the extra instructions
-        if size < _MIN_PART:
+        smallest = self.window // _MIN_PART_SHARE
+        size -= min(_BEFORE_ROOM + 200, smallest)  # the extra instructions
+        if size < min(_MIN_PART, smallest):
             raise LLMError("The instructions, glossary and notes leave no room for the text.")
         return size
 
     def chat(self, messages: list[dict[str, str]], **options) -> str:
+        """Asks ``before_part`` first, but for the first text the step sends."""
+        if self._sent and self.before_part is not None:
+            self.before_part()
+        self._sent = True
         if self.window != NUM_CTX and self.backend == OLLAMA:
             options["num_ctx"] = self.window
         return chat(
@@ -715,13 +731,11 @@ class Calls:
         )
 
     def parts(self, text: str, size: int) -> Iterator[tuple[int, int, str]]:
-        """(number, how many, the text) of every part, asking ``before_part`` in between."""
+        """(number, how many, the text) of every part."""
         parts = longtext.split(text, size)
         for number, part in enumerate(parts, 1):
             if self.cancel is not None and self.cancel.is_set():
                 raise Cancelled
-            if number > 1 and self.before_part is not None:
-                self.before_part()
             yield number, len(parts), part
 
     def show(self, text: str) -> None:
@@ -786,6 +800,7 @@ def polish(
         if size is None:
             return calls.chat(messages)
         done: list[str] = []
+        sources: list[str] = []
         before = ""
         for number, total, part in calls.parts(transcript, size):
             if done:
@@ -798,8 +813,9 @@ def polish(
                 done.append(keep_gaps(part, calls.chat(messages)))
             else:
                 done.append(part.strip())
+            sources.append(part)
             before = longtext.tail(part, _BEFORE_ROOM - 80)
-        return longtext.join(done)
+        return longtext.join(done, sources)
 
     return drop_title_time(calls.run(step))
 
@@ -1341,6 +1357,9 @@ def _ollama_chat(
     }
     if schema is not None:
         payload["format"] = schema
+    # Without the letters that the estimate counts high, so rather too few than too many.
+    texts = (m["content"].encode("ascii", "ignore").decode() for m in messages)
+    expected = sum(map(estimate_tokens, texts))
     parts: list[str] = []
     connection = _Connection()
 
@@ -1375,7 +1394,7 @@ def _ollama_chat(
                     raise OllamaError(f"Ollama error: {short_reason(str(err))}")
                 yield token
                 if chunk.get("done"):
-                    _check_counts(chunk, num_ctx)
+                    _check_counts(chunk, num_ctx, expected)
                     if chunk.get("done_reason") == "length":
                         raise OllamaError(
                             "The model stopped before the end: its answer got too long."
@@ -1399,12 +1418,22 @@ def _ollama_chat(
 _OVER_CONTEXT = re.compile(r"context (?:length|size)", re.I)
 
 
-def _check_counts(last: dict, num_ctx: int) -> None:
+# A cut text still fills half of the window, and the smallest one Ollama has used is 2,048 tokens. A
+# lower count is of what wasn't in the server's cache.
+_MIN_CUT = 1_000
+
+
+def _check_counts(last: dict, num_ctx: int, expected: int = 0) -> None:
     """Raise TooLong if the text and the answer filled the model's window: then Ollama has cut off
-    the start of the text, or the end of the answer. A model that went on and on filled it too."""
-    read, written = (
-        n if isinstance(n := last.get(k), int) else 0 for k in ("prompt_eval_count", "eval_count")
+    the start of the text, or the end of the answer. A model that went on and on filled it too.
+
+    Also if it read less than half of the ``expected`` tokens: the window was smaller than asked."""
+    read, written, cached = (
+        n if isinstance(n := last.get(k), int) else 0
+        for k in ("prompt_eval_count", "eval_count", "prompt_eval_cached_count")
     )
+    if read >= _MIN_CUT and read + cached < expected / 2:
+        raise TooLong(room=read)
     if read + written < num_ctx - 8:
         return
     if read < num_ctx - 8 and written > 2 * read + 4_000:

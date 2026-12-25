@@ -2007,6 +2007,30 @@ def reindex(
         console.print(f"[yellow]⚠ Could not clear the search index:[/] {reason}", soft_wrap=True)
 
 
+def _web_config(ctx: typer.Context) -> RecordingConfig:
+    """What recordings from the web page have in common and isn't a setting: a model file given
+    before ``web``, or its variable. ``LiveSettings`` has the rest."""
+    opts = (ctx.obj or {}).get(RECORD_KEY) or RecordOptions()
+    path = opts.model_path.expanduser() if opts.model_path else None
+    return RecordingConfig(model_path=path, model_name=path.stem if path else "")
+
+
+def _tell(message: str) -> None:
+    with suppress(OSError):  # the terminal window may have been closed
+        console.print(message, highlight=False, markup=False, soft_wrap=True)
+
+
+def _rescue(session_id: str, lines: list[str]) -> None:
+    """Show the text that the server couldn't write to the disk. Not in a log file: Rich can be told
+    to take one for a terminal (FORCE_COLOR), so ask the system."""
+    if not sys.stderr.isatty():
+        _tell(f"The disk is full: {len(lines)} lines are missing from {session_id}.")
+        return
+    _tell(f"The disk is full. These lines are missing from {session_id}:")
+    for line in lines:
+        _tell(line)
+
+
 @app.command("web")
 def web(
     ctx: typer.Context,
@@ -2034,8 +2058,11 @@ def web(
         str, typer.Option("--ollama-url", envvar="OLLAMA_HOST", help="Ollama server URL.")
     ] = llm.DEFAULT_URL,
     glossary: GlossaryOpt = None,
+    keep_raw: KeepRawOpt = True,
 ) -> None:
-    """Serve your sessions as a web page and an API on 127.0.0.1 (Ctrl+C stops it).
+    """Record and read your sessions in a web page, with an API, on 127.0.0.1.
+
+    Ctrl+C stops the server; a recording in progress is saved first.
 
     The browser is signed in with a link that works once. Other programs use the key in the file
     that is printed at the start; see docs/api.md. If mic2md already runs on the port, this only
@@ -2050,8 +2077,8 @@ def web(
     from mic2md.server.auth import CODE_TTL_S, PRINTED_CODE_TTL_S, Auth
     from mic2md.server.preferences import LiveSettings
 
-    # Backend, model and address are read from the context, with where they come from: what no
-    # option or variable decides can be changed while the server runs.
+    # Backend, model, address and keep_raw are read from the context, with where they come from:
+    # what no option or variable decides can be changed while the server runs.
     settings_now = LiveSettings(_fixed_settings(ctx))
     glossary = _inherit(ctx, "glossary", glossary)
     output_dir = _inherit(ctx, "output_dir", output_dir).expanduser()
@@ -2095,6 +2122,8 @@ def web(
             glossary=glossary.expanduser() if glossary else None,
             new_key=settings.rotate_key,
         )
+        deps.recording.config = _web_config(ctx)
+        deps.recording.say, deps.recording.rescue = _tell, _rescue
         web_app = server.create_app(output_dir, port=port, deps=deps)
         url = f"http://127.0.0.1:{port}"
         where = escape(str(output_dir))

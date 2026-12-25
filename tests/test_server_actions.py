@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from mic2md import actions
 from mic2md.server import app as server
 from mic2md.server.auth import Auth
+from mic2md.server.sessions import SessionStore
 from mic2md.writer import session_path, write_final
 
 KEY = "0123456789abcdef" * 4
@@ -87,6 +88,38 @@ def test_lists(client, path, tmp_path):
     assert [d["decision"]["text"] for d in decisions] == ["", "The release moves"]
 
 
+@pytest.mark.parametrize("due", ["efter Annas operation", "2026-13-01"])
+def test_a_deadline_in_words_is_private_too(client, tmp_path, due):
+    path = _session(tmp_path, 2, sensitive="true")
+    path.write_text(path.read_text().replace("2026-01-08", due))
+    item = client.get("/api/actions").json()["items"][0]
+    assert item["session"]["sensitive"] and item["action"]["due"] == ""
+    assert _get(client, path)["actions"][0]["due"] == due
+
+
+@pytest.mark.parametrize("url", ["/api/actions", "/api/decisions", "/api/search?q=login"])
+def test_marked_sensitive_while_it_is_listed(client, path, monkeypatch, url):
+    real, text = SessionStore.by_path, path.read_text()
+    marked = text.replace("language: en", "language: en\nsensitive: true")
+    change = [marked]
+
+    def by_path(self):
+        found = real(self)
+        if change:
+            path.write_text(change.pop())
+        return found
+
+    monkeypatch.setattr(SessionStore, "by_path", by_path)
+    for _ in range(3):
+        r = client.get(url)
+        assert r.json()["items"][0]["session"]["sensitive"]
+        assert not any(s in r.text for s in ("Fix", "login", "Erik", "release", "M1", "Bo"))
+    change.append(text)  # and no longer
+    client.get(url)
+    r = client.get(url)
+    assert "M1" in r.text and ("login" in r.text or "release" in r.text)
+
+
 def test_ticked_in_obsidian_and_in_the_app(client, path):
     path.write_text(path.read_text().replace("- [ ] Fix", "- [x] Fix"))
     assert client.get("/api/actions?status=open").json()["items"] == []
@@ -149,6 +182,27 @@ def test_what_is_not_there(client, path, tmp_path):
     copy.parent.mkdir(parents=True)
     copy.write_bytes(path.read_bytes())
     assert _patch(client, path, revision=revision).json()["error"]["code"] == "duplicate_id"
+
+
+def test_changed_just_before_writing(client, path, monkeypatch):
+    revision, real = _get(client, path)["revision"], actions.edit
+
+    def edit(item, **change):
+        path.write_text(path.read_text() + "\nMore.\n")  # Obsidian doesn't know our lock
+        return real(item, **change)
+
+    monkeypatch.setattr(actions, "edit", edit)
+    r = _patch(client, path, revision=revision, done=True)
+    assert r.status_code == 409 and r.json()["error"]["code"] == "conflict"
+    assert path.read_text().endswith("More.\n") and "- [ ] Fix" in path.read_text()
+
+
+def test_a_link_stays_a_link(client, path):
+    target = path.with_name("elsewhere.md")
+    path.rename(target)
+    path.symlink_to(target.name)
+    assert _patch(client, path, done=True).status_code == 200
+    assert path.is_symlink() and "- [x] Fix" in target.read_text()
 
 
 def test_two_at_once(client, path):

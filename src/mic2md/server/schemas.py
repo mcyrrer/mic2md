@@ -6,9 +6,17 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    StringConstraints,
+)
 
-from mic2md.writer import SessionType
+from mic2md.writer import DEFAULT_TYPE, MAX_NOTE_CHARS, MAX_TAGS, SessionType
 
 StepName = Literal["polish", "tags", "actions", "summary"]
 Name = Annotated[str, Field(max_length=200)]
@@ -38,10 +46,11 @@ class Status(BaseModel):
     model: str
     cloud: bool
     llm_ok: bool
-    llm_code: str  # "" when llm_ok
+    llm_code: str  # as in Job.error; "" when llm_ok
     llm_message: str
     recording: bool
     problems: list[StatusProblem]
+    unsaved: list[str]  # sessions with lines that are not in their file, since the disk was full
 
 
 class LoginCode(BaseModel):
@@ -106,9 +115,13 @@ class Step(BaseModel):
 class Job(BaseModel):
     id: str
     session_id: str
-    status: Literal["running", "done", "failed", "cancelled"]
+    status: Literal["waiting", "running", "done", "failed", "cancelled"]
     steps: list[Step]
-    error: str | None
+    error: ErrorDetail | None
+
+
+class JobList(BaseModel):
+    items: list[Job]
 
 
 class Session(SessionItem):
@@ -125,6 +138,8 @@ class Session(SessionItem):
     llm_model: str | None
     summary_model: str | None
     whisper_model: str | None
+    missing: int  # sentences that could not be transcribed
+    unsaved: list[Line]  # not in the file, since the disk was full
     job: Job | None
 
 
@@ -135,6 +150,133 @@ class TagCount(BaseModel):
 
 class TagList(BaseModel):
     items: list[TagCount]
+
+
+# Recording
+
+
+class RecordedLine(BaseModel):
+    id: int
+    at: int | None
+    text: str
+    uncertain: list[str]
+
+
+RecordingState = Literal["idle", "loading", "recording", "finishing", "done", "failed"]
+
+
+class Download(BaseModel):
+    """Bytes of a speech recognition model; ``total`` is null if the server didn't say."""
+
+    done: int
+    total: int | None
+
+
+class Recording(BaseModel):
+    state: RecordingState = "idle"
+    session_id: str | None = None
+    title: str = ""
+    type: SessionType = DEFAULT_TYPE
+    language: str = ""
+    participants: list[str] = []
+    tags: list[str] = []
+    sensitive: bool = False
+    elapsed: int = 0
+    lines: list[RecordedLine] = []
+    notes: list[Note] = []
+    partial: str = ""
+    missing: int = 0  # sentences that could not be transcribed
+    use_llm: bool = False
+    download: Download | None = None
+    error: ErrorDetail | None = None
+
+
+class StateEvent(BaseModel):
+    state: RecordingState
+    session_id: str | None
+    elapsed: int
+    missing: int
+    error: ErrorDetail | None
+
+
+class PartialEvent(BaseModel):
+    text: str
+
+
+class LevelEvent(BaseModel):
+    level: float
+    speaking: bool
+
+
+class Request(BaseModel):
+    """A misspelled field is refused: ``sensitve: true`` must not pass unnoticed."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+Language = Literal["en", "sv"]
+
+
+class NewRecording(Request):
+    title: Name = ""
+    participants: Annotated[list[Name], Field(max_length=200)] = []
+    type: SessionType = DEFAULT_TYPE
+    language: Language = "en"
+    device: Annotated[str, StringConstraints(max_length=500)] | None = None
+    tags: Annotated[list[Name], Field(max_length=MAX_TAGS)] = []
+    sensitive: StrictBool = False
+    allow_cloud: StrictBool = False
+    use_llm: StrictBool = True
+    cloud_shown: StrictBool
+
+
+class NewNote(Request):
+    text: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_NOTE_CHARS)
+    ]
+    # The recording it is meant for: the next one may have started. Null: the one in progress.
+    session_id: Name | None = None
+
+
+class NewJob(Request):
+    steps: Annotated[list[StepName], Field(min_length=1, max_length=4)]
+    allow_cloud: StrictBool = False
+    cloud_shown: StrictBool
+
+
+class Device(BaseModel):
+    id: str
+    name: str
+    default: bool
+
+
+class DeviceList(BaseModel):
+    items: list[Device]
+
+
+class Model(BaseModel):
+    language: Language
+    name: str
+    size_mb: int
+    downloaded: bool
+    download: Download | None  # while it is being fetched
+    error: ErrorDetail | None  # why the last try didn't work
+
+
+class ModelList(BaseModel):
+    items: list[Model]
+
+
+class CalendarEvent(BaseModel):
+    title: str
+    participants: list[str]
+    start: str | None
+    end: str | None
+
+
+class Calendar(BaseModel):
+    items: list[CalendarEvent]
+    error: str | None
 
 
 class SearchHit(BaseModel):
@@ -178,10 +320,8 @@ class ImportRequest(BaseModel):
     source_name: Annotated[str, Field(max_length=1000)] = ""
 
 
-class ActionChange(BaseModel):
+class ActionChange(Request):
     """What to change; ``null`` or left out means no change."""
-
-    model_config = ConfigDict(extra="forbid")
 
     revision: Annotated[str, Field(max_length=100)]
     done: StrictBool | None = None

@@ -11,6 +11,7 @@ from mic2md.server import app as server
 from mic2md.server import readiness
 from mic2md.server.auth import Auth
 from mic2md.server.preferences import LiveSettings
+from mic2md.server.recordings import RecordingDeps
 from mic2md.writer import SessionType
 
 KEY = "0123456789abcdef" * 4
@@ -31,7 +32,8 @@ def out(tmp_path):
 
 def _client(out, fixed=None, **deps):
     deps.setdefault("check_llm", lambda *a, **k: None)
-    deps.setdefault("list_devices", lambda: [(0, "Built-in Microphone", True)])
+    devices = deps.pop("list_devices", lambda: [(0, "Built-in Microphone", True)])
+    deps.setdefault("recording", RecordingDeps(list_devices=lambda refresh=False: devices()))
     deps.setdefault("auth", Auth(KEY))
     deps.setdefault("settings", LiveSettings(fixed))
     app = server.create_app(out, port=8765, deps=server.Deps(**deps))

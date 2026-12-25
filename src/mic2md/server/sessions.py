@@ -8,7 +8,7 @@ import os
 import re
 import threading
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -24,6 +24,7 @@ from mic2md.server.schemas import (
     Action,
     Decision,
     ErrorBody,
+    Job,
     Line,
     Note,
     Session,
@@ -52,6 +53,7 @@ from mic2md.writer import (
 # At most 999 hours: Python refuses to convert numbers with thousands of digits.
 _TIME = r"([0-9]{1,3}):([0-9]{2}):([0-9]{2})"
 _STAMPED = re.compile(rf"\A\[{_TIME}\] ?(.*)\Z", re.S)
+_MISSING = re.compile(r"^(?:\[[0-9:]+\] )?\(not transcribed, [0-9]+ s\)$", re.M)
 _DURATION = re.compile(rf"\A{_TIME}\Z")
 log = logging.getLogger("mic2md.server")
 
@@ -139,16 +141,28 @@ class _Cached:
     found: tuple[datetime, SessionItem] | None
 
 
+ACTIVE = ("waiting", "running")  # the job
+
 # What the list doesn't tell about a sensitive session.
 _NEUTRAL = {"title": "", "tags": [], "participants": []}
+
+
+def without_details(item: SessionItem) -> SessionItem:
+    """The list item of a session that turned out to be sensitive just after it was listed."""
+    return item.model_copy(update={**_NEUTRAL, "sensitive": True})
 
 
 class SessionStore:
     """The session files, read when needed. Changes made by other programs show at once: a file's
     description is only reused while its times, size and inode are the same."""
 
-    def __init__(self, output_dir: Path) -> None:
-        self.output_dir = output_dir
+    def __init__(
+        self,
+        output_dir: Path,
+        find_job: Callable[[str], Job | None] = lambda session_id: None,
+        unsaved_lines: Callable[[str], list[str]] = lambda session_id: [],
+    ) -> None:
+        self.output_dir, self.find_job, self.unsaved_lines = output_dir, find_job, unsaved_lines
         self._cache: dict[str, _Cached] = {}
         self._lock = threading.Lock()
 
@@ -210,11 +224,22 @@ class SessionStore:
             self._cache = read
         found = [(*c.found, path) for path, c in read.items() if c.found is not None]
         found.sort(key=lambda f: (f[0], f[1].id), reverse=True)
+        found = [(when, self._without_pending(item), path) for when, item, path in found]
         ids = Counter(item.id for _, item, _ in found)
         return {
             path: item.model_copy(update={"duplicate": True}) if ids[item.id] > 1 else item
             for _, item, path in found
         }
+
+    def _without_pending(self, item: SessionItem) -> SessionItem:
+        """The file lists the steps of a job as failed from the start, so that they can be run
+        again if the program is killed. Until the job has ended they haven't failed."""
+        job = self.find_job(item.id) if item.failed_steps else None
+        if job is None or job.status not in ACTIVE:
+            return item
+        names = {step.name for step in job.steps}
+        left = [step for step in item.failed_steps if step not in names]
+        return item.model_copy(update={"failed_steps": left})
 
     def items(self) -> list[SessionItem]:
         """The sessions of :meth:`by_path`."""
@@ -224,8 +249,8 @@ class SessionStore:
         """As ``index.tag_counts``, but from the cache."""
         return index.count_tags(item.tags for item in self.items())
 
-    def get(self, session_id: str) -> Session:
-        """The whole session; :class:`ApiError` if there is none or it can't be read."""
+    def find(self, session_id: str) -> Path:
+        """The session's file; :class:`ApiError` if there is none, or two."""
         found = index.find_sessions(self.output_dir, session_id)
         if not found:
             raise ApiError(404, "not_found", "There is no such session.")
@@ -236,25 +261,46 @@ class SessionStore:
                 "Two files in the transcripts folder have this name. Compare them, then delete one "
                 "or rename it, e.g. to one second later. Rename its .raw.md file the same way.",
             )
-        path = found[0]
+        return found[0]
+
+    def read(self, session_id: str) -> tuple[Path, bytes]:
+        """The file and what is in it; :class:`ApiError` as for :meth:`find`, or if it can't be
+        read."""
+        path = self.find(session_id)
         try:
-            data = path.read_bytes()
+            return path, path.read_bytes()
         except FileNotFoundError:
             raise ApiError(404, "not_found", "There is no such session.") from None
         except OSError:
             raise ApiError(500, "internal", "The session file could not be read.") from None
+
+    def is_sensitive(self, data: bytes) -> bool:
+        return is_sensitive(split_front_matter(decode(data))[0])
+
+    def get(self, session_id: str) -> Session:
+        """The whole session; :class:`ApiError` as for :meth:`read`."""
+        for _ in range(3):  # a job that begins or ends meanwhile changes both
+            job = self.find_job(session_id)
+            path, data = self.read(session_id)
+            now = self.find_job(session_id)
+            if (now and (now.id, now.status)) == (job and (job.id, job.status)):
+                break
         text = decode(data)
         described = _describe(path, text)
         if described is None:
             raise ApiError(404, "not_found", "There is no such session.")
+        item = self._without_pending(described[1])
         meta, _ = split_front_matter(text)
         language = meta.get("language", "")
         summary = extract_summary(text) or None
         body = readable_body(text)
         original = original_text(self.output_dir, path, text)
         found_actions, decisions = read_actions(text)
+        if job is not None and job.status not in ACTIVE:
+            # Why something is missing; if nothing is, someone has run the steps since.
+            job = job if item.failed_steps else None
         return Session(
-            **described[1].model_dump(),
+            **item.model_dump(),
             user_tags=normalize_tags(user_tags(meta)),
             revision=hashlib.sha256(data).hexdigest(),
             summary=summary,
@@ -270,7 +316,9 @@ class SessionStore:
             llm_model=meta.get("llm_model") or None,
             summary_model=meta.get("summary_model") or None,
             whisper_model=meta.get("whisper_model") or None,
-            job=None,
+            missing=len(_MISSING.findall(original or "")),
+            unsaved=[_line(line) for line in self.unsaved_lines(session_id)],
+            job=job,
         )
 
 

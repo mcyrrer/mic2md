@@ -47,6 +47,11 @@ def one_line(text: str) -> str:
     return clean_line(text.translate(_DIRECTION))
 
 
+def people(names: list[str]) -> list[str]:
+    """One name each: the front matter has commas between them."""
+    return [p for name in names for part in name.split(",") if (p := one_line(part))]
+
+
 def _file_name(source_name: str) -> str:
     """Only the name, also if a program sends a whole path."""
     return one_line(re.split(r"[/\\]", source_name)[-1])[:_MAX_SOURCE].strip()
@@ -96,9 +101,6 @@ def import_text(output_dir: Path, request: ImportRequest) -> Path:
     own = normalize_tags(request.tags)
     if len(own) > MAX_TAGS:
         raise ApiError(422, "invalid", f"tags: At most {MAX_TAGS}.")
-    people = [
-        p for name in request.participants for part in name.split(",") if (p := one_line(part))
-    ]
     source = _file_name(request.source_name)
     front = {
         **meta,
@@ -106,7 +108,7 @@ def import_text(output_dir: Path, request: ImportRequest) -> Path:
         "language": language,
         "type": (request.type or session_type(meta)).value,
         "meeting": title or meta.get("meeting", ""),
-        "participants": ", ".join(people) or meta.get("participants", ""),
+        "participants": ", ".join(people(request.participants)) or meta.get("participants", ""),
         "source": f"imported ({source})" if source else "imported",
     }
     if request.sensitive and not is_sensitive(meta):

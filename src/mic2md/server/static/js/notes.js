@@ -6,11 +6,17 @@ import { t } from "./i18n.js";
 
 let draft = "";
 let field = null; // {show(text), problem(message)}: the note field, while it is on screen
-let recording = null; // {id, live, elapsed}: the recording the draft belongs to
+let recording = null; // {id, live, elapsed, since}: the recording the draft belongs to
 let stopping = false;
 let pending = 0; // notes on their way
 let saving = Promise.resolve();
 let kept = []; // {id: session id or null, at, text, message}
+
+/** Seconds into the recording now; `since` is null when the clock stands still. */
+function elapsedNow() {
+  const { elapsed = null, since = null } = recording ?? {};
+  return since === null ? elapsed : elapsed + Math.floor((performance.now() - since) / 1000);
+}
 
 export const getDraft = () => draft;
 
@@ -33,11 +39,12 @@ export function send() {
   if (!text) return saving;
   setDraft("");
   field?.problem("");
-  const { id = null, elapsed = null } = recording ?? {};
+  const { id = null } = recording ?? {};
+  const elapsed = elapsedNow();
   pending++;
   saving = saving.then(async () => {
     try {
-      await post("/api/recordings/current/notes", { text }); // shown when it comes back as an event
+      await post("/api/recordings/current/notes", { text, session_id: id }); // shown when it comes back as an event
     } catch (error) {
       const message = `${t("note_failed")} ${error.message}`;
       if (recording?.live && recording.id === id && !stopping && !draft) {
@@ -65,18 +72,20 @@ export async function sendAll(stop) {
 
 /** Told about every known state. A draft whose recording is over goes to the box. */
 export function follow(rec, live) {
-  const same = recording?.id === rec.session_id;
+  // The id comes when the microphone opens; until then the recording has none.
+  const same = recording?.id === rec.session_id || (live && recording?.live && recording.id === null);
   const at = Math.floor(rec.elapsed ?? 0);
   if (recording?.live && draft.trim() && (!live || !same)) {
-    keep({ id: recording.id, at: same ? at : recording.elapsed, text: draft.trim(), message: "" });
+    keep({ id: recording.id, at: same ? at : elapsedNow(), text: draft.trim(), message: "" });
     setDraft("");
   }
-  recording = { id: rec.session_id, live, elapsed: at };
+  recording = { id: rec.session_id, live, elapsed: at, since: rec.state === "recording" ? performance.now() : null };
 }
 
 /** The browser was signed out, so the note field is gone: put the draft in the box. */
 export function signedOut() {
-  const { id = null, elapsed = null } = recording ?? {};
+  const { id = null } = recording ?? {};
+  const elapsed = elapsedNow();
   recording = null; // unknown until the next answer
   if (draft.trim()) keep({ id, at: elapsed, text: draft.trim(), message: "" });
   setDraft("");
@@ -89,7 +98,7 @@ function keep(note) {
 
 async function add(note) {
   try {
-    if (recording?.live && recording.id === note.id) await post("/api/recordings/current/notes", { text: note.text });
+    if (recording?.live && recording.id === note.id) await post("/api/recordings/current/notes", { text: note.text, session_id: note.id });
     else await post(sessionPath(note.id, "/notes"), { text: note.text, at: note.at });
     drop(note);
     dispatchEvent(new CustomEvent("mic2md:session", { detail: note.id }));
