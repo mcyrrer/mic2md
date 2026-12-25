@@ -17,8 +17,8 @@ Markdown file per recording session, plus a derived, fully-regenerated `index.md
 | **Transcript text (line)** | `str`, cleaned (`clean_text`), optionally with `word(?)` uncertainty markers | `Transcriber.transcribe` + `mark_uncertain` | `SessionWriter.append`, terminal echo (`--transcript`) |
 | **Token confidence** | `list[tuple[bytes, float]]` (token bytes, probability) | `Transcriber._text_tokens` | `uncertain_words` → `Transcriber.last_uncertain` |
 | **Session Markdown file** | `<output_dir>/transcripts/<type>/YYYY-MM/<ISO-timestamp>[-slug].md` (`<type>` = `meeting` or `thoughts`, also the `type:` front matter): flat `key: value` front matter, then either raw `[HH:MM:SS] text` lines (mid-recording / no-LLM) or a polished body, plus an optional `<!-- mic2md:summary -->…<!-- /mic2md:summary -->` block | `SessionWriter` (raw), `write_final`/`insert_summary` (final) | `parse_document`, `index.collect`, re-`polish`/`summarize` |
-| **Original transcript** | `<name>.raw.md` beside the session file: the raw `[HH:MM:SS] text` lines with `word(?)` marks; no front matter, no typed notes. Not listed in `index.md`. Off with `--no-keep-raw` | `writer.keep_raw`, just before the first polished rewrite; never overwritten | `writer.polish_source` (re-`polish`), humans |
-| **Front matter** | `dict[str, str]`: `date`, `language`, `whisper_model`, `llm_model`/`summary_model`, `meeting`, `participants`, `tags`, `user_tags`, `sensitive`, `duration`, `source` (imports) | `SessionWriter.__init__`, `_meeting_meta`, `_import_external` | `render_front_matter`/`split_front_matter`, `index.py` |
+| **Original transcript** | `<name>.raw.md` beside the session file: the raw `[HH:MM:SS] text` lines with `word(?)` marks; no front matter, no typed notes. Not listed in `index.md`. Off with `--no-keep-raw` | `writer.keep_raw`, just before the first polished rewrite; never overwritten. One that no longer matches an unpolished session is renamed to `<name>.raw.1.md` (`writer.set_aside_raw`) | `writer.polish_source` (re-`polish`), humans |
+| **Front matter** | `dict[str, str]`: `date`, `language`, `whisper_model`, `llm_model`/`summary_model`/`tags_model` (which LLM did each pass), `meeting`, `participants`, `tags`, `user_tags`, `sensitive`, `duration`, `source` (imports) | `SessionWriter.__init__`, `_meeting_meta`, `_import_external` | `render_front_matter`/`split_front_matter`, `index.py` |
 | **Tags** | `list[str]`, lowercase-hyphenated, max 8, front matter as one-line YAML flow list `[a, b-c]` | `--tags` (yours, also saved in `user_tags:`) and `llm.extract_tags`, joined by `writer.merge_tags`: yours first, and only the LLM's are replaced by a re-run | `writer.format_tags`/`parse_tags`, `index.tag_counts`/`known_tags`, `index.render` (Tags section) |
 | **Summary block** | Markdown (exec summary, decisions, action-item table, open questions, risks) wrapped in HTML comment markers | `llm.summarize` | `writer.insert_summary`/`extract_summary` |
 | **index.md** | `<output_dir>/index.md`: one table per `YYYY-MM` (date, time, type, title, tags) + a `## Tags` section + footer. Sensitive sessions are listed as "Private session" without tags | `index.render` from `index.collect` (scans front matter) | Humans / Obsidian; `index.tag_counts` counts tags from the same scan, not from this file |
@@ -38,17 +38,28 @@ Markdown file per recording session, plus a derived, fully-regenerated `index.md
   (in-progress) transcriptions are never written, only shown in `LiveView`.
 - **Atomic rewrite-on-finalize.** Every place that replaces a whole file's contents
   (`writer.write_final`, `insert_summary`, `update_front_matter`, `import_document`,
-  `index.update`, `models.download`) writes to a `<name>.tmp` sibling first and then calls
+  `index.update`, `models.download`) writes to a temp file beside it first and then calls
   `Path.replace()`, so a crash mid-write can never leave a half-written file live.
-- **One value, one line.** `writer.render_front_matter` turns line breaks in a value into spaces,
-  so a title from the calendar, an option or a pasted text can't add front matter keys.
-- **Original first, then polished.** `writer.keep_raw` writes `<name>.raw.md` (also `.tmp` +
-  `replace`) before the session file is rewritten. If the run stops in between, the session file
-  still has its raw lines and the next `polish` starts from the same original. `migrate_flat` moves
-  the pair together, the original first, so a stopped run can be completed by the next one.
+  All but `models.download` share `writer.atomic_write`: temp files and new files are 0600, a
+  rewrite keeps the file's mode, and a failed write removes its temp file.
+- **One value, one line.** `writer.render_front_matter` turns line breaks in a value into spaces
+  and `<!--` into `<! --`, so a title from the calendar, an option or a pasted text can't add
+  front matter keys or document markers.
+- **Reading is more forgiving than writing.** `writer.split_front_matter` accepts a byte order
+  mark, blank lines before the block, spaces after `---` and YAML block lists. The next rewrite
+  saves the plain form. Text that starts with `---` but can't be read is kept whole as body and
+  treated as sensitive. `writer.read_front_matter` reads a file only up to the closing `---`.
+- **Session ids are unique across types.** The id is the file name, so
+  `writer.free_session_path` takes the next free second if any type folder uses the name.
+- **Original first, then polished.** `writer.keep_raw` writes `<name>.raw.md` (atomically, and
+  synced to disk) before the session file is rewritten. If the run stops in between, the session file
+  still has its raw lines and the next `polish` starts from the same original. `migrate_flat` copies
+  the original, moves the session and then removes the first original, so a stopped run leaves a
+  complete pair and the next run finishes the job. Nothing moves to a place where an unrelated
+  original already has the name.
 - **Read-scan for index rebuild.** `index.collect` walks `transcripts/**/*.md` with
-  `rglob`, reads only the first 4 KB of each file (front matter lives at the top) via
-  `parse_document`, and rebuilds the whole `index.md` in memory (`render`) before the
+  `rglob`, reads only the front matter of each file via
+  `writer.read_front_matter`, and rebuilds the whole `index.md` in memory (`render`) before the
   atomic replace in `index.update`. It is never edited incrementally and is always fully
   disposable/regeneratable (also via `mic2md reindex`).
 - **In-memory-only data:** audio frames (queue, never persisted), partial transcripts

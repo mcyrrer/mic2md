@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
 import re
+import stat
+import tempfile
 from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
+from typing import NamedTuple
 
 TRANSCRIPTS_DIR = "transcripts"
 MAX_TAGS = 8
@@ -29,13 +34,60 @@ def session_type(meta: dict[str, str]) -> SessionType:
         return DEFAULT_TYPE
 
 
-_NOT_SENSITIVE = {"", "false", "no", "off", "0"}
+def atomic_write(
+    path: Path, content: str | bytes, *, sync: bool = False, mode: int | None = None
+) -> None:
+    """Replace ``path`` in one step, through a temp file beside it that a failure removes.
+
+    A new file is only readable by the user (0600) unless ``mode`` says otherwise; an existing one
+    keeps its mode. ``sync`` waits until the content is on the disk, for text that something else
+    is about to replace.
+    """
+    data = content.encode("utf-8") if isinstance(content, str) else content
+    with contextlib.suppress(FileNotFoundError):
+        mode = stat.S_IMODE(path.stat().st_mode)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as fh:  # mkstemp made it 0600
+            fh.write(data)
+            fh.flush()
+            if sync:
+                os.fsync(fh.fileno())
+        if mode is not None:
+            with contextlib.suppress(OSError):  # then it stays 0600
+                tmp.chmod(mode)
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    if sync:
+        # The rename itself; not every file system lets a folder be synced.
+        with contextlib.suppress(OSError):
+            folder = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(folder)
+            finally:
+                os.close(folder)
+
+
+_NOT_SENSITIVE = {"false", "no", "off", "0"}
+
+
+def _is_sensitive_key(key: str) -> bool:
+    return key.strip(" \t-\"'{?").lower() == "sensitive"
 
 
 def is_sensitive(meta: dict[str, str]) -> bool:
-    """Whether the session is marked ``sensitive:``. Any value but a clear "no" counts, so a
-    hand-edited file is rather treated as sensitive once too often."""
-    return meta.get("sensitive", "").strip().strip("\"'").lower() not in _NOT_SENSITIVE
+    """Whether the session is marked sensitive: the only place that decides it.
+
+    Doubt counts as yes. Only an explicit false/no/off/0 is a no; an empty or unknown value isn't,
+    and ``split_front_matter`` sets the mark for front matter it can't read.
+    """
+    return any(
+        _is_sensitive_key(k) and v.strip().strip("\"'").lower() not in _NOT_SENSITIVE
+        for k, v in meta.items()
+    )
 
 
 def _file_title(meta: dict[str, str]) -> str:
@@ -43,7 +95,10 @@ def _file_title(meta: dict[str, str]) -> str:
     return "" if is_sensitive(meta) else meta.get("meeting", "")
 
 
-_FRONT_MATTER = re.compile(r"\A---\n(.*?)\n---\n", re.S)
+# Editors add a byte order mark, blank lines before it or spaces after the dashes.
+_FRONT_MATTER = re.compile(r"\A\ufeff?\s*^---[ \t]*\n(.*?)^---[ \t]*(?:\n|\Z)", re.S | re.M)
+_FRONT_MATTER_START = re.compile(r"\A[\ufeff\s]*---(?!-)")
+_LIST_ITEM = re.compile(r"\s*-(?:\s+(.*))?\Z")
 # Files polished by older versions kept the raw transcript in a <details> section.
 _RAW_SECTION = re.compile(
     r"<details>\s*<summary>Raw transcript</summary>\s*(.*?)\s*</details>", re.S
@@ -104,12 +159,13 @@ def format_duration(td: timedelta) -> str:
 
 
 def _one_line(value: object) -> str:
-    return " ".join(str(value).splitlines())
+    # "<!--" would start one of the document's own markers (summary, notes).
+    return " ".join(str(value).splitlines()).replace("<!--", "<! --")
 
 
 def render_front_matter(meta: dict[str, str]) -> str:
     """Flat ``key: value`` lines. Line breaks in a value (a pasted or imported title) become
-    spaces, so it can't add keys of its own or end the block."""
+    spaces, so it can't add keys of its own or end the block, and it can't open a comment."""
     lines = (f"{_one_line(k)}: {_one_line(v)}".rstrip() + "\n" for k, v in meta.items())
     return "---\n" + "".join(lines) + "---\n"
 
@@ -131,10 +187,14 @@ def normalize_tag(tag: str) -> str:
     return re.sub(r"-{2,}", "-", tag).strip("-")
 
 
+def normalize_tags(tags: list[str]) -> list[str]:
+    """Every tag normalized, without duplicates or empty ones."""
+    return list(dict.fromkeys(t for tag in tags if (t := normalize_tag(tag))))
+
+
 def merge_tags(user: list[str], llm: list[str]) -> list[str]:
     """The tags to show: the user's first, then the LLM's; normalized, unique, at most 8."""
-    tags = dict.fromkeys(t for tag in [*user, *llm] if (t := normalize_tag(tag)))
-    return list(tags)[:MAX_TAGS]
+    return normalize_tags([*user, *llm])[:MAX_TAGS]
 
 
 def user_tags(meta: dict[str, str]) -> list[str]:
@@ -143,16 +203,65 @@ def user_tags(meta: dict[str, str]) -> list[str]:
 
 
 def split_front_matter(text: str) -> tuple[dict[str, str], str]:
-    """(front matter, everything after it), for any Markdown file."""
+    """(front matter, everything after it), for any Markdown file.
+
+    Text that starts like front matter but can't be read as such is all body, marked sensitive:
+    it may have had that mark.
+    """
+    if m := _FRONT_MATTER.match(text):
+        meta = _parse_block(m.group(1))
+        if meta is not None:
+            return meta, text[m.end() :]
+    return ({"sensitive": "true"} if _FRONT_MATTER_START.match(text) else {}), text
+
+
+def _parse_block(block: str) -> dict[str, str] | None:
+    """The ``key: value`` lines of a front matter block, or None if it isn't one.
+
+    YAML block lists (Obsidian writes ``tags:`` that way) become the flat form used here.
+    """
+    lines = [line for line in block.splitlines() if line.strip()]
+    # "<!--": the closing --- is missing, and the one found is from the document itself.
+    # "{": YAML's other notation, which this parser doesn't read.
+    if any(line.startswith(("<!--", "{")) for line in lines):
+        return None
     meta: dict[str, str] = {}
-    m = _FRONT_MATTER.match(text)
-    if not m:
-        return meta, text
-    for line in m.group(1).splitlines():
-        key, sep, value = line.partition(":")
-        if sep:
-            meta[key.strip()] = value.strip()
-    return meta, text[m.end() :]
+    lists: dict[str, list[str]] = {}
+    last = ""
+    for line in lines:
+        key, sep, value = (part.strip() for part in line.partition(":"))
+        if sep and _is_sensitive_key(key):
+            # With duplicates, one that says yes wins.
+            if not is_sensitive(meta):
+                meta["sensitive"] = value
+            last = ""
+        elif last and not meta[last] and (item := _LIST_ITEM.match(line)):
+            lists.setdefault(last, []).append((item[1] or "").strip())
+        elif sep:
+            meta[key] = value
+            lists.pop(key, None)
+            last = key
+    for key, items in lists.items():
+        items = [i for i in items if i]
+        if key == "participants":  # a plain comma-separated line
+            meta[key] = ", ".join(i.strip("\"'") for i in items)
+        else:
+            meta[key] = format_tags(items)
+    return meta if meta or not lines else None
+
+
+def read_front_matter(path: Path) -> dict[str, str]:
+    """The front matter of a file, however long, without reading the rest of it."""
+    text = ""
+    with path.open(encoding="utf-8", errors="replace") as fh:
+        while chunk := fh.read(4096):
+            text += chunk
+            m = _FRONT_MATTER.match(text)
+            if m and m.end() < len(text):
+                break
+            if text.strip("\ufeff \t\n") and not _FRONT_MATTER_START.match(text):
+                break
+    return split_front_matter(text)[0]
 
 
 def format_notes(notes: list[str], language: str) -> str:
@@ -167,6 +276,7 @@ def format_notes(notes: list[str], language: str) -> str:
 
 def extract_notes(text: str) -> list[str]:
     """Typed notes as ``[HH:MM:SS] text`` lines, from a notes block or raw ``NOTE:`` lines."""
+    text = split_front_matter(text)[1]
     if m := _NOTES_SECTION.search(text):
         return [
             f"[{t}] {note}" if t else note
@@ -199,8 +309,26 @@ def raw_path(path: Path) -> Path:
     return path.with_name(path.stem + RAW_SUFFIX)
 
 
+# The kept original, and older ones that were set aside (<name>.raw.1.md).
+_RAW_NAME = re.compile(r"\.raw(?:\.\d+)?\.md\Z", re.I)
+
+
 def is_raw_path(path: Path) -> bool:
-    return path.name.endswith(RAW_SUFFIX)
+    """Whether the file is a kept original, also through a link with another name."""
+    return any(_RAW_NAME.search(p.name) for p in (path, path.resolve()))
+
+
+def originals(path: Path) -> list[Path]:
+    """Every kept original of the session file ``path``, those set aside included."""
+    try:
+        beside = sorted(path.parent.iterdir())
+    except FileNotFoundError:
+        return []
+    return [
+        p
+        for p in beside
+        if (m := _RAW_NAME.search(p.name)) and p.name[: m.start()].lower() == path.stem.lower()
+    ]
 
 
 def read_raw(path: Path) -> str | None:
@@ -217,26 +345,70 @@ def keep_raw(path: Path, raw: str) -> None:
     Call it before the polished text is written, so a crash in between leaves both the raw
     session file and its copy.
     """
-    target = raw_path(path)
-    if target.exists() or not raw.strip():
+    if read_raw(path) is not None or not raw.strip():
         return
-    tmp = target.with_name(target.name + ".tmp")
-    tmp.write_text(raw.strip() + "\n", encoding="utf-8")
-    tmp.replace(target)
+    atomic_write(raw_path(path), raw.strip() + "\n", sync=True)
 
 
-def polish_source(path: Path, text: str) -> tuple[str, bool]:
-    """(transcript to polish, whether it is the original) for the session file ``path``.
+def set_aside_raw(path: Path) -> Path:
+    """Rename the kept original to a free ``<name>.raw.<n>.md``, so another can take its place."""
+    n = 1
+    while (target := path.with_name(f"{path.stem}.raw.{n}.md")).exists():
+        n += 1
+    raw_path(path).rename(target)
+    return target
 
-    ``text`` is the file's content. The original is the kept ``.raw.md``, the raw section of
-    files from older versions, or the body of a session that was never polished. A polished body
-    (``llm_model`` in the front matter) is all that is left of some old files; it can be polished
-    again but must not be kept as the original.
+
+class PolishSource(NamedTuple):
+    text: str
+    is_original: bool  # may be kept as the original
+    replaces_original: bool  # a kept original with another text must be set aside first
+
+
+def polish_source(path: Path, text: str) -> PolishSource:
+    """The transcript to polish for the session file ``path`` with the content ``text``.
+
+    - Never polished (no ``llm_model``): the session's own text. It is newer than a kept original
+      that says something else, e.g. when it was edited after a run that stopped halfway.
+    - Polished: the kept ``.raw.md``, else the raw section of files from older versions. A polished
+      body is all that is left of some old files; it can be polished again but must not be kept
+      as the original.
     """
-    if (original := read_raw(path)) is not None:
-        return original, True
-    meta, transcript = parse_document(text)
-    return transcript, not meta.get("llm_model") or bool(_RAW_SECTION.search(text))
+    meta, body = split_front_matter(text)
+    own = parse_document(text)[1]
+    kept = read_raw(path)
+    if meta.get("llm_model"):
+        if kept is not None:
+            return PolishSource(kept, True, False)
+        return PolishSource(own, bool(_RAW_SECTION.search(body)), False)
+    if kept is not None and (not own or own.split() == kept.split()):
+        return PolishSource(kept, True, False)
+    return PolishSource(own, True, kept is not None)
+
+
+def _name_taken(output_dir: Path, month: str, name: str) -> bool:
+    """Whether a session of any type, or the original left by a deleted one, uses the name.
+
+    The name is the session's id, so it must be unique across the type folders.
+    """
+    transcripts = output_dir / TRANSCRIPTS_DIR
+    folders = [output_dir, transcripts / month, *transcripts.glob(f"*/{month}")]
+    return any((d / name).exists() or originals(d / name) for d in folders)
+
+
+def free_session_path(
+    output_dir: Path, started: datetime, title: str = "", session_type: SessionType = DEFAULT_TYPE
+) -> Path:
+    """``session_path``, moved on to the next free second if the name is taken."""
+    path = session_path(output_dir, started, title, session_type)
+    while _name_taken(output_dir, path.parent.name, path.name):
+        started += timedelta(seconds=1)
+        path = session_path(output_dir, started, title, session_type)
+    return path
+
+
+def _open_private(name: str, flags: int) -> int:
+    return os.open(name, flags, 0o600)
 
 
 class SessionWriter:
@@ -253,7 +425,7 @@ class SessionWriter:
     ) -> None:
         self.started = started.astimezone()
         title = _file_title(extra_meta or {})
-        self.path = session_path(output_dir, self.started, title, session_type)
+        self.path = free_session_path(output_dir, self.started, title, session_type)
         self.meta = {
             "date": self.started.isoformat(timespec="seconds"),
             "language": language,
@@ -266,7 +438,9 @@ class SessionWriter:
         self.notes: list[str] = []
         self.path.parent.mkdir(parents=True, exist_ok=True)
         heading = f"# Transcript {self.started:%Y-%m-%d %H:%M}\n\n"
-        self.path.write_text(render_front_matter(self.meta) + "\n" + heading, encoding="utf-8")
+        # Mode "x": never write over a session that took the name just now.
+        with open(self.path, "x", encoding="utf-8", opener=_open_private) as fh:
+            fh.write(render_front_matter(self.meta) + "\n" + heading)
 
     @property
     def raw_text(self) -> str:
@@ -313,7 +487,7 @@ class SessionWriter:
 
 def extract_summary(text: str) -> str | None:
     """The summary block's contents, if the document has one."""
-    m = _SUMMARY_SECTION.search(text)
+    m = _SUMMARY_SECTION.search(split_front_matter(text)[1])
     return m.group(1).strip() if m else None
 
 
@@ -323,38 +497,28 @@ def import_document(output_dir: Path, started: datetime, meta: dict[str, str], b
     If a session (or the original left by a deleted one) already uses that second, the next
     free second is taken so the file name keeps the session pattern (and shows up in the index).
     """
-    title, kind = _file_title(meta), session_type(meta)
-    path = session_path(output_dir, started, title, kind)
-    while path.exists() or raw_path(path).exists():
-        started += timedelta(seconds=1)
-        path = session_path(output_dir, started, title, kind)
+    path = free_session_path(output_dir, started, _file_title(meta), session_type(meta))
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(render_front_matter(meta) + "\n" + body.strip() + "\n", encoding="utf-8")
-    tmp.replace(path)
+    atomic_write(path, render_front_matter(meta) + "\n" + body.strip() + "\n")
     return path
 
 
 def insert_summary(path: Path, meta: dict[str, str], text: str, summary: str) -> None:
     """Put ``summary`` at the top of the body (replacing an old one); keep the rest verbatim."""
-    body = text[m.end() :] if (m := _FRONT_MATTER.match(text)) else text
+    _, body = split_front_matter(text)
     body = _SUMMARY_SECTION.sub("", body.lstrip(), count=1)
     content = (
         render_front_matter(meta)
         + f"\n{SUMMARY_OPEN}\n{summary.strip()}\n{SUMMARY_CLOSE}\n\n---\n\n"
         + body.lstrip()
     )
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(content, encoding="utf-8")
-    tmp.replace(path)
+    atomic_write(path, content)
 
 
 def update_front_matter(path: Path, meta: dict[str, str]) -> None:
     """Replace only the front matter; the body stays byte-for-byte the same."""
     _, body = split_front_matter(path.read_text(encoding="utf-8"))
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(render_front_matter(meta) + "\n" + body.lstrip("\n"), encoding="utf-8")
-    tmp.replace(path)
+    atomic_write(path, render_front_matter(meta) + "\n" + body.lstrip("\n"))
 
 
 def write_final(
@@ -375,6 +539,4 @@ def write_final(
         content += f"# Transcript {started}\n\n" + raw + "\n"
     if notes:
         content += "\n" + format_notes(notes, meta.get("language", "en"))
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(content, encoding="utf-8")
-    tmp.replace(path)
+    atomic_write(path, content)

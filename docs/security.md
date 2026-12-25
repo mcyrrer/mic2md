@@ -18,7 +18,7 @@ without their knowledge.
   (`writer.SessionWriter.append`), per the "never lose transcript text" invariant in
   `CLAUDE.md`. A successful polish moves the verbatim text to `<name>.raw.md` instead of dropping
   it, so what people actually said stays on disk, in plain text, next to the edited version. To
-  delete a session, delete both files. `--no-keep-raw` (`MIC2MD_KEEP_RAW=0`) keeps only the
+  delete a session, delete both files (and `<name>.raw.1.md`, if there is one). `--no-keep-raw` (`MIC2MD_KEEP_RAW=0`) keeps only the
   polished text.
 - **Calendar metadata** (`meetings.py`): meeting title and attendee names/emails, read via
   EventKit and folded into front matter and into every LLM prompt (`llm.build_summary_messages`,
@@ -45,16 +45,25 @@ This is the one security-relevant choice `mic2md` exposes to the user, via `--ba
 `cli._may_send` stands before every LLM call path (recording, `polish`, `summarize`, `tag`) and
 stops the pass unless you pass `--allow-cloud` or answer yes in the terminal. `llm.leaves_machine`
 decides what counts: `claude`, `copilot`, Ollama on a host other than this one, and Ollama's own
-cloud models (names ending in `cloud`), which a local Ollama server passes on. `tag --all` skips
+cloud models (names ending in `cloud`), which a local Ollama server passes on. For any other model
+`llm.is_remote_model` asks the server whether it passes it on (`remote_host`); without a clear
+answer nothing is sent. `tag --all` skips
 sensitive sessions without asking. Their title and tags stay out of the file name, `index.md`, the
 web list and the "existing tags" sent along when other notes are tagged. Limits:
 - The files are not encrypted, and the folder still shows that a session exists, when and of what
   type. Anyone who can read the folder can read the title inside the file.
 - Marking an existing session by hand doesn't rename it, so a title in its file name stays.
 - Consent isn't saved, but text already sent can't be called back.
-- The check reads the front matter. If that block is broken by hand (e.g. no closing `---`), the
-  mark isn't seen.
-- A program in front of Ollama on this computer (a proxy or tunnel) isn't detected.
+- The check reads the front matter and fails closed: only `false`, `no`, `off` or `0` is a no, and
+  a block that starts with `---` but can't be read counts as sensitive. If the `---` or the key
+  itself is gone, there is nothing left to see.
+- Originals (`.raw.md`) have no front matter, so no mark. The commands refuse them, also through a
+  link, but a copy under another name is imported like any text and may go to a cloud.
+- A program that takes Ollama's place on this computer (e.g. a tunnel on its port) isn't detected.
+
+Calls to an Ollama on this computer never use a proxy (`trust_env=False`), neither from
+`HTTP_PROXY`/`ALL_PROXY` nor from the macOS settings. The consent question names the host of a
+remote Ollama, without a user name or password from its URL.
 
 Mitigations already in place for the cloud path:
 - Both CLIs are invoked from an **empty temporary directory** (`llm._run_cli`), so no
@@ -140,12 +149,13 @@ particularly when `--backend claude`/`--backend copilot` sends that data to a th
 - **No network listener**: mic2md is a CLI invoked interactively; it never binds a port or
   accepts inbound connections, so there is no remote attack surface into the process itself.
 - **No auth/authz needed**: single local user, single local process, local filesystem
-  permissions are the only relevant boundary (standard OS file permissions on
-  `<output_dir>/transcripts/` apply, nothing app-specific).
+  permissions are the only relevant boundary. New sessions, originals, `index.md` and temp files
+  are created readable by the user only (0600); rewriting a file keeps the mode it has, so older
+  files keep theirs. Folders get the system's default mode.
 - **No multi-tenant data**: one user's transcripts never mix with another's; there's no
   shared server-side state to leak across users.
 - **Atomic writes** (`writer.write_final`, `insert_summary`, `update_front_matter`,
-  `import_document`, and `models.download`'s `.part` file) all write to a `.tmp`/`.part`
-  sibling and `Path.replace()` into place, so a crash mid-write can't corrupt or truncate an
+  `import_document`, and `models.download`'s `.part` file) all write to a temp
+  file beside it and `Path.replace()` into place, so a crash mid-write can't corrupt or truncate an
   existing transcript — a reliability property that also has a security-adjacent benefit
   (no half-written file an attacker/race could exploit).

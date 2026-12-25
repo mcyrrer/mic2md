@@ -137,7 +137,7 @@ reader/writer threads per external CLI call, joined before returning.
 - **Atomic rewrites everywhere a file is finalized or rebuilt.** Every place that
   replaces a whole file's content (`writer.write_final`, `insert_summary`,
   `update_front_matter`, `import_document`, `index.update`, `models.download`) writes
-  to a `<name>.tmp` sibling and calls `Path.replace()`, so a crash mid-write can never
+  to a temp file beside it and calls `Path.replace()`, so a crash mid-write can never
   leave a half-written file in place of a good one.
 - **Session filenames are the identity key.** `writer.session_filename`:
   `%Y-%m-%dT%H-%M-%S.md`, ISO 8601 with `-` instead of `:`, plus an optional

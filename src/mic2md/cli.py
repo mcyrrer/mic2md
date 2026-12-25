@@ -42,6 +42,7 @@ from mic2md.writer import (
     parse_tags,
     polish_source,
     session_type,
+    set_aside_raw,
     split_front_matter,
     update_front_matter,
     user_tags,
@@ -506,8 +507,18 @@ def _may_send(
     if allow_cloud or not is_sensitive(meta):
         return True
     if not llm.leaves_machine(backend.value, model, url):
-        return True
-    label = escape(llm.describe(backend.value, model))
+        # The name and address say local, but only the server knows if it passes the model on.
+        try:
+            if not llm.is_remote_model(url, model):
+                return True
+        except llm.LLMError as e:
+            console.print(
+                f"[yellow]⚠ Sensitive session: nothing is sent, since it isn't certain that "
+                f"the model runs on this computer.[/] {escape(str(e))}",
+                soft_wrap=True,
+            )
+            return False
+    label = escape(llm.destination(backend.value, model, url))
     if ask and _interactive():
         question = f"This session is sensitive. Send its text to {label}, outside this computer?"
         if _ask(f"{question} (y/n)", "n").lower() in ("y", "yes", "j", "ja"):
@@ -543,9 +554,9 @@ def _run_tags(
     output_dir: Path,
     meta: dict[str, str],
 ) -> list[str] | None:
-    """The session's new ``tags:``: the user's own (from ``meta``), then topic tags from the LLM,
-    which reuses tags from the other notes where they fit. None if the LLM failed; the caller
-    then leaves ``tags:`` as it is."""
+    """Put new ``tags:`` in ``meta``: the user's own, then topic tags from the LLM, which reuses
+    tags from the other notes where they fit. ``tags_model:`` records that it was asked, so
+    `tag --all` doesn't ask again. Returns the tags, or None (and no change) if the LLM failed."""
     try:
         known = index.known_tags(output_dir)
     except OSError:
@@ -563,6 +574,8 @@ def _run_tags(
     )
     if tags:
         tags = merge_tags(user_tags(meta), tags)
+        meta["tags"] = format_tags(tags)
+        meta["tags_model"] = llm.describe(backend.value, model)
         _say(f"[dim]Tags:[/] {escape(', '.join(tags))}", highlight=False)
     return tags
 
@@ -1155,22 +1168,10 @@ def _record(
             _llm_terms(writer.meta, terms),
         )
     )
-    if (
-        tag
-        and not no_llm
-        and (
-            tags := _run_tags(
-                writer.raw_text,
-                language,
-                backend,
-                llm_model,
-                ollama_url,
-                output_dir,
-                writer.meta,
-            )
+    if tag and not no_llm:
+        _run_tags(
+            writer.raw_text, language, backend, llm_model, ollama_url, output_dir, writer.meta
         )
-    ):
-        writer.meta["tags"] = format_tags(tags)
     writer.finalize(
         polished, llm.describe(backend.value, llm_model), ended, keep_original=opts.keep_raw
     )
@@ -1180,12 +1181,26 @@ def _record(
     return writer, polished
 
 
-def _refuse_original(file: Path, output_dir: Path) -> None:
-    """Stop before a command rewrites a kept original (``.raw.md``) as if it were a session."""
-    if is_raw_path(file) and file.resolve().is_relative_to(output_dir.resolve()):
+def _refuse_original(file: Path) -> None:
+    """Stop before a command rewrites a kept original (``.raw.md``) as if it were a session, or
+    sends it off: it has no front matter, so nothing in it says that the session is sensitive."""
+    if is_raw_path(file):
         console.print(
             f"[red]{escape(file.name)} is a kept original.[/] Use the session file beside it "
             "(the same name without `.raw`).",
+            soft_wrap=True,
+        )
+        raise typer.Exit(2)
+
+
+def _refuse_own_tags(ctx: typer.Context, tags: str) -> None:
+    """--tags on an existing session would be ignored, so say so. Only when typed: MIC2MD_TAGS is
+    a default for new sessions."""
+    typed = _from_command_line(ctx, "tags") or "tags" in (ctx.obj or {})
+    if tags.strip() and typed:
+        console.print(
+            "[red]--tags only applies to a new recording or import.[/] For an existing session, "
+            "add the tags to `user_tags:` and `tags:` in its front matter.",
             soft_wrap=True,
         )
         raise typer.Exit(2)
@@ -1223,6 +1238,7 @@ def polish(
     glossary: GlossaryOpt = None,
     session_type: TypeOpt = None,
     keep_raw: KeepRawOpt = True,
+    tags: TagsOpt = "",
     sensitive: SensitiveOpt = False,
     allow_cloud: AllowCloudOpt = False,
 ) -> None:
@@ -1242,19 +1258,23 @@ def polish(
     output_dir = _inherit(ctx, "output_dir", output_dir).expanduser().resolve()
     terms = _glossary_terms(_inherit(ctx, "glossary", glossary), output_dir)
     keep_raw = _inherit(ctx, "keep_raw", keep_raw)
-    _refuse_original(file, output_dir)
+    _refuse_original(file)
+    tags = _inherit(ctx, "tags", tags)
     sensitive = _inherit(ctx, "sensitive", sensitive)
     allow_cloud = _inherit(ctx, "allow_cloud", allow_cloud)
-    imported = not file.resolve().is_relative_to(output_dir)
+    file = file.resolve()  # a link must not be replaced by a file, nor get an original of its own
+    imported = not file.is_relative_to(output_dir)
     if imported:
         kind = _inherit(ctx, "session_type", session_type)
-        file = _import_external(file, output_dir, lang, kind, sensitive)
+        file = _import_external(file, output_dir, lang, kind, sensitive, tags)
         _update_index(output_dir)
     else:
         _refuse_sensitive_flag(sensitive)
+        _refuse_own_tags(ctx, tags)
     text = file.read_text(encoding="utf-8")
     meta, _ = parse_document(text)
-    raw, is_original = polish_source(file, text)
+    source = polish_source(file, text)
+    raw = source.text
     if not raw:
         console.print("[red]No transcript found in file.[/]")
         raise typer.Exit(1)
@@ -1270,9 +1290,14 @@ def polish(
             console.print(f"[dim]The imported file is kept: {file}[/]", soft_wrap=True)
         raise typer.Exit(1)
     meta["llm_model"] = llm.describe(backend.value, llm_model)
-    if tags := _run_tags(raw, language, backend, llm_model, ollama_url, output_dir, meta):
-        meta["tags"] = format_tags(tags)
-    if keep_raw and is_original:
+    _run_tags(raw, language, backend, llm_model, ollama_url, output_dir, meta)
+    if source.replaces_original:
+        console.print(
+            "[yellow]⚠ The kept original has another text than the session, which is newer.[/] "
+            f"Polished the session's text; the old original is now {set_aside_raw(file).name}.",
+            soft_wrap=True,
+        )
+    if keep_raw and source.is_original:
         save_original(file, raw)
     write_final(file, meta, raw, polished, summary=extract_summary(text), notes=extract_notes(text))
     _update_index(output_dir)
@@ -1286,31 +1311,52 @@ def _import_external(
     lang: Lang | None,
     kind: SessionType | None = None,
     sensitive: bool = False,
+    tags: str = "",
 ) -> Path:
-    """Copy a file from outside the output folder into it, asking for the front matter.
-
-    The type defaults to ``kind`` (--type), else the file's own ``type:``, else meeting.
-    """
-    meta, body = split_front_matter(file.read_text(encoding="utf-8"))
-    if not body.strip():
+    """Copy a file from outside the output folder into it, asking for the front matter."""
+    text = file.read_text(encoding="utf-8")
+    if not split_front_matter(text)[1].strip():
         console.print("[red]The file is empty.[/]")
         raise typer.Exit(1)
-    known = _parse_when(meta.get("date", ""))
-    default_when = known or datetime.fromtimestamp(file.stat().st_mtime).astimezone()
-    default_lang = lang.value if lang else meta.get("language", "en")
-    if default_lang not in Lang.__members__:
-        default_lang = "en"
     console.print(
         f"[bold]{escape(file.name)}[/] is outside {escape(str(output_dir))}; importing it.",
         soft_wrap=True,
     )
-    when, front = _ask_front_matter(meta, default_when, default_lang, kind or session_type(meta))
-    front["source"] = str(file.resolve())
-    if sensitive:
-        front["sensitive"] = "true"
-    path = import_document(output_dir, when, front, body)
+    modified = datetime.fromtimestamp(file.stat().st_mtime).astimezone()
+    path = _import_text(
+        text, output_dir, modified, lang, kind, sensitive, tags, source=str(file.resolve())
+    )
     console.print(f"[green]✔ Imported to[/] {path}", soft_wrap=True)
     return path
+
+
+def _import_text(
+    text: str,
+    output_dir: Path,
+    default_when: datetime,
+    lang: Lang | None,
+    kind: SessionType | None,
+    sensitive: bool,
+    tags: str,
+    *,
+    source: str,
+) -> Path:
+    """Save a text from elsewhere as a session. Front matter it already has is kept and gives the
+    defaults; the options (``--type``, ``--lang``, ``--sensitive``, ``--tags``) come first."""
+    meta, body = split_front_matter(text)
+    default_when = _parse_when(meta.get("date", "")) or default_when
+    default_lang = lang.value if lang else meta.get("language", "en")
+    if default_lang not in Lang.__members__:
+        default_lang = "en"
+    when, front = _ask_front_matter(meta, default_when, default_lang, kind or session_type(meta))
+    front["source"] = source
+    if sensitive:
+        front["sensitive"] = "true"
+    if own := _own_tags(tags):
+        own = merge_tags(parse_tags(own["user_tags"]), user_tags(meta))
+        front["user_tags"] = format_tags(own)
+        front["tags"] = format_tags(merge_tags(own, parse_tags(meta.get("tags", ""))))
+    return import_document(output_dir, when, front, body)
 
 
 def _interactive() -> bool:
@@ -1369,6 +1415,7 @@ def _record_for_summary(
     kind: SessionType | None = None,
     sensitive: bool = False,
     allow_cloud: bool = False,
+    tags: str = "",
 ) -> Path:
     """Record and polish a new session for `summarize`; returns its file.
 
@@ -1380,6 +1427,7 @@ def _record_for_summary(
         opts.lang = lang
     if kind:
         opts.session_type = kind
+    opts.tags = tags or opts.tags
     opts.sensitive = opts.sensitive or sensitive
     opts.allow_cloud = opts.allow_cloud or allow_cloud
     if opts.no_llm:
@@ -1441,6 +1489,7 @@ def summarize(
     ] = llm.DEFAULT_URL,
     glossary: GlossaryOpt = None,
     session_type: TypeOpt = None,
+    tags: TagsOpt = "",
     sensitive: SensitiveOpt = False,
     allow_cloud: AllowCloudOpt = False,
 ) -> None:
@@ -1464,6 +1513,7 @@ def summarize(
     output_dir = _inherit(ctx, "output_dir", output_dir).expanduser().resolve()
     terms = _glossary_terms(_inherit(ctx, "glossary", glossary), output_dir)
     kind = _inherit(ctx, "session_type", session_type)
+    tags = _inherit(ctx, "tags", tags)
     sensitive = _inherit(ctx, "sensitive", sensitive)
     allow_cloud = _inherit(ctx, "allow_cloud", allow_cloud)
     with ExitStack() as stack:
@@ -1480,6 +1530,7 @@ def summarize(
             kind,
             sensitive,
             allow_cloud,
+            tags,
         )
         _done()
     _emit_stdout(summary)
@@ -1498,11 +1549,13 @@ def _summarize(
     kind: SessionType | None = None,
     sensitive: bool = False,
     allow_cloud: bool = False,
+    tags: str = "",
 ) -> str:
     """The body of `summarize`; returns the summary that was inserted."""
     imported = False
     if file is not None:
-        _refuse_original(file, output_dir)
+        _refuse_original(file)
+        file = file.resolve()  # see polish
     if file is None:
         file = _record_for_summary(
             ctx,
@@ -1516,13 +1569,15 @@ def _summarize(
             kind,
             sensitive,
             allow_cloud,
+            tags,
         )
         allow_cloud = True  # consent, if it was needed, was given before the recording
-    elif imported := not file.resolve().is_relative_to(output_dir):
-        file = _import_external(file, output_dir, lang, kind, sensitive)
+    elif imported := not file.is_relative_to(output_dir):
+        file = _import_external(file, output_dir, lang, kind, sensitive, tags)
         _update_index(output_dir)
     else:
         _refuse_sensitive_flag(sensitive)
+        _refuse_own_tags(ctx, tags)
     text = file.read_text(encoding="utf-8")
     meta, transcript = parse_document(text)
     if not transcript:
@@ -1556,8 +1611,7 @@ def _summarize(
             _say(f"[dim]The imported file is kept: {file}[/]", soft_wrap=True)
         raise typer.Exit(1)
     meta["summary_model"] = llm.describe(backend.value, llm_model)
-    if tags := _run_tags(transcript, language, backend, llm_model, ollama_url, output_dir, meta):
-        meta["tags"] = format_tags(tags)
+    _run_tags(transcript, language, backend, llm_model, ollama_url, output_dir, meta)
     insert_summary(file, meta, text, summary)
     _update_index(output_dir)
     _say(f"[green]✔ Updated[/] {file}", soft_wrap=True)
@@ -1588,26 +1642,29 @@ def notes(
 
     Paste the text and press Ctrl+D on an empty line, or pipe it in: [bold]pbpaste | mic2md
     n[/]. You're asked for the date, language, type and meeting like when importing a file.
+    Front matter at the top of the text is used as the defaults for those questions.
     It lands in transcripts/<type>/YYYY-MM/ and in index.md; run `polish`, `summarize` or
     `tag` on it later if you want.
     """
     lang = _inherit(ctx, "lang", lang)
     output_dir = _inherit(ctx, "output_dir", output_dir).expanduser().resolve()
-    kind = _inherit(ctx, "session_type", session_type) or DEFAULT_TYPE
+    kind = _inherit(ctx, "session_type", session_type)
     if _interactive():
         console.print("Paste the transcript, then press [bold]Ctrl+D[/] on an empty line.")
     body = sys.stdin.read()
-    if not body.strip():
+    if not split_front_matter(body)[1].strip():
         console.print("[red]Nothing pasted; no file saved.[/]")
         raise typer.Exit(1)
-    when, front = _ask_front_matter(
-        {}, datetime.now().astimezone(), lang.value if lang else "en", kind
+    path = _import_text(
+        body,
+        output_dir,
+        datetime.now().astimezone(),
+        lang,
+        kind,
+        _inherit(ctx, "sensitive", sensitive),
+        _inherit(ctx, "tags", tags),
+        source="pasted",
     )
-    front["source"] = "pasted"
-    if _inherit(ctx, "sensitive", sensitive):
-        front["sensitive"] = "true"
-    front.update(_own_tags(_inherit(ctx, "tags", tags)))
-    path = import_document(output_dir, when, front, body)
     _update_index(output_dir)
     console.print(f"[green]✔ Saved[/] {path}", soft_wrap=True)
 
@@ -1651,16 +1708,15 @@ def tag(
     output_dir = _inherit(ctx, "output_dir", output_dir).expanduser()
     allow_cloud = _inherit(ctx, "allow_cloud", allow_cloud)
     _refuse_sensitive_flag(_inherit(ctx, "sensitive", False))
-    targets = list(files or [])
-    for path in targets:
-        _refuse_original(path, output_dir)
-    named = set(targets)
+    _refuse_own_tags(ctx, _inherit(ctx, "tags", ""))
+    for path in files or []:
+        _refuse_original(path)
+    # Resolved, so a file named in another way isn't done twice, and a link isn't replaced.
+    named = dict.fromkeys(path.resolve() for path in files or [])
+    targets = list(named)
     if all_untagged:
-        targets += [
-            output_dir / e.path
-            for e in index.collect(output_dir)
-            if e.needs_tags and output_dir / e.path not in named
-        ]
+        found = (output_dir / e.path for e in index.collect(output_dir) if e.needs_tags)
+        targets = list(dict.fromkeys([*named, *(path.resolve() for path in found)]))
     if not targets:
         console.print("Nothing to tag. Pass session files, or --all for every untagged session.")
         raise typer.Exit()
@@ -1682,11 +1738,10 @@ def tag(
             failed += ask
             continue
         language = meta.get("language", "en")
-        tags = _run_tags(transcript, language, backend, llm_model, ollama_url, output_dir, meta)
-        if not tags:
+        if not _run_tags(transcript, language, backend, llm_model, ollama_url, output_dir, meta):
             failed += 1
             continue
-        update_front_matter(path, {**meta, "tags": format_tags(tags)})
+        update_front_matter(path, meta)
     _update_index(output_dir)
     if failed:
         raise typer.Exit(1)

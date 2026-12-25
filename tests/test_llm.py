@@ -22,6 +22,7 @@ def _mock(monkeypatch, handler):
     real = httpx.Client
 
     def stream(method, url, **kw):
+        kw.pop("trust_env", None)  # an argument of httpx.stream, not of Client.stream
         return real(transport=httpx.MockTransport(handler)).stream(method, url, **kw)
 
     def get(url, **kw):
@@ -259,3 +260,97 @@ def test_notes_and_tags_wording_fits_every_type():
 )
 def test_leaves_machine(backend, model, url, leaves):
     assert llm.leaves_machine(backend, model, url) is leaves
+
+
+class _Server:
+    """A real HTTP server on this machine, for what a mocked transport would hide."""
+
+    def __init__(self, models=()):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        requests = self.requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def _reply(self, data):
+                body = json.dumps(data).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                requests.append(self.path)
+                self._reply({"models": list(models)})
+
+            def do_POST(self):
+                requests.append(self.path)
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self._reply({"message": {"content": "# T"}, "done": True})
+
+            def log_message(self, *args):
+                pass
+
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.mark.parametrize("variable", ["HTTP_PROXY", "http_proxy", "ALL_PROXY"])
+def test_local_ollama_is_never_called_through_a_proxy(monkeypatch, variable):
+    for name in ("HTTP_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    with _Server() as proxy, _Server([{"name": "m"}]) as ollama:
+        monkeypatch.setenv(variable, proxy.url)
+        llm.check(ollama.url, "m")
+        assert llm.is_remote_model(ollama.url, "m") is False
+        assert llm.polish("SECRET", "en", model="m", url=ollama.url) == "# T"
+        assert proxy.requests == []
+        assert ollama.requests == ["/api/tags", "/api/tags", "/api/chat"]
+        # Another computer may well need the proxy.
+        assert llm.polish("x", "en", model="m", url="http://ollama.invalid:1") == "# T"
+        assert len(proxy.requests) == 1
+
+
+def test_remote_model_behind_a_local_name(monkeypatch):
+    models = [
+        {"name": "my-notes:latest", "remote_model": "gpt-oss:120b", "remote_host": "https://x"},
+        {"name": "qwen:9b"},
+    ]
+    _mock(monkeypatch, lambda r: httpx.Response(200, json={"models": models}))
+    assert llm.is_remote_model("localhost", "my-notes")
+    assert llm.is_remote_model("localhost", "My-Notes:latest")
+    assert not llm.is_remote_model("localhost", "qwen:9b")
+    with pytest.raises(llm.LLMError, match="not installed"):
+        llm.is_remote_model("localhost", "other")
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        lambda r: httpx.Response(500),
+        lambda r: httpx.Response(200, content=b"no json"),
+        lambda r: httpx.Response(200, json=[]),
+        lambda r: httpx.Response(200, json={"models": None}),
+    ],
+)
+def test_remote_model_lookup_never_guesses(monkeypatch, response):
+    _mock(monkeypatch, response)
+    with pytest.raises(llm.LLMError, match="didn't say"):
+        llm.is_remote_model("localhost", "m")
+
+
+def test_destination_names_the_host_without_the_password():
+    url = "http://me:hunter2@gpu.example.com:11434"
+    assert llm.destination("ollama", "m", url) == "m on gpu.example.com"
+    assert "could not be read" in llm.destination("ollama", "m", "http://x:port")
+    assert llm.destination("claude", "sonnet", url) == "sonnet (claude -p)"
+    assert "cloud model" in llm.destination("ollama", "x:cloud", "localhost")

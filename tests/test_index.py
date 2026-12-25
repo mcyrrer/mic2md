@@ -191,25 +191,53 @@ def test_migrate_flat_stopped_halfway_is_completed_or_undone(tmp_path, monkeypat
 
     from mic2md.writer import raw_path
 
-    old = _legacy(tmp_path, "transcripts/2026-09")
-    target = tmp_path / "transcripts/meeting/2026-09" / old.name
     real = index.Path.replace
+    for i, step in enumerate(("move fails", "killed after copy", "killed after move")):
+        root = tmp_path / str(i)
+        old = _legacy(root, "transcripts/2026-09")
+        target = root / "transcripts/meeting/2026-09" / old.name
 
-    def fail_on_session(self, to):
-        if self == old:
-            raise OSError("busy")
-        return real(self, to)
+        if step == "move fails":
 
-    with monkeypatch.context() as m:
-        m.setattr(index.Path, "replace", fail_on_session)
-        with pytest.raises(OSError):
-            index.migrate_flat(tmp_path)
-    assert old.exists() and raw_path(old).exists() and not raw_path(target).exists()
+            def fail_on_session(self, to, old=old):
+                if self == old:
+                    raise OSError("busy")
+                return real(self, to)
 
-    # Killed after the original moved: the next run moves the session file after it.
-    raw_path(old).replace(raw_path(target))
-    assert index.migrate_flat(tmp_path) == [target]
-    assert target.exists() and raw_path(target).exists()
+            with monkeypatch.context() as m:
+                m.setattr(index.Path, "replace", fail_on_session)
+                with pytest.raises(OSError):
+                    index.migrate_flat(root)
+            assert old.exists() and raw_path(old).exists() and not raw_path(target).exists()
+        else:
+            target.parent.mkdir(parents=True)
+            raw_path(target).write_bytes(raw_path(old).read_bytes())
+            if step == "killed after move":
+                old.replace(target)
+
+        index.migrate_flat(root)
+        assert target.exists() and raw_path(target).read_text() == "original\n", step
+        assert not old.parent.exists(), step
+
+
+def test_migrate_flat_never_joins_a_session_with_an_unrelated_original(tmp_path):
+    from mic2md.writer import raw_path
+
+    old = _legacy(tmp_path, "transcripts/2026-09")
+    raw_path(old).unlink()
+    target = tmp_path / "transcripts/meeting/2026-09" / old.name
+    target.parent.mkdir(parents=True)
+    raw_path(target).write_text("someone else\n")
+    assert index.migrate_flat(tmp_path) == []
+    assert old.exists() and raw_path(target).read_text() == "someone else\n"
+
+
+def test_migrate_flat_moves_originals_that_were_set_aside(tmp_path):
+    old = _legacy(tmp_path, "transcripts/2026-09")
+    old.with_name(f"{old.stem}.raw.1.md").write_text("older")
+    (target,) = index.migrate_flat(tmp_path)
+    assert target.with_name(f"{old.stem}.raw.1.md").read_text() == "older"
+    assert not old.parent.exists()
 
 
 def _file(root, name, front="", folder="transcripts/meeting/2026-09"):
@@ -269,10 +297,12 @@ def test_find_session_only_returns_sessions_under_transcripts(tmp_path):
         assert index.find_session(tmp_path, bad) is None, bad
 
 
-def test_find_session_prefers_the_current_layout(tmp_path):
-    _file(tmp_path, "2026-09-01T10-00-00", folder="transcripts/2026-09")
-    new = _file(tmp_path, "2026-09-01T10-00-00")
-    assert index.find_session(tmp_path, "2026-09-01T10-00-00") == new
+def test_find_session_returns_none_when_the_id_is_ambiguous(tmp_path):
+    name = "2026-09-01T10-00-00"
+    f = _file(tmp_path, name)
+    assert index.find_session(tmp_path, name) == f
+    _file(tmp_path, name, folder="transcripts/thoughts/2026-09")
+    assert index.find_session(tmp_path, name) is None
 
 
 def test_sensitive_sessions_are_neutral_everywhere_outside_their_file(tmp_path):
@@ -289,3 +319,43 @@ def test_sensitive_sessions_are_neutral_everywhere_outside_their_file(tmp_path):
     assert index.known_tags(tmp_path) == ["budget"]
     entry = index.collect(tmp_path)[1]
     assert entry.sensitive and not entry.needs_tags  # still known to be tagged already
+
+
+def test_collect_reads_long_front_matter_to_its_end(tmp_path):
+    people = ", ".join(f"Person {i} <p{i}@example.com>" for i in range(400))
+    front = f"meeting: Layoffs\nparticipants: {people}\ntags: [x]\n"
+    f = _file(tmp_path, "2026-09-01T10-00-00", front + "sensitive: true\n")
+    _file(tmp_path, "2026-09-02T10-00-00", front)
+    normal, private = index.collect(tmp_path)
+    assert normal.meeting == "Layoffs" and normal.tags == ["x"]
+    assert private.sensitive and private.meeting == index.PRIVATE_TITLE
+    assert private.path == f.relative_to(tmp_path)
+
+
+def test_unreadable_front_matter_is_listed_as_private(tmp_path):
+    f = _file(tmp_path, "2026-09-01T10-00-00")
+    f.write_text("---\nmeeting: Layoffs\nsensitive: true\n\nno closing line\n")
+    (entry,) = index.collect(tmp_path)
+    assert entry.sensitive and entry.meeting == index.PRIVATE_TITLE
+
+
+def test_collect_normalizes_tags(tmp_path):
+    _file(tmp_path, "2026-09-01T10-00-00", 'tags: ["#Q4 Budget", q4-budget, `<x>`]\n')
+    assert index.tag_counts(tmp_path) == [("q4-budget", 1), ("x", 1)]
+
+
+def test_collect_skips_what_find_session_refuses(tmp_path):
+    f = _file(tmp_path, "2026-09-01T10-00-00")
+    raw = f.with_name("2026-09-01T10-00-00.raw.md")
+    raw.write_text("raw")
+    outside = tmp_path / "outside.md"
+    outside.write_text("---\nmeeting: Outside\n---\nx\n")
+    (f.parent / "2026-09-02T10-00-00.md").symlink_to(outside)
+    (f.parent / "2026-09-03T10-00-00.md").symlink_to(raw)
+    (f.parent / "2026-09-04T10-00-00.md").symlink_to(tmp_path / "gone.md")
+    assert [e.path for e in index.collect(tmp_path)] == [f.relative_to(tmp_path)]
+
+
+def test_tags_model_says_that_the_llm_was_asked(tmp_path):
+    _file(tmp_path, "2026-09-01T10-00-00", "tags: [a]\nuser_tags: [a]\ntags_model: qwen\n")
+    assert not index.collect(tmp_path)[0].needs_tags

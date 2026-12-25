@@ -13,7 +13,6 @@ import subprocess
 import tempfile
 import threading
 from collections.abc import Callable
-from urllib.parse import urlsplit
 
 import httpx
 
@@ -196,21 +195,58 @@ def normalize_url(url: str) -> str:
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "::"}
 
 
+def _host(url: str) -> str | None:
+    """The host httpx would connect to (parsed by httpx, so both always agree)."""
+    try:
+        return httpx.URL(f"{normalize_url(url)}/api/chat").host
+    except httpx.InvalidURL:
+        return None
+
+
+def _is_local(url: str) -> bool:
+    return _host(url) in _LOCAL_HOSTS
+
+
+def _is_cloud_model(model: str) -> bool:
+    return model.strip().lower().endswith((":cloud", "-cloud"))
+
+
 def leaves_machine(backend: str, model: str = "", url: str = DEFAULT_URL) -> bool:
     """Whether a call with these settings sends its text to another computer.
 
     True for the cloud backends, but also for Ollama on another host and for Ollama's own cloud
-    models (``name:cloud``, ``name:120b-cloud``), which the local server passes on.
+    models (``name:cloud``, ``name:120b-cloud``), which the local server passes on. A cloud model
+    under another name is only known to the server: see ``is_remote_model``.
     """
-    if backend != OLLAMA:
-        return True
-    if model.strip().lower().endswith((":cloud", "-cloud")):
-        return True
+    return backend != OLLAMA or _is_cloud_model(model) or not _is_local(url)
+
+
+def is_remote_model(url: str, model: str, timeout: float = 3.0) -> bool:
+    """Whether the Ollama server passes ``model`` on to another one (``remote_host`` in its model
+    list, e.g. a copy of a cloud model under its own name). Raises LLMError if it can't tell."""
     try:
-        host = urlsplit(normalize_url(url)).hostname
-    except ValueError:
-        return True
-    return (host or "") not in _LOCAL_HOSTS
+        resp = httpx.get(
+            f"{normalize_url(url)}/api/tags", timeout=timeout, trust_env=not _is_local(url)
+        )
+        resp.raise_for_status()
+        listed = resp.json()["models"]
+        wanted = model.strip().lower()
+        for entry in listed:
+            if entry["name"].lower() in (wanted, f"{wanted}:latest"):
+                return bool(entry.get("remote_host") or entry.get("remote_model"))
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise LLMError(f"Ollama didn't say where the model runs ({type(e).__name__}).") from e
+    raise LLMError(f"Ollama model {model!r} is not installed.")
+
+
+def destination(backend: str, model: str, url: str) -> str:
+    """Where the text goes, for the consent question: names the host of a remote Ollama, without
+    any user name or password in the URL."""
+    if backend != OLLAMA:
+        return describe(backend, model)
+    if not _is_local(url):
+        return f"{model} on {_host(url) or 'an address that could not be read'}"
+    return f"{model} (a cloud model, through Ollama)"
 
 
 def check(url: str, model: str, timeout: float = 3.0, backend: str = OLLAMA) -> None:
@@ -221,7 +257,8 @@ def check(url: str, model: str, timeout: float = 3.0, backend: str = OLLAMA) -> 
         return
     url = normalize_url(url)
     try:
-        resp = httpx.get(f"{url}/api/tags", timeout=timeout)
+        # A proxy from the environment must not see calls to this machine.
+        resp = httpx.get(f"{url}/api/tags", timeout=timeout, trust_env=not _is_local(url))
         resp.raise_for_status()
     except httpx.HTTPError as e:
         raise OllamaError(
@@ -610,7 +647,11 @@ def _ollama_chat(
     parts: list[str] = []
     try:
         with httpx.stream(
-            "POST", f"{normalize_url(url)}/api/chat", json=payload, timeout=timeout
+            "POST",
+            f"{normalize_url(url)}/api/chat",
+            json=payload,
+            timeout=timeout,
+            trust_env=not _is_local(url),  # as in check()
         ) as resp:
             if resp.status_code >= 400:
                 resp.read()

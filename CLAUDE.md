@@ -74,15 +74,19 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
 - **UI goes to stderr** (`Console(stderr=True)`). stdout only gets the final document, and
   only when it isn't a TTY (`_emit_stdout`). Don't print anything else to stdout.
 - **Never lose transcript text.** Raw lines are appended to disk immediately. The final
-  rewrite goes through a `.tmp` file and `replace`. If Ollama fails for any reason, keep
+  rewrite goes through `writer.atomic_write` (temp file + `replace`; removes the temp file on
+  failure, new files are 0600, rewrites keep the mode). Use it for every whole-file write. If Ollama fails for any reason, keep
   the raw transcript and warn; don't crash. Raw text is only removed once a polish succeeded.
 - **Kept original**: `<name>.raw.md` beside the session (`writer.raw_path`/`read_raw`/`keep_raw`):
-  the raw lines, no front matter, no typed notes. Written before the polished file and never
-  overwritten. `polish` starts from it (`writer.polish_source`, which also decides whether the text
-  at hand *is* the original: a body with `llm_model` in the front matter isn't, so old polished
-  files get none). `index._SESSION_NAME` doesn't match the name, so it is never listed or served;
-  `migrate_flat` moves it with its session; commands refuse it as input
-  (`cli._refuse_original`). `--no-keep-raw` (`MIC2MD_KEEP_RAW=0`) turns it off.
+  the raw lines, no front matter, no typed notes. Written (and fsynced) before the polished file
+  and never overwritten, unless it is empty. `polish` starts from it (`writer.polish_source`, which
+  also decides whether the text at hand *is* the original: a body with `llm_model` in the front
+  matter isn't, so old polished files get none). A session *without* `llm_model` whose text differs
+  from its original has the newer text: that is polished, and the old original is set aside as
+  `<name>.raw.1.md` (`set_aside_raw`). `index._SESSION_NAME` doesn't match the name, so it is never listed or served;
+  `migrate_flat` copies originals first and removes them last, and doesn't move a session to a
+  place where another original already has its name. Commands refuse originals as input, wherever
+  they are and through links (`cli._refuse_original`), but a copy with another name is any file. `--no-keep-raw` (`MIC2MD_KEEP_RAW=0`) turns it off.
 - **Output layout**: `<output_dir>/transcripts/<type>/YYYY-MM/<name>.md` (`writer.session_path`) and
   `<output_dir>/index.md`, which is always regenerated from all session files' front matter
   (never edited incrementally) after each recording and by `mic2md reindex`. It has a
@@ -126,18 +130,27 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
 - **Your own tags**: `--tags` (`MIC2MD_TAGS`, on recording and `notes`) writes `tags:` and
   `user_tags:` when the file is created. `user_tags` is the subset an LLM pass may not replace;
   `_run_tags` returns `writer.merge_tags(user, llm)`, yours first, so every caller merges the same
-  way. `tag --all` picks sessions with no tags beyond `user_tags` (`index._needs_tags`).
+  way. On imports it is merged with tags in the file; on an existing session the option is refused
+  (`cli._refuse_own_tags`), but `MIC2MD_TAGS` is ignored there. A finished tag pass writes
+  `tags_model:`. `tag --all` picks sessions without it that have no tags beyond `user_tags`
+  (`index._needs_tags`).
 - **Sensitive sessions**: `--sensitive` (recordings, imports and `notes`) writes `sensitive: true`;
-  read it with `writer.is_sensitive`. The file name gets no slug, and `index.collect` hands out
+  read it only with `writer.is_sensitive`, which fails closed: any value but false/no/off/0 is a
+  yes, also an empty one, and `split_front_matter` sets the mark for front matter that starts but
+  can't be read. The file name gets no slug, and `index.collect` hands out
   `PRIVATE_TITLE` and no tags, so `index.md`, the web list, `tag_counts` and other notes' prompts
   never see the real ones. The real title belongs only in the session's own files.
 - **Cloud consent**: every command that calls the LLM must first ask `cli._may_send`. For a
   sensitive session whose text would leave the computer (`llm.leaves_machine`: claude, copilot,
-  Ollama on another host or an Ollama `*cloud` model) it needs `--allow-cloud` or a yes in the
+  Ollama on another host or an Ollama `*cloud` model; else `llm.is_remote_model` asks the server
+  whether it passes the model on, and no answer means nothing is sent) it needs `--allow-cloud` or a yes in the
   terminal, for that run only. Otherwise there is no LLM pass and the text stays as it is.
   Recording asks before it starts; `tag --all` skips such sessions without asking.
 - **Session id** = file name without `.md`. `index.find_session` is the only lookup by id; it
-  accepts nothing but names in the session format, and only files under `transcripts/`.
+  accepts nothing but names in the session format, only files under `transcripts/`, and no id that
+  two files share. `writer.free_session_path` keeps ids unique across the type folders.
+- **Local calls skip proxies**: httpx calls to an Ollama on this machine use `trust_env=False`, or
+  `HTTP_PROXY` and the macOS system proxy would get the text.
 - **Glossary**: `--glossary` / `<output_dir>/glossary.txt` (`cli._glossary_terms`,
   `transcriber.read_glossary`). `transcriber.build_vocabulary` joins meeting, participants and
   terms (≤600 chars) into `Transcriber.vocabulary`, which leads every Whisper prompt. The LLM
@@ -165,7 +178,8 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   `-` instead of `:`, plus a `-<slug>` suffix (`slugify_title`, lowercase-hyphenated, max 20
   chars) when a meeting title is known. `index._SESSION_NAME` and `migrate_flat` must accept
   both the bare and suffixed forms. Front matter is flat `key: value` lines (`render_front_matter`
-  turns line breaks in a value into spaces, so a title can't add keys). `parse_document`
+  turns line breaks in a value into spaces and breaks up `<!--`, so a title can't add keys or
+  markers; `split_front_matter` folds YAML block lists, as Obsidian writes tags, into `[a, b]`). `parse_document`
   depends on
   that format. It still reads the `<summary>Raw transcript</summary>` section that older
   polished files have; newer files contain only the polished body.

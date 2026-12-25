@@ -127,13 +127,16 @@ Index updated: ~/Documents/mic2md/index.md
   work as tags in Obsidian. `mic2md tag --all` tags older notes.
 - **Your own tags.** `--tags "q4 budget, hiring"` sets them when the recording starts. They come
   first in `tags:` and are also saved in `user_tags:`, so `polish`, `summarize` and `tag` only
-  replace the LLM's tags. To drop one of your own later, remove it from both lines.
+  replace the LLM's tags. It works for imports and `notes` too. For an existing session, edit
+  those two lines instead. To drop one of your own later, remove it from both lines.
 - **Sensitive sessions.** `--sensitive` keeps the title out of the file name, and `index.md` and
   the web list show "Private session" without tags. The text only goes to a cloud LLM (`claude`,
   `copilot`, Ollama on another computer or an Ollama cloud model) if you say yes in the terminal
-  or pass `--allow-cloud`; otherwise you keep the raw transcript. To mark an existing session, add
+  or pass `--allow-cloud`; otherwise you keep the raw transcript. With a local model, Ollama is
+  first asked whether it really runs here. To mark an existing session, add
   `sensitive: true` to its front matter and run `mic2md reindex` (its file name doesn't change).
-  The files themselves are not encrypted.
+  If front matter can't be read, the session is treated as sensitive. The files themselves are not
+  encrypted.
 - **Organized by type and month with an index.** Sessions go into
   `transcripts/<type>/YYYY-MM/` (e.g. `transcripts/meeting/2026-09/`) inside the output folder.
   `index.md` in the output folder has one table per month (date, time, type, title, tags), newest first, and a Tags section listing every tag with links to its notes.
@@ -225,7 +228,7 @@ Without a command, `mic2md` records, polishes and summarizes. `p` and `s` are sh
 | `--no-calendar` | `MIC2MD_NO_CALENDAR` | off | Skip the meeting lookup (Calendar, then a prompt if none is found) |
 | `--meeting` | `MIC2MD_MEETING` | | Meeting title for the session. Skips the calendar and the prompts; also used for the file name, Whisper's vocabulary and the glossary. Meetings only (ignored with `-T thoughts`) |
 | `--participants` | `MIC2MD_PARTICIPANTS` | | Comma-separated names, used with `--meeting` (or alone; then the title stays empty). Ignored with `-T thoughts` |
-| `--tags` | `MIC2MD_TAGS` | | Your own tags, comma-separated, at most 8. Kept when the LLM's tags are replaced. Also on `notes` |
+| `--tags` | `MIC2MD_TAGS` | | Your own tags, comma-separated, at most 8. Kept when the LLM's tags are replaced. Also on `polish`/`summarize` for imports, and on `notes` |
 | `--sensitive` | | off | Mark a new recording or import as sensitive (see Features). Also on `polish`/`summarize` for imports, and on `notes` |
 | `--allow-cloud` | | off | Let this run send sensitive sessions to a cloud LLM without asking. Also on `polish`, `summarize` and `tag` |
 | `--session-file` | | | Write the absolute path of the session file to this file as soon as it's created, so another program can follow the transcript |
@@ -270,6 +273,7 @@ whisper_model: large-v3-turbo
 meeting: Release planning
 participants: Anna Berg, Erik Lund
 tags: [release, login-bug, documentation]
+tags_model: qwen3.5:9b
 duration: 00:00:21
 llm_model: qwen3.5:9b
 ---
@@ -288,7 +292,9 @@ sentence (`[00:00:03] First we need to fix the login bug.`) and `(?)` after unce
 `mic2md polish FILE`.
 
 After a successful polish those raw lines are in `<name>.raw.md` in the same folder, without front
-matter or your typed notes. mic2md never changes that file once it exists. Files polished before
+matter or your typed notes. mic2md never changes that text once it exists. If a session that isn't
+polished yet has a newer text than its original (you edited it, say), `polish` uses the session's
+text and renames the old original to `<name>.raw.1.md`. Files polished before
 this was added have no original.
 
 `mic2md summarize` adds `summary_model:` to the front matter and puts the meeting notes

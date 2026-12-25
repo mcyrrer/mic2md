@@ -258,7 +258,8 @@ def test_tag_command_tags_untagged_sessions_and_keeps_body(tmp_path, monkeypatch
     assert result.exit_code == 0, result.output
     assert calls == ["tagging"]  # the already-tagged file is skipped
     assert untagged.read_text() == (
-        "---\nlanguage: en\nmeeting: M\ntags: [q4-budget, hiring]\n---\n\n" + body
+        "---\nlanguage: en\nmeeting: M\ntags: [q4-budget, hiring]\ntags_model: qwen3.5:9b\n---\n\n"
+        + body
     )
     assert "tags: [old]" in tagged.read_text()
     assert "`q4-budget` `hiring`" in (tmp_path / "index.md").read_text()
@@ -1207,10 +1208,17 @@ def test_commands_refuse_a_kept_original(tmp_path, monkeypatch, command):
 
     f = _raw_session(tmp_path, name="2026-09-23T10-00-00.raw.md")
     before = f.read_bytes()
+    link = f.with_name("link.md")
+    link.symlink_to(f)
+    others = [f.with_name("A.RAW.md"), f.with_name("a.raw.1.md")]
+    for other in others:
+        other.write_bytes(before)
     monkeypatch.setattr(cli, "_stream_llm", lambda *a, **k: pytest.fail("LLM called"))
-    result = _invoke(command, f, "-o", tmp_path)
-    assert result.exit_code == 2 and "kept original" in result.output
-    assert f.read_bytes() == before
+    for path in (f, link, *others):
+        for out in (tmp_path, tmp_path / "elsewhere"):
+            result = _invoke(command, path, "-o", out)
+            assert result.exit_code == 2 and "kept original" in result.output
+            assert f.read_bytes() == path.read_bytes() == before
 
 
 def test_recording_keeps_the_original_unless_turned_off(tmp_path, monkeypatch):
@@ -1346,6 +1354,7 @@ def llm_calls(monkeypatch):
 
     monkeypatch.setattr(cli.llm, "chat", chat)
     monkeypatch.setattr(cli.llm, "check", lambda *a, **k: None)
+    monkeypatch.setattr(cli.llm, "is_remote_model", lambda *a, **k: False)
     monkeypatch.setattr(cli, "_ask", lambda *a, **k: pytest.fail("prompted"))
     return calls
 
@@ -1515,3 +1524,183 @@ def test_no_llm_recording_never_asks_for_consent(tmp_path, monkeypatch, llm_call
     with ExitStack() as stack:
         writer, _ = cli._record(opts, cli.Backend.claude, "m", "u", tmp_path / "o", stack=stack)
     assert llm_calls == [] and "We ship on Friday." in writer.path.read_text()
+
+
+@pytest.mark.parametrize("command", ["polish", "summarize", "tag"])
+@pytest.mark.parametrize(
+    "front",
+    [
+        "\ufeff---\nsensitive: true\n---\n",
+        "---\nSensitive: true\n---\n",
+        "---\nsensitive:\n---\n",
+        "---\ndate: 2026-09-23T10:00:00\nsensitive: true\n",
+    ],
+    ids=["bom", "capital", "empty", "never closed"],
+)
+def test_cloud_gate_fails_closed(tmp_path, llm_calls, command, front):
+    f = _raw_session(tmp_path)
+    f.write_text(front + "\nsecret words\n", encoding="utf-8")
+    assert _invoke(command, f, "-o", tmp_path, "-b", "claude").exit_code == 1
+    assert llm_calls == []
+
+
+@pytest.mark.parametrize("lookup", ["remote", "fails"])
+@pytest.mark.parametrize("command", ["polish", "summarize", "tag"])
+def test_sensitive_session_and_a_local_name_for_a_remote_model(
+    tmp_path, monkeypatch, llm_calls, command, lookup
+):
+    from mic2md import cli
+
+    def ask_server(url, model):
+        if lookup == "fails":
+            raise cli.llm.LLMError("no answer")
+        return True
+
+    monkeypatch.setattr(cli.llm, "is_remote_model", ask_server)
+    f = _raw_session(tmp_path, meta=SENSITIVE)
+    assert _invoke(command, f, "-o", tmp_path, "--llm", "my-notes").exit_code == 1
+    assert llm_calls == []
+    # Other sessions don't need the lookup.
+    normal = _raw_session(tmp_path, name="2026-09-24T10-00-00.md")
+    assert _invoke(command, normal, "-o", tmp_path, "--llm", "my-notes").exit_code == 0
+
+
+def test_consent_question_names_the_host_but_not_the_password(tmp_path, monkeypatch, llm_calls):
+    from mic2md import cli
+
+    asked = []
+    monkeypatch.setattr(cli, "_interactive", lambda: True)
+    monkeypatch.setattr(cli, "_ask", lambda q, default="": asked.append(q) or "n")
+    f = _raw_session(tmp_path, meta=SENSITIVE)
+    url = "http://me:hunter2@gpu.example.com:11434"
+    result = _invoke("polish", f, "-o", tmp_path, "--ollama-url", url)
+    assert "gpu.example.com" in asked[0] and "hunter2" not in asked[0] + result.output
+
+
+def _everything(out):
+    return "\n".join(p.read_text() for p in out.rglob("*.md"))
+
+
+def test_edit_after_a_stopped_polish_is_polished_and_the_old_original_kept(tmp_path, llm_calls):
+    from mic2md.writer import keep_raw, read_raw
+
+    f = _raw_session(tmp_path)
+    keep_raw(f, RAW_BODY)  # stopped here, before the polished text was written
+    f.write_text(f.read_text() + "\nADDED LATER\n")
+
+    result = _invoke("polish", f, "-o", tmp_path)
+
+    assert result.exit_code == 0 and "2026-09-23T10-00-00.raw.1.md" in result.output
+    assert "ADDED LATER" in str(llm_calls[0])
+    assert read_raw(f) == RAW_BODY + "\n\nADDED LATER"
+    assert f.with_name("2026-09-23T10-00-00.raw.1.md").read_text() == RAW_BODY + "\n"
+    assert "raw.1" not in (tmp_path / "index.md").read_text()
+    # Now it is an ordinary polished session again.
+    assert _invoke("polish", f, "-o", tmp_path).exit_code == 0
+    assert not f.with_name("2026-09-23T10-00-00.raw.2.md").exists()
+
+
+@pytest.mark.parametrize("flag", ["--keep-raw", "--no-keep-raw"])
+def test_unrelated_original_beside_a_session_is_set_aside(tmp_path, llm_calls, flag):
+    from mic2md.writer import raw_path, read_raw
+
+    f = _raw_session(tmp_path)
+    raw_path(f).write_text("something else\n")
+    assert _invoke("polish", f, "-o", tmp_path, flag).exit_code == 0
+    assert "something else" not in str(llm_calls)
+    assert "something else" in _everything(tmp_path)
+    assert read_raw(f) == (RAW_BODY if flag == "--keep-raw" else None)
+
+
+def test_failed_polish_leaves_a_differing_original_in_place(tmp_path, monkeypatch):
+    from mic2md.writer import raw_path
+
+    f = _raw_session(tmp_path)
+    raw_path(f).write_text("something else\n")
+    _fake_polish(monkeypatch, None)
+    assert _invoke("polish", f, "-o", tmp_path).exit_code == 1
+    assert raw_path(f).read_text() == "something else\n"
+    assert not list(f.parent.glob("*.raw.1.md"))
+
+
+def test_empty_original_is_filled_by_polish(tmp_path, llm_calls):
+    from mic2md.writer import raw_path
+
+    f = _raw_session(tmp_path)
+    raw_path(f).write_text("")
+    assert _invoke("polish", f, "-o", tmp_path).exit_code == 0
+    assert raw_path(f).read_text() == RAW_BODY + "\n"
+
+
+@pytest.mark.parametrize("command", ["polish", "summarize"])
+def test_own_tags_on_imports(tmp_path, llm_calls, command):
+    ext = tmp_path / "ext.md"
+    ext.write_text("---\nuser_tags: [theirs]\ntags: [theirs, old]\n---\nWe ship.\n")
+    for i, args in enumerate(([command, ext, "--tags", "Mine"], ["--tags", "Mine", command, ext])):
+        out = tmp_path / str(i)
+        assert _invoke(*args, "-o", out).exit_code == 0
+        assert _meta(_only_session(out))["user_tags"] == "[mine, theirs]"
+        assert _meta(_only_session(out))["tags"] == "[mine, theirs, llm-tag]"
+
+
+@pytest.mark.parametrize("command", ["polish", "summarize", "tag"])
+def test_own_tags_on_an_existing_session_are_refused(tmp_path, monkeypatch, llm_calls, command):
+    f = _raw_session(tmp_path)
+    before = f.read_bytes()
+    result = _invoke("--tags", "mine", command, f, "-o", tmp_path)
+    assert result.exit_code == 2 and "user_tags:" in result.output
+    assert llm_calls == [] and f.read_bytes() == before
+    # A default from the environment is for new sessions, so it doesn't stop anything.
+    monkeypatch.setenv("MIC2MD_TAGS", "mine")
+    assert _invoke(command, f, "-o", tmp_path).exit_code == 0
+    assert "user_tags" not in _meta(f)
+
+
+def test_tags_after_summarize_reach_the_recording(tmp_path, monkeypatch):
+    _stub_recording(tmp_path, monkeypatch)
+    out = tmp_path / "out"
+    assert _invoke("--no-calendar", "summarize", "--tags", "mine", "-o", out).exit_code == 0
+    assert _meta(_only_session(out))["user_tags"] == "[mine]"
+
+
+def test_notes_with_front_matter_keeps_its_meaning(tmp_path):
+    front = "date: 2026-01-02 10:00\nmeeting: Layoffs\nsensitive: true\ntags:\n  - hr\n"
+    pasted = f"---\n{front}---\n\nHi.\n"
+    result = _invoke("notes", "-o", tmp_path, "--tags", "mine", input=pasted)
+    assert result.exit_code == 0, result.output
+    f = _only_session(tmp_path)
+    meta = _meta(f)
+    assert f.name == "2026-01-02T10-00-00.md"
+    assert meta["sensitive"] == "true" and meta["tags"] == "[mine, hr]"
+    assert f.read_text().count("Layoffs") == 1 and f.read_text().count("---\n") == 2
+    assert "Layoffs" not in (tmp_path / "index.md").read_text()
+
+    assert _invoke("notes", "-o", tmp_path / "x", input="---\na: b\n---\n\n").exit_code == 1
+
+
+def test_tag_all_does_not_repeat_when_the_llm_adds_nothing(tmp_path, llm_calls):
+    f = _raw_session(tmp_path, meta="tags: [llm-tag]\nuser_tags: [llm-tag]\n")
+    for _ in range(3):
+        assert _invoke("tag", "--all", "-o", tmp_path).exit_code == 0
+    assert len(llm_calls) == 1
+    assert _meta(f)["tags"] == "[llm-tag]" and _meta(f)["tags_model"]
+
+
+def test_tag_does_each_file_once_and_keeps_links(tmp_path, monkeypatch, llm_calls):
+    f = _raw_session(tmp_path)
+    link = tmp_path / "link.md"
+    link.symlink_to(f)
+    monkeypatch.chdir(tmp_path)
+    assert _invoke("tag", f.relative_to(tmp_path), link, "--all", "-o", tmp_path).exit_code == 0
+    assert len(llm_calls) == 1
+    assert link.is_symlink() and _meta(f)["tags"] == "[llm-tag]"
+
+
+@pytest.mark.parametrize("command", ["polish", "summarize"])
+def test_a_link_to_a_session_is_not_replaced(tmp_path, llm_calls, command):
+    f = _raw_session(tmp_path)
+    link = tmp_path / "link.md"
+    link.symlink_to(f)
+    assert _invoke(command, link, "-o", tmp_path).exit_code == 0
+    assert link.is_symlink() and "LLM text." in f.read_text()
+    assert not (tmp_path / "link.raw.md").exists()

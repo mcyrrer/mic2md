@@ -14,11 +14,13 @@ from mic2md.writer import (
     MAX_TAGS,
     TRANSCRIPTS_DIR,
     SessionType,
+    atomic_write,
+    is_raw_path,
     is_sensitive,
-    merge_tags,
-    parse_document,
+    normalize_tags,
+    originals,
     parse_tags,
-    raw_path,
+    read_front_matter,
     session_type,
     user_tags,
 )
@@ -50,31 +52,41 @@ def _started(meta: dict[str, str], path: Path) -> datetime:
 
 
 def _needs_tags(meta: dict[str, str]) -> bool:
-    """Whether `tag --all` should tag the session: it has no tags beyond the user's own.
+    """Whether `tag --all` should tag the session: the LLM hasn't been asked for tags yet.
 
-    Your own tags say nothing about whether the LLM has been asked, so a session with only those
-    counts as untagged. If they already fill the list, the LLM can't add anything.
+    ``tags_model:`` says that it has, also when it only came up with tags the user already had.
+    Files from before that key are judged by their tags: the user's own say nothing about the LLM,
+    any other tag does. If the user's fill the list, the LLM can't add anything.
     """
-    own = merge_tags(user_tags(meta), [])
-    shown = merge_tags(parse_tags(meta.get("tags", "")), [])
-    return len(own) < MAX_TAGS and set(shown) <= set(own)
+    own = normalize_tags(user_tags(meta))
+    shown = normalize_tags(parse_tags(meta.get("tags", "")))
+    return not meta.get("tags_model") and len(own) < MAX_TAGS and set(shown) <= set(own)
+
+
+def _is_session(path: Path, transcripts: Path) -> bool:
+    """A file in the session format that really is under ``transcripts/``, not a link out of it
+    or to a kept original."""
+    return bool(
+        _SESSION_NAME.match(path.name)
+        and path.is_file()
+        and path.resolve().is_relative_to(transcripts.resolve())
+        and not is_raw_path(path)
+    )
 
 
 def find_session(output_dir: Path, session_id: str) -> Path | None:
     """The file of the session with this id (its file name without ``.md``), or None.
 
     Only names in the session format are looked for, so an id can't contain a path, and only
-    files that really are under ``transcripts/`` are returned.
+    files that really are under ``transcripts/`` are returned. If two sessions share the id
+    (possible in folders from older versions) neither is, rather than the wrong one.
     """
     name = session_id + ".md"
     if not _SESSION_NAME.match(name):
         return None
     root = output_dir / TRANSCRIPTS_DIR
-    # Deepest first: transcripts/<type>/YYYY-MM/ wins over the older transcripts/YYYY-MM/.
-    for path in sorted(root.rglob(name), key=lambda p: (-len(p.parts), p)):
-        if path.is_file() and path.resolve().is_relative_to(root.resolve()):
-            return path
-    return None
+    found = [p for p in root.rglob(name) if _is_session(p, root)]
+    return found[0] if len(found) == 1 else None
 
 
 def collect(output_dir: Path) -> list[Entry]:
@@ -84,13 +96,11 @@ def collect(output_dir: Path) -> list[Entry]:
     entries (``index.md``, the web list, tag suggestions, the tagger's prompt) can show them.
     """
     entries = []
-    for path in (output_dir / TRANSCRIPTS_DIR).rglob("*.md"):
-        if not _SESSION_NAME.match(path.name):
+    root = output_dir / TRANSCRIPTS_DIR
+    for path in root.rglob("*.md"):
+        if not _is_session(path, root):
             continue
-        # Only the front matter is needed; it sits at the top of the file.
-        with path.open(encoding="utf-8") as fh:
-            head = fh.read(4096)
-        meta, _ = parse_document(head)
+        meta = read_front_matter(path)
         try:
             started = _started(meta, path)
         except ValueError:
@@ -101,7 +111,7 @@ def collect(output_dir: Path) -> list[Entry]:
                 started,
                 PRIVATE_TITLE if sensitive else meta.get("meeting", ""),
                 path.relative_to(output_dir),
-                [] if sensitive else parse_tags(meta.get("tags", "")),
+                [] if sensitive else normalize_tags(parse_tags(meta.get("tags", ""))),
                 session_type(meta),
                 _needs_tags(meta),
                 sensitive,
@@ -183,32 +193,60 @@ def known_tags(output_dir: Path, limit: int = 150) -> list[str]:
 def update(output_dir: Path) -> Path:
     """Rebuild ``index.md`` from every session file and write it atomically."""
     path = output_dir / INDEX_FILE
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(render(collect(output_dir)), encoding="utf-8")
-    tmp.replace(path)
+    atomic_write(path, render(collect(output_dir)))
     return path
 
 
-def _move_session(path: Path, target: Path) -> bool:
-    """Move a session file together with its original; False if either target is taken.
+def _same_content(a: Path, b: Path) -> bool:
+    return a.read_bytes() == b.read_bytes()
 
-    The original goes first: if this stops halfway, the next run moves the session file after
-    it. The other way around, the original would stay behind.
+
+def _move_session(path: Path, target: Path) -> bool:
+    """Move a session file together with its originals; False if a target name is taken.
+
+    The originals are copied first and removed last, so stopping at any point leaves both files
+    of the pair in the same folder, and the next run finishes the move. An original already at the
+    target is therefore either such a copy or belongs to something else; then nothing moves, since
+    the session would end up beside a text that isn't its own.
     """
-    raw, raw_target = raw_path(path), raw_path(target)
-    if target.exists() or (raw.exists() and raw_target.exists()):
+    pairs = [(raw, target.with_name(raw.name)) for raw in originals(path)]
+    beside_target = set(originals(target))
+    if target.exists() or beside_target - {new for _, new in pairs}:
+        return False
+    if any(new in beside_target and not _same_content(raw, new) for raw, new in pairs):
         return False
     target.parent.mkdir(parents=True, exist_ok=True)
-    raw_moved = raw.exists()
-    if raw_moved:
-        raw.replace(raw_target)
+    copied = []
     try:
+        for raw, new in pairs:
+            if new not in beside_target:
+                atomic_write(new, raw.read_bytes(), sync=True, mode=raw.stat().st_mode & 0o777)
+                copied.append(new)
         path.replace(target)
     except OSError:
-        if raw_moved:
-            raw_target.replace(raw)
+        for new in copied:
+            new.unlink(missing_ok=True)
         raise
+    for raw, _ in pairs:
+        raw.unlink()
     return True
+
+
+def _remove_moved_originals(folder: Path, transcripts: Path) -> None:
+    """Remove originals whose session was moved by a run that stopped before removing them."""
+    for raw in sorted(folder.glob("*.md")):
+        session = raw.with_name(raw.name.split(".", 1)[0] + ".md")
+        m = _SESSION_NAME.match(session.name)
+        if not m or not is_raw_path(raw) or session.exists():
+            continue
+        moved = _migrated(transcripts, m.group(1), session.name)
+        copy = moved.with_name(raw.name)
+        if moved.exists() and copy.exists() and _same_content(raw, copy):
+            raw.unlink()
+
+
+def _migrated(transcripts: Path, stamp: str, name: str) -> Path:
+    return transcripts / DEFAULT_TYPE.value / stamp[:7] / name
 
 
 def migrate_flat(output_dir: Path) -> list[Path]:
@@ -216,8 +254,8 @@ def migrate_flat(output_dir: Path) -> list[Path]:
 
     Older layouts: files directly in the output folder, and ``transcripts/YYYY-MM/`` (from
     before session types; all of those were meetings). Files are moved, never rewritten, and
-    a file whose target already exists stays where it is. A session's original
-    (``<id>.raw.md``) moves with it, and isn't listed in the result.
+    a file whose target name is taken stays where it is. A session's originals
+    (``<id>.raw.md``) move with it, and aren't listed in the result.
     """
     transcripts = output_dir / TRANSCRIPTS_DIR
     legacy_months = sorted(
@@ -231,10 +269,11 @@ def migrate_flat(output_dir: Path) -> list[Path]:
         m = _SESSION_NAME.match(path.name)
         if not m:
             continue
-        started = datetime.strptime(m.group(1), "%Y-%m-%dT%H-%M-%S")
-        target = transcripts / DEFAULT_TYPE.value / f"{started:%Y-%m}" / path.name
+        target = _migrated(transcripts, m.group(1), path.name)
         if _move_session(path, target):
             moved.append(target)
+    for d in (output_dir, *legacy_months):
+        _remove_moved_originals(d, transcripts)
     for d in legacy_months:
         if not any(d.iterdir()):
             d.rmdir()

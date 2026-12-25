@@ -1,4 +1,8 @@
+import os
 from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
 
 from mic2md.writer import (
     SessionWriter,
@@ -263,8 +267,6 @@ def test_import_document_uses_type_folder(tmp_path):
 
 
 def test_finalize_keeps_original_before_polished_text(tmp_path, monkeypatch):
-    import pytest
-
     from mic2md import writer
 
     start = datetime(2026, 9, 23, 20, 0, 0)
@@ -360,9 +362,9 @@ def test_sensitive_sessions_have_no_title_in_the_file_name(tmp_path):
 def test_is_sensitive_doubts_in_favour_of_yes():
     from mic2md.writer import is_sensitive
 
-    for value in ("true", "True", '"true"', "yes", "1", "maybe"):
+    for value in ("true", "True", '"true"', "yes", "1", "maybe", "", "null", "false # why"):
         assert is_sensitive({"sensitive": value}), value
-    for meta in ({}, {"sensitive": ""}, {"sensitive": "false"}, {"sensitive": "No"}):
+    for meta in ({}, {"sensitive": "false"}, {"sensitive": "No"}, {"Sensitive": "'off'"}):
         assert not is_sensitive(meta), meta
 
 
@@ -378,3 +380,186 @@ def test_front_matter_values_cannot_add_lines(tmp_path):
         assert body == "\nreal body\n"
     # Anything else in a value is left as it is, such as two spaces in a path.
     assert "source: /a  b.md\n" in render_front_matter({"source": "/a  b.md"})
+
+
+MARKED = {
+    "bom": "\ufeff---\nsensitive: true\n---\nbody\n",
+    "space after opening": "--- \nsensitive: true\n---\nbody\n",
+    "space after closing": "---\nsensitive: true\n---\t \nbody\n",
+    "blank lines first": "\n \n---\nsensitive: true\n---\nbody\n",
+    "closing at end of file": "---\nsensitive: true\n---",
+    "capitals": "---\nSensitive: true\n---\nbody\n",
+    "quoted key": '---\n"sensitive": true\n---\nbody\n',
+    "list item": "---\nmeeting:\n- sensitive: true\n---\nbody\n",
+    "block list": "---\nsensitive:\n  - true\n---\nbody\n",
+    "yes then no": "---\nsensitive: true\nsensitive: false\n---\nbody\n",
+    "no then yes": "---\nsensitive: false\nSENSITIVE: true\n---\nbody\n",
+    "empty": "---\nsensitive:\n---\nbody\n",
+    "unknown value": "---\nsensitive: n\n---\nbody\n",
+    "never closed": "---\ndate: x\nsensitive: true\n\nbody\n",
+    "closed by the document's own line": (
+        "---\ndate: x\n\n<!-- mic2md:summary -->\nS\n<!-- /mic2md:summary -->\n\n---\n\nbody\n"
+    ),
+    "flow mapping": "---\n{date: x, sensitive: true}\n---\nbody\n",
+    "no keys": "---\njust text\n---\nbody\n",
+}
+
+
+@pytest.mark.parametrize("name", MARKED)
+def test_sensitive_mark_fails_closed(tmp_path, name):
+    from mic2md.writer import is_sensitive, read_front_matter, split_front_matter
+
+    path = tmp_path / "x.md"
+    path.write_text(MARKED[name], encoding="utf-8")
+    meta, body = split_front_matter(path.read_text(encoding="utf-8"))
+    assert is_sensitive(meta) and is_sensitive(read_front_matter(path))
+    assert body == "" or body.endswith("body\n")
+
+
+def test_text_without_front_matter_is_not_sensitive():
+    from mic2md.writer import is_sensitive, split_front_matter
+
+    for text in ("", "body", "# T\n\n---\nx: y\n---\n", "-----\nx\n", "---\na: b\n---\nx"):
+        assert not is_sensitive(split_front_matter(text)[0]), text
+
+
+def test_unreadable_front_matter_loses_no_text(tmp_path):
+    from mic2md.writer import split_front_matter, update_front_matter
+
+    for name in ("never closed", "closed by the document's own line", "no keys"):
+        path = tmp_path / "x.md"
+        path.write_text(MARKED[name])
+        meta, body = split_front_matter(MARKED[name])
+        assert body == MARKED[name]
+        update_front_matter(path, meta)
+        assert path.read_text() == "---\nsensitive: true\n---\n\n" + MARKED[name]
+
+
+def test_existing_files_round_trip_unchanged(tmp_path):
+    from mic2md.writer import split_front_matter, update_front_matter
+
+    text = (
+        "---\ndate: 2026-09-23T20:00:00+02:00\nlanguage: sv\nmeeting: Q4: plan  B\n"
+        "participants: Ada, Bo\ntags: [a, b-c]\nsource: /x/a  b.md\nsensitive: true\nempty:\n"
+        "---\n\n# Åäö\n\nText.\n\n---\n\n- item: x\n"
+    )
+    path = tmp_path / "x.md"
+    path.write_text(text, encoding="utf-8")
+    update_front_matter(path, split_front_matter(text)[0])
+    assert path.read_text(encoding="utf-8") == text
+
+
+def test_block_lists_become_the_flat_form():
+    from mic2md.writer import parse_tags, split_front_matter
+
+    meta, body = split_front_matter(
+        "---\ntags:\n  - q4\n  - 'my tag'\nuser_tags:\n- q4\nparticipants:\n  - Ada\n"
+        '  - "Bo Ek"\naliases:\n  - "a, b"\nlast: x\n---\nbody'
+    )
+    assert parse_tags(meta["tags"]) == ["q4", "my tag"]
+    assert meta["user_tags"] == "[q4]" and meta["participants"] == "Ada, Bo Ek"
+    assert meta["aliases"] == '["a, b"]' and meta["last"] == "x" and body == "body"
+
+
+def test_markers_in_front_matter_are_not_the_documents():
+    from mic2md.writer import extract_notes, extract_summary, format_notes, render_front_matter
+
+    body = "\n<!-- mic2md:summary -->\nreal\n<!-- /mic2md:summary -->\n\n---\n\nbody\n\n"
+    body += format_notes(["[00:00:01] n"], "en")
+    title = "Q4 <!-- mic2md:summary --> <!-- mic2md:notes -->"
+    assert "<!--" not in render_front_matter({"meeting": title})
+    # Also in a file from before that rule.
+    for front in (render_front_matter({"meeting": title}), f"---\nmeeting: {title}\n---\n"):
+        assert extract_summary(front + body) == "real"
+        assert extract_notes(front + body) == ["[00:00:01] n"]
+
+
+def test_empty_original_does_not_block_a_real_one(tmp_path):
+    from mic2md.writer import keep_raw, raw_path, read_raw
+
+    session = tmp_path / "2026-09-23T20-00-00.md"
+    raw_path(session).write_text("\n")
+    keep_raw(session, "words")
+    assert read_raw(session) == "words"
+
+
+def _mode(path):
+    return path.stat().st_mode & 0o777
+
+
+def test_files_are_private_and_rewrites_keep_the_mode(tmp_path, monkeypatch):
+    from mic2md import writer
+
+    old = os.umask(0o022)
+    try:
+        start = datetime(2026, 9, 23, 20)
+        w = SessionWriter(tmp_path, start, "en", "m")
+        assert _mode(w.path) == 0o600
+        w.append("hi")
+        w.finalize("# T", "llm", start)
+        assert _mode(w.path) == _mode(writer.raw_path(w.path)) == 0o600
+        assert _mode(writer.import_document(tmp_path, start, {}, "x")) == 0o600
+
+        w.path.chmod(0o640)
+        writer.update_front_matter(w.path, w.meta)
+        assert _mode(w.path) == 0o640
+
+        seen = []
+        real = Path.replace
+        monkeypatch.setattr(Path, "replace", lambda s, t: seen.append(_mode(s)) or real(s, t))
+        writer.atomic_write(tmp_path / "new.md", "x")
+        assert seen == [0o600]
+    finally:
+        os.umask(old)
+
+
+def test_failed_write_removes_its_temp_file(tmp_path, monkeypatch):
+    from mic2md import writer
+
+    path = tmp_path / "a.md"
+    path.write_text("old")
+
+    def fail(self, target):
+        raise OSError("busy")
+
+    monkeypatch.setattr(Path, "replace", fail)
+    for write in (
+        lambda: writer.atomic_write(path, "SECRET"),
+        lambda: writer.keep_raw(path, "SECRET"),
+        lambda: writer.write_final(path, {}, "SECRET", None),
+        lambda: writer.insert_summary(path, {}, "SECRET", "S"),
+        lambda: writer.update_front_matter(path, {}),
+    ):
+        with pytest.raises(OSError):
+            write()
+        assert [p.name for p in tmp_path.iterdir()] == ["a.md"] and path.read_text() == "old"
+
+
+def test_original_is_on_disk_before_the_session_is_replaced(tmp_path, monkeypatch):
+    from mic2md import writer
+
+    order = []
+    fsync, replace = os.fsync, Path.replace
+    monkeypatch.setattr(writer.os, "fsync", lambda fd: order.append("sync") or fsync(fd))
+    monkeypatch.setattr(Path, "replace", lambda s, t: order.append(t.name) or replace(s, t))
+    start = datetime(2026, 9, 23, 20)
+    w = SessionWriter(tmp_path, start, "en", "m")
+    w.append("hi")
+    w.finalize("# T", "llm", start)
+    raw = writer.raw_path(w.path).name
+    assert order.index("sync") < order.index(raw) < order.index(w.path.name)
+
+
+def test_session_ids_are_unique_across_types(tmp_path):
+    from mic2md.writer import SessionType, import_document, keep_raw
+
+    when = datetime(2026, 9, 1, 14, 0, 0)
+    thoughts = import_document(tmp_path, when, {"type": "thoughts"}, "a")
+    meeting = import_document(tmp_path, when, {}, "b")
+    recorded = SessionWriter(tmp_path, when, "en", "m", session_type=SessionType.thoughts)
+    assert [p.stem[-2:] for p in (thoughts, meeting, recorded.path)] == ["00", "01", "02"]
+    assert "b" in meeting.read_text()
+
+    keep_raw(recorded.path, "x")
+    recorded.path.unlink()
+    assert import_document(tmp_path, when, {}, "c").stem[-2:] == "03"
