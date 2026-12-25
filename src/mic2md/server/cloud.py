@@ -8,7 +8,8 @@ from dataclasses import dataclass
 
 from mic2md import llm
 from mic2md.pipeline import LlmConfig
-from mic2md.server.errors import ApiError, public_text
+from mic2md.server.errors import ApiError, llm_problem
+from mic2md.server.schemas import ErrorDetail
 
 
 @dataclass(frozen=True)
@@ -21,7 +22,11 @@ class Consent:
 
 
 class Refused(Exception):
-    """Nothing may be sent; the message says why."""
+    """Nothing may be sent; ``problem`` says why."""
+
+    def __init__(self, problem: ErrorDetail) -> None:
+        super().__init__(problem.message)
+        self.problem = problem
 
 
 class CloudGuard:
@@ -66,24 +71,34 @@ class CloudGuard:
                 else "The session is sensitive, and it could not be checked whether the model "
                 "runs on this computer.",
             )
-        return Consent(cfg, shown or allow_cloud, allow_cloud)
+        # A yes is about what was known when it was given. If the text was to stay here, it doesn't
+        # cover a cloud that shows up later.
+        return Consent(cfg, shown or (allow_cloud and leaves is None), allow_cloud)
 
-    def verify(self, consent: Consent) -> tuple[LlmConfig, bool]:
+    def verify(self, consent: Consent, using: LlmConfig | None = None) -> tuple[LlmConfig, bool]:
         """Just before sending: the LLM to use, and ``allow_cloud`` for the pipeline.
 
         Raises :class:`Refused` if the text would go somewhere else than the user accepted. An LLM
-        on this computer is always fine."""
-        cfg = self.config()
+        on this computer is always fine. ``using``: the LLM of a run that has begun."""
+        cfg = using or self.config()
         leaves = self.leaves(cfg)
         if leaves is None:
             try:  # for a message that says what to do
                 self._check_llm(cfg.url, cfg.model, backend=cfg.backend)
             except llm.LLMError as e:
-                raise Refused(public_text(str(e))) from e
-            raise Refused("It could not be checked whether the model runs on this computer.")
+                raise Refused(llm_problem(str(e))) from e
+            raise Refused(
+                ErrorDetail(
+                    code="cloud_unknown",
+                    message="It could not be checked whether the model runs on this computer.",
+                )
+            )
         if leaves and not (consent.cloud and consent.cfg == cfg):
             raise Refused(
-                "The text would now go to another service than when you started, so nothing was "
-                "sent. Run the steps again if that is right."
+                ErrorDetail(
+                    code="cloud_moved",
+                    message="The text would now go to another service than when you started, so it "
+                    "was not sent. Run the steps again if that is right.",
+                )
             )
         return cfg, leaves and consent.allow_sensitive

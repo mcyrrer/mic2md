@@ -7,23 +7,27 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, get_args
 
 from fastapi import APIRouter, Header
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 
-from mic2md import audio, engine, index, models, pipeline
+from mic2md import audio, engine, index, pipeline
 from mic2md.engine import AlreadyRecording, RecordingConfig, RecordingEngine
 from mic2md.server.cloud import CloudGuard, Consent
+from mic2md.server.downloads import FAILED as DOWNLOAD_FAILED
+from mic2md.server.downloads import Downloads
 from mic2md.server.errors import ApiError, public_text
 from mic2md.server.feed import Feed, parse_id
-from mic2md.server.jobs import JobManager, waiting
+from mic2md.server.jobs import JobManager
 from mic2md.server.lifecycle import Lifecycle
 from mic2md.server.schemas import (
     Device,
     DeviceList,
+    Download,
     ErrorBody,
     ErrorDetail,
     LevelEvent,
@@ -35,15 +39,12 @@ from mic2md.server.schemas import (
     Recording,
     RecordingState,
     StateEvent,
-    Step,
 )
-from mic2md.writer import SessionType, merge_tags
+from mic2md.writer import SessionType, SessionWriter, merge_tags
 
 LLM_STEPS = ("polish", "tags", "summary")
-ORDER: tuple[RecordingState, ...] = (
-    "idle", "loading", "recording", "finishing", "processing", "done", "failed",
-)  # fmt: skip
-ACTIVE = {"loading", "recording", "finishing", "processing"}
+ORDER: tuple[RecordingState, ...] = get_args(RecordingState)
+ACTIVE = {"loading", "recording", "finishing"}
 # Fixed texts: the engine's own can hold paths.
 PROBLEMS = {
     "model": "The speech recognition model could not be loaded.",
@@ -67,8 +68,8 @@ class RecordingDeps:
     list_devices: Callable[..., list[tuple[int, str, bool]]] = audio.list_input_devices
     # Tell the person at the terminal something.
     say: Callable[[str], None] = lambda message: None
-    # Hand over lines that couldn't be written to the disk, when the server stops.
-    rescue: Callable[[list[str]], None] = lambda lines: None
+    # Hand over the lines of a session that couldn't be written to the disk, when the server stops.
+    rescue: Callable[[str, list[str]], None] = lambda session_id, lines: None
 
 
 class _Run:
@@ -77,11 +78,33 @@ class _Run:
     def __init__(self, view: Recording) -> None:
         self.view = view
         self.engine: RecordingEngine | None = None
-        self.ended = threading.Event()  # the LLM steps are over too
+        self.stopped = False  # someone asked for that
+        self.download_failed = False
+        self.mic_on = False
+        self.ended = threading.Event()  # the file is complete, and the LLM steps are in the queue
+
+    @property
+    def cancelled(self) -> bool:
+        """Stopped before the microphone was open, so there is nothing to save."""
+        eng = self.engine
+        return self.stopped and eng.writer is None and eng.error_code in (None, "model")
+
+
+@dataclass
+class _Unsaved:
+    """A recording that has ended without all its text in the file, because of a full disk."""
+
+    writer: SessionWriter
+    ended: datetime
+    steps: tuple[str, ...]
+
+    @property
+    def session_id(self) -> str:
+        return self.writer.path.stem
 
 
 class RecordingManager:
-    """Owns the engine, and runs the LLM steps afterwards in a thread.
+    """Owns the engine, and hands over the session to the job queue when its file is complete.
 
     ``feed.lock`` guards the state: whoever changes ``_run.view`` publishes the event in the same
     hold. It is taken in the recording thread, so nothing slow may be done under it."""
@@ -91,16 +114,21 @@ class RecordingManager:
         output_dir: Path,
         guard: CloudGuard,
         jobs: JobManager,
+        downloads: Downloads,
         deps: RecordingDeps,
         terms: Callable[[], list[str]] = list,
     ) -> None:
         self.output_dir, self.guard, self.jobs, self.deps = output_dir, guard, jobs, deps
+        self.downloads = downloads
         self._terms = terms
         self.feed = Feed()
         self._run = _Run(Recording())
         self._stopping = False
         # Around looking for devices and starting: the one must not disturb the other.
         self._sound = threading.Lock()
+        self._devices: list[tuple[int, str, bool]] | None = None  # as listed last
+        self._unsaved: list[_Unsaved] = []
+        self._saving = threading.Lock()  # for _unsaved
 
     # Reading
 
@@ -109,23 +137,30 @@ class RecordingManager:
             view, eng = self._run.view, self._run.engine
             if eng is not None and view.state == "recording":
                 view.elapsed = int(eng.elapsed)
-            copies = {k: list(getattr(view, k)) for k in ("lines", "notes", "steps")}
+            copies = {k: list(getattr(view, k)) for k in ("lines", "notes")}
             return view.model_copy(update=copies)
 
     @property
     def active(self) -> bool:
         return self._run.view.state in ACTIVE
 
-    def is_current(self, session_id: str) -> bool:
-        """Whether the session is being recorded or processed now, so its file must be left
-        alone."""
+    def refuse_unfinished(self, session_id: str) -> None:
+        """ApiError if the session's file doesn't hold everything (yet), so that nothing should be
+        made of it."""
         with self.feed.lock:
-            return self.active and self._run.view.session_id == session_id
+            if self.active and self._run.view.session_id == session_id:
+                raise ApiError(409, "conflict", "The session is still being recorded.")
+        self.save_unsaved()
+        if any(u.session_id == session_id for u in list(self._unsaved)):
+            raise ApiError(409, "disk", PROBLEMS["disk"])
 
     def devices(self) -> DeviceList:
         with self._sound:
             try:
-                found = self.deps.list_devices(refresh=not self.active)
+                # Not while recording: the engine may be looking for its microphone.
+                if self._devices is None or not self.active:
+                    self._devices = self.deps.list_devices(refresh=not self.active)
+                found = self._devices
             except Exception as e:  # no PortAudio, or it can't start
                 log.error("The microphones could not be listed (%s)", type(e).__name__)
                 raise ApiError(500, "internal", "The microphones could not be listed.") from None
@@ -142,6 +177,7 @@ class RecordingManager:
             allow_cloud=body.allow_cloud,
             sensitive=body.sensitive and body.use_llm,
         )
+        self.save_unsaved()  # there may be room on the disk again
         with self._sound:
             device = self._find_device(body.device)
             view, config = self._prepare(body, device)
@@ -150,7 +186,7 @@ class RecordingManager:
                 config,
                 self.output_dir,
                 on_event=lambda event: self._on_event(run, event),
-                transcriber_factory=self.deps.transcriber_factory,
+                transcriber_factory=lambda config: self._load(run, config),
                 mic_factory=self.deps.mic_factory,
             )
             with self.feed.lock:
@@ -193,11 +229,8 @@ class RecordingManager:
         names = [n for name in body.participants if (n := " ".join(name.split()))]
         tags = merge_tags(body.tags, [])
         meeting = body.type is SessionType.meeting
-        size = self.deps.config.model_size
         config = replace(
             self.deps.config,
-            # A size chosen for one language may not exist for the other.
-            model_size=size if size in models.REGISTRY[body.language] else None,
             language=body.language,
             device=device,
             session_type=body.type,
@@ -215,9 +248,30 @@ class RecordingManager:
             participants=names,
             tags=tags,
             sensitive=body.sensitive,
-            steps=waiting(LLM_STEPS) if body.use_llm else [],
+            use_llm=body.use_llm,
         )
         return view, config
+
+    def _load(self, run: _Run, config: RecordingConfig) -> object:
+        """The model, in the recording thread; downloaded first if it isn't here."""
+        if spec := self.downloads.spec(config.language):
+
+            def on_progress(progress: Download) -> None:
+                with self.feed.lock:
+                    run.view.download = progress
+                    self.feed.publish_latest("download", progress)
+
+            try:
+                config.model_path = self.downloads.ensure(spec, on_progress, lambda: run.stopped)
+            except OSError:
+                run.download_failed = True
+                raise
+            finally:
+                with self.feed.lock:
+                    run.view.download = None
+                    self.feed.drop("download")
+            config.model_size, config.model_name = spec.size, spec.size
+        return self.deps.transcriber_factory(config)
 
     # While recording
 
@@ -246,19 +300,37 @@ class RecordingManager:
         with self.feed.lock:
             if self._run.view.state not in ("loading", "recording"):
                 raise _not_recording()
-            self._run.engine.stop()
-            self._advance(self._run, "finishing")
+            self._stop(self._run)
             return self.snapshot()
+
+    def _stop(self, run: _Run) -> None:
+        run.stopped = True
+        run.engine.stop()
+        self._advance(run, "finishing")
 
     def _on_event(self, run: _Run, event: engine.Event) -> None:
         """From the recording thread, and for notes from the one that adds them."""
+        match event:  # outside the lock: a terminal can block
+            case engine.StateChanged(state="recording"):
+                run.mic_on = True
+                self.deps.say("The microphone is on. Recording…")
+            case engine.StateChanged() if run.mic_on:
+                run.mic_on = False
+                self.deps.say("The microphone is off.")
+            case engine.Problem(code=code) if not (code == "model" and run.stopped):
+                # The reason in full where it helps and can't hold what was said.
+                reason = event.message if code in ("model", "mic") else ""
+                log.warning("Recording: %s %s", PROBLEMS[code], public_text(reason))
+        self._apply(run, event)
+
+    def _apply(self, run: _Run, event: engine.Event) -> None:
         view, feed = run.view, self.feed
         with feed.lock:
             if run is not self._run:
                 return
             match event:
                 case engine.StateChanged(state=state):
-                    # How it ended is for _follow, once the LLM steps are over.
+                    # How it ended is for _follow, once the session is listed.
                     if state not in ("done", "failed"):
                         view.session_id = event.session_id or view.session_id
                         self._advance(run, state)
@@ -272,6 +344,11 @@ class RecordingManager:
                     view.lines.append(line)
                     view.partial = ""
                     feed.publish("line", line)
+                    code = view.error.code if view.error else ""
+                    on_disk = not run.engine.writer.unsaved
+                    if code == "transcription" or (code == "disk" and on_disk):
+                        view.error = None  # it works again
+                        self._advance(run, view.state)
                 case engine.Partial():
                     view.partial = event.text
                     feed.publish_latest("partial", PartialEvent(text=event.text))
@@ -286,11 +363,12 @@ class RecordingManager:
                     level = LevelEvent(level=event.level, speaking=event.speaking)
                     feed.publish_latest("level", level)
                 case engine.Problem():
-                    # The reason in full where it helps and can't hold what was said.
-                    reason = event.message if event.code in ("model", "mic") else ""
-                    log.warning("Recording: %s %s", PROBLEMS[event.code], public_text(reason))
+                    if event.code == "model" and run.stopped:
+                        return  # the download was cancelled
                     view.error = _problem(event.code)
                     feed.publish("problem", view.error)
+                    if run.engine.missing != view.missing:
+                        self._advance(run, view.state)
 
     def _advance(self, run: _Run, state: RecordingState, error: ErrorDetail | None = None) -> None:
         """Go to a later state. Never back: the engine can report that it records just after it was
@@ -302,7 +380,7 @@ class RecordingManager:
                 view.state = state
             if state in ("done", "failed"):
                 view.error = error
-            view.elapsed = int(run.engine.elapsed)
+            view.elapsed, view.missing = int(run.engine.elapsed), run.engine.missing
             if view.state != "recording":
                 self.feed.drop("level")
             self.feed.publish(
@@ -311,6 +389,7 @@ class RecordingManager:
                     state=view.state,
                     session_id=view.session_id,
                     elapsed=view.elapsed,
+                    missing=view.missing,
                     error=view.error,
                 ),
             )
@@ -318,44 +397,62 @@ class RecordingManager:
     # Afterwards, in a thread of its own
 
     def _follow(self, run: _Run, consent: Consent) -> None:
-        eng, error = run.engine, _problem("internal")
+        error = _problem("internal")
         try:
-            eng.wait()
-            self._finish(run, consent)
-            error = _problem(eng.error_code or "internal") if eng.error else None
+            run.engine.wait()
+            error = self._finish(run, consent)
         except Exception as e:
             log.error("Finishing the recording failed (%s)", type(e).__name__)
         finally:
             self._advance(run, "failed" if error else "done", error)
             run.ended.set()
 
-    def _finish(self, run: _Run, consent: Consent) -> None:
-        """List the session, and run the LLM steps on it."""
-        path = run.engine.session_path
+    def _finish(self, run: _Run, consent: Consent) -> ErrorDetail | None:
+        """List the session, and put its LLM steps in the queue. Returns what went wrong."""
+        eng, writer = run.engine, run.engine.writer
+        steps = LLM_STEPS if run.view.use_llm else ()
+        if run.cancelled:
+            return None
+        error = _problem(eng.error_code or "internal") if eng.error else None
+        if run.download_failed:
+            error = DOWNLOAD_FAILED
+        if writer is not None and writer.unsaved:
+            error = _problem("disk")
+            with self._saving:
+                self._unsaved.append(_Unsaved(writer, datetime.now(), steps))
+        path = eng.session_path
         with self.feed.lock:
             run.view.session_id = path.stem if path else None
-        steps = [s.name for s in run.view.steps]
-        if path is not None:
+        if path is None:
+            return error
+        self._update_index()
+        if steps and error:
+            pipeline.mark_failed(path, steps)  # so that they can be run from its page
+        elif steps and writer.has_speech:
             try:
-                index.update(self.output_dir)
-            except OSError as e:
-                log.error("index.md could not be updated (%s)", type(e).__name__)
-            if steps and run.engine.error:
-                pipeline.mark_failed(path, steps)  # so that they can be run from its page
-            elif steps and run.engine.writer.lines:
-                self._advance(run, "processing")
-                self.jobs.run(path, steps, consent, lambda step: self._on_step(run, step))
-                return
-        for name in steps:
-            self._on_step(run, Step(name=name, status="skipped", chars=0))
+                self.jobs.start(path, steps, consent)
+            except ApiError:  # the server is stopping
+                pipeline.mark_failed(path, steps)
+        return error
 
-    def _on_step(self, run: _Run, step: Step) -> None:
-        with self.feed.lock:
-            steps = run.view.steps
-            i = next(i for i, old in enumerate(steps) if old.name == step.name)
-            progress = steps[i].status == step.status == "running"
-            steps[i] = step
-            (self.feed.publish_latest if progress else self.feed.publish)("step", step)
+    def _update_index(self) -> None:
+        try:
+            index.update(self.output_dir)
+        except OSError as e:
+            log.error("index.md could not be updated (%s)", type(e).__name__)
+
+    def save_unsaved(self) -> None:
+        """Try again to complete the files of recordings that ended with a full disk."""
+        with self._saving:
+            for left in list(self._unsaved):
+                try:
+                    left.writer.finalize(left.ended)
+                except OSError:
+                    continue
+                self._unsaved.remove(left)
+                pipeline.mark_failed(left.writer.path, left.steps)
+                self._update_index()
+                self.deps.say(f"There is room on the disk again: {left.session_id} is complete.")
 
     # When the server stops
 
@@ -364,28 +461,28 @@ class RecordingManager:
         until that is done, however often Ctrl+C is pressed."""
         with self.feed.lock:
             self._stopping = True
-            run, state = self._run, self._run.view.state
+            run, recording = self._run, self.active
+            if recording:
+                self._stop(run)
+        if recording:
+            begun = run.engine.writer is not None
+            self.deps.say("Saving the recording…" if begun else "Stopping. Nothing was recorded.")
+        self.downloads.stop()
         self.jobs.stop()
-        if state in ACTIVE:
-            loading = False
-            if state == "processing":
-                self.deps.say("The recording is saved. Stopping the LLM…")
-            else:
-                self.deps.say("Saving the recording…")
-                run.engine.stop()
-                loading = not self._wait_for_engine(run.engine, impatient)
-            if not loading:
-                run.ended.wait(10)
-            if writer := run.engine.writer:
-                if writer.unsaved:
-                    self.deps.rescue(list(writer.unsaved))
-                elif run.view.session_id:
-                    self.deps.say(f"Saved as {run.view.session_id}.")
-        elif self.jobs.running:
+        if recording and self._wait_for_engine(run.engine, impatient):
+            run.ended.wait(10)
+        self.save_unsaved()
+        for left in self._unsaved:
+            self.deps.rescue(left.session_id, list(left.writer.unsaved))
+        saved = run.view.session_id if recording else None
+        if saved and all(u.session_id != saved for u in self._unsaved):
+            self.deps.say(f"Saved as {saved}.")
+        if self.jobs.running:
             self.deps.say("Stopping the LLM…")
         # Or a `claude` or `copilot` would go on without us.
         if not self.jobs.wait(10):
             log.warning("An LLM step didn't stop in time.")
+        self.downloads.wait(2)
 
     def _wait_for_engine(self, eng: RecordingEngine, impatient: Callable[[], bool]) -> bool:
         """False if it is still loading: then nothing was recorded, and it could be downloading a
@@ -394,7 +491,7 @@ class RecordingManager:
         while not eng.wait(0.1):
             if eng.state in ("idle", "loading") and time.monotonic() - began > 2:
                 return False
-            if impatient() and not asked:
+            if impatient() and not asked and eng.writer is not None:
                 asked = True
                 self.deps.say("Still writing down the last words. Please wait…")
         return True
@@ -437,8 +534,8 @@ def create_router(manager: RecordingManager, lifecycle: Lifecycle) -> APIRouter:
         responses={200: {"content": {"text/event-stream": {}}}},
     )
     async def events(last_event_id: Annotated[str | None, Header()] = None) -> StreamingResponse:
-        """Server-sent events: `snapshot`, `state`, `partial`, `line`, `note`, `level`, `step` and
-        `problem`."""
+        """Server-sent events: `snapshot`, `state`, `download`, `partial`, `line`, `note`,
+        `level` and `problem`."""
         source = manager.feed.stream(manager.snapshot, parse_id(last_event_id))
         return StreamingResponse(lifecycle.stream(source), media_type="text/event-stream")
 
@@ -449,7 +546,8 @@ def create_router(manager: RecordingManager, lifecycle: Lifecycle) -> APIRouter:
 
     @router.post("/current/stop", status_code=202, responses=conflict)
     def stop() -> Recording:
-        """Stop recording. The last words are transcribed, and then the LLM steps run."""
+        """Stop recording. The last words are still transcribed; then the LLM steps are a job of the
+        session. While the model is loading, this cancels."""
         return manager.stop()
 
     return router

@@ -13,18 +13,26 @@ from fastapi import APIRouter
 
 from mic2md import pipeline
 from mic2md.server.cloud import CloudGuard, Consent, Refused
-from mic2md.server.errors import ApiError, public_text
-from mic2md.server.schemas import ErrorBody, Job, NewJob, Step, StepName
+from mic2md.server.errors import ApiError, llm_problem
+from mic2md.server.schemas import (
+    ErrorBody,
+    ErrorDetail,
+    Job,
+    JobList,
+    NewJob,
+    Step,
+    StepName,
+)
 from mic2md.server.sessions import SessionStore
 
 KEEP_FINISHED = 200
-PROGRESS_S = 0.2  # how often the number of characters is passed on
+ACTIVE = ("waiting", "running")
 log = logging.getLogger("mic2md.server")
 
 
 class _Entry:
-    def __init__(self, job: Job, path: Path) -> None:
-        self.job, self.path = job, path
+    def __init__(self, job: Job, path: Path, consent: Consent) -> None:
+        self.job, self.path, self.consent = job, path, consent
         self.cancel = threading.Event()
         self.ended = threading.Event()
 
@@ -34,7 +42,8 @@ def waiting(steps: Sequence[StepName]) -> list[Step]:
 
 
 class JobManager:
-    """At most one job per session at a time. Finished ones are kept for a while, in memory."""
+    """A queue: one job runs at a time, since a local model fills the computer, and a session has
+    at most one. Finished ones are kept for a while, in memory."""
 
     def __init__(
         self,
@@ -48,31 +57,38 @@ class JobManager:
         self._terms, self._keep_original = terms, keep_original
         self._lock = threading.Lock()
         self._entries: dict[str, _Entry] = {}  # oldest first
+        self._working = False  # whether there is a thread for the queue
         self._stopping = False
 
     # Any thread
 
     def start(self, path: Path, steps: Sequence[StepName], consent: Consent) -> Job:
-        """Run the steps in the background."""
-        entry = self._add(path, steps)
-        thread = threading.Thread(
-            target=self._run, args=(entry, consent), name="mic2md-job", daemon=True
+        """Run the steps in the background, after the jobs that are waiting already."""
+        session_id = path.name.removesuffix(".md")
+        job = Job(
+            id=secrets.token_hex(8),
+            session_id=session_id,
+            status="waiting",
+            steps=waiting(steps),
+            error=None,
         )
-        first = entry.job.model_copy(deep=True)
-        thread.start()
+        first = job.model_copy(deep=True)
+        with self._lock:
+            if self._stopping:
+                raise ApiError(409, "conflict", "The server is stopping.")
+            if any(e.job.session_id == session_id for e in self._active()):
+                raise ApiError(409, "conflict", "The session is already being processed.")
+            finished = [i for i, e in self._entries.items() if e.ended.is_set()]
+            for old in finished[: max(0, len(finished) - KEEP_FINISHED + 1)]:
+                del self._entries[old]
+            self._entries[job.id] = _Entry(job, path, consent)
+            if not self._working:
+                self._working = True
+                threading.Thread(target=self._work, name="mic2md-jobs", daemon=True).start()
         return first
 
-    def run(
-        self,
-        path: Path,
-        steps: Sequence[StepName],
-        consent: Consent,
-        on_step: Callable[[Step], None],
-    ) -> Job:
-        """Run the steps in this thread; ``on_step`` hears of every change."""
-        entry = self._add(path, steps, also_when_stopping=True)
-        self._run(entry, consent, on_step)
-        return entry.job
+    def _active(self) -> list[_Entry]:
+        return [e for e in self._entries.values() if not e.ended.is_set()]
 
     def get(self, job_id: str) -> Job:
         with self._lock:
@@ -80,15 +96,25 @@ class JobManager:
                 return entry.job.model_copy(deep=True)
         raise ApiError(404, "not_found", "There is no such job.")
 
-    def cancel(self, job_id: str) -> Job:
-        """Ask a job to stop. It is ``running`` until it has."""
+    def active(self) -> list[Job]:
+        """The jobs that run or wait, in order."""
         with self._lock:
-            if entry := self._entries.get(job_id):
+            return [e.job.model_copy(deep=True) for e in self._active()]
+
+    def cancel(self, job_id: str) -> Job:
+        """Ask a job to stop. One that waits is cancelled at once; one that runs is ``running``
+        until it has stopped."""
+        with self._lock:
+            entry = self._entries.get(job_id)
+            if entry:
                 entry.cancel.set()
+            unstarted = entry is not None and self._claim(entry)
+        if unstarted:
+            self._end_unstarted(entry)
         return self.get(job_id)
 
     def latest(self, session_id: str) -> Job | None:
-        """The session's job that runs, or its last one if that didn't work out."""
+        """The session's job that runs or waits, or its last one if that didn't work out."""
         with self._lock:
             for entry in reversed(self._entries.values()):
                 if entry.job.session_id == session_id:
@@ -99,14 +125,17 @@ class JobManager:
     @property
     def running(self) -> bool:
         with self._lock:
-            return any(not e.ended.is_set() for e in self._entries.values())
+            return bool(self._active())
 
     def stop(self) -> None:
-        """Cancel everything, now and from now on. Returns at once; see :meth:`wait`."""
+        """Cancel everything, now and from now on. Returns soon; see :meth:`wait`."""
         with self._lock:
             self._stopping = True
-            for entry in self._entries.values():
+            for entry in self._active():
                 entry.cancel.set()
+            unstarted = [e for e in self._active() if self._claim(e)]
+        for entry in unstarted:
+            self._end_unstarted(entry)
 
     def wait(self, timeout: float) -> bool:
         end = time.monotonic() + timeout
@@ -114,83 +143,79 @@ class JobManager:
             entries = list(self._entries.values())
         return all(e.ended.wait(max(0.0, end - time.monotonic())) for e in entries)
 
-    # The job's thread
+    def _claim(self, entry: _Entry) -> bool:
+        """Whether a job that is waiting is now ours to run or end. Under the lock."""
+        if entry.job.status != "waiting":
+            return False
+        entry.job.status = "running"
+        return True
 
-    def _add(
-        self, path: Path, steps: Sequence[StepName], also_when_stopping: bool = False
-    ) -> _Entry:
-        session_id = path.name.removesuffix(".md")
-        job = Job(
-            id=secrets.token_hex(8),
-            session_id=session_id,
-            status="running",
-            steps=waiting(steps),
-            error=None,
-        )
-        entry = _Entry(job, path)
-        with self._lock:
-            if self._stopping:
-                if not also_when_stopping:
-                    raise ApiError(409, "conflict", "The server is stopping.")
-                entry.cancel.set()
-            running = [e for e in self._entries.values() if not e.ended.is_set()]
-            if any(e.job.session_id == session_id for e in running):
-                raise ApiError(409, "conflict", "The session is already being processed.")
-            finished = [i for i, e in self._entries.items() if e.ended.is_set()]
-            for old in finished[: max(0, len(finished) - KEEP_FINISHED + 1)]:
-                del self._entries[old]
-            self._entries[job.id] = entry
-        return entry
-
-    def _run(
-        self, entry: _Entry, consent: Consent, on_step: Callable[[Step], None] = lambda step: None
-    ) -> None:
-        steps = [s.name for s in entry.job.steps]
-        status, error, mark = "failed", "Something went wrong.", True
+    def _end_unstarted(self, entry: _Entry) -> None:
         try:
-            if entry.cancel.is_set():
+            pipeline.mark_failed(entry.path, [s.name for s in entry.job.steps])
+        finally:
+            self._end(entry, "cancelled", None)
+
+    # The queue's thread
+
+    def _work(self) -> None:
+        while True:
+            with self._lock:
+                entry = next((e for e in self._active() if self._claim(e)), None)
+                if entry is None:
+                    self._working = False
+                    return
+            self._run(entry)
+
+    def _run(self, entry: _Entry) -> None:
+        steps = [s.name for s in entry.job.steps]
+        status, error, mark = "failed", _problem("internal", "Something went wrong."), True
+        refused: list[ErrorDetail] = []
+        try:
+            result = self._process(entry, steps, refused)
+            mark = False  # the pipeline has done that
+            if result.cancelled:
                 status, error = "cancelled", None
+            elif result.failed:
+                error = (refused or [llm_problem(next(iter(result.errors.values()), ""))])[0]
             else:
-                result = self._process(entry, steps, consent, on_step)
-                mark = False  # the pipeline has done that
-                if result.cancelled:
-                    status, error = "cancelled", None
-                elif result.failed:
-                    error = public_text(next(iter(result.errors.values()), error))
-                else:
-                    status, error = "done", None
+                status, error = "done", None
         except pipeline.NoTranscript:
-            error, mark = "There is no text to work on in this session.", False
-        except (Refused, pipeline.ConsentRequired) as e:
-            error = public_text(str(e))
+            error, mark = _problem("no_transcript", "There is no text to work on."), False
+        except pipeline.ConsentRequired:
+            error = _problem(
+                "cloud_consent_required",
+                "The session is sensitive, and its text would be sent to a cloud service.",
+            )
+        except Refused as e:
+            error = e.problem
         except Exception as e:
             log.error("A job failed (%s)", type(e).__name__)
-        if mark:
-            pipeline.mark_failed(entry.path, steps)
         try:
-            self._end(entry, status, error, on_step)
+            if entry.cancel.is_set() and mark:  # cancelled before the first step
+                status, error = "cancelled", None
+            if mark:
+                pipeline.mark_failed(entry.path, steps)
         finally:
-            entry.ended.set()
+            self._end(entry, status, error)
 
     def _process(
-        self,
-        entry: _Entry,
-        steps: list[StepName],
-        consent: Consent,
-        on_step: Callable[[Step], None],
+        self, entry: _Entry, steps: list[StepName], refused: list[ErrorDetail]
     ) -> pipeline.Result:
-        cfg, allow_cloud = self.guard.verify(consent)
-        told, chars = 0.0, 0
+        cfg, allow_cloud = self.guard.verify(entry.consent)
+
+        def before_send() -> None:
+            """Every step, since minutes may have passed since the last one."""
+            try:
+                self.guard.verify(entry.consent, cfg)
+            except Refused as e:
+                refused.append(e.problem)
+                raise
 
         def on_event(event: pipeline.Event) -> None:
-            nonlocal told, chars
-            now = time.monotonic()
-            chars = {"started": 0, "token": event.chars}.get(event.kind, chars)
-            if event.kind == "message" or (event.kind == "token" and now - told < PROGRESS_S):
-                return
-            told = now
-            status = {"started": "running", "token": "running"}.get(event.kind, event.kind)
-            self._set_step(entry, event.step, status, chars, on_step)
+            if event.kind != "message":
+                status = {"started": "running", "token": "running"}.get(event.kind, event.kind)
+                self._set_step(entry, event.step, status, event.chars)
 
         return pipeline.process_session(
             entry.path,
@@ -202,40 +227,36 @@ class JobManager:
             cancel=entry.cancel,
             allow_cloud=allow_cloud,
             keep_original=self._keep_original,
+            before_send=before_send,
         )
 
-    def _set_step(
-        self,
-        entry: _Entry,
-        name: StepName,
-        status: str,
-        chars: int | None,
-        on_step: Callable[[Step], None],
-    ) -> None:
+    def _set_step(self, entry: _Entry, name: StepName, status: str, chars: int = 0) -> None:
         with self._lock:
             for i, old in enumerate(entry.job.steps):
                 if old.name == name:
-                    step = Step(name=name, status=status, chars=chars or old.chars)
-                    entry.job.steps[i] = step
-                    break
-        on_step(step)
+                    entry.job.steps[i] = Step(name=name, status=status, chars=chars or old.chars)
 
-    def _end(
-        self, entry: _Entry, status: str, error: str | None, on_step: Callable[[Step], None]
-    ) -> None:
+    def _end(self, entry: _Entry, status: str, error: ErrorDetail | None) -> None:
         """The steps that never ran, and then the job itself."""
-        rest = "cancelled" if status == "cancelled" else "skipped"
-        for i, step in enumerate(list(entry.job.steps)):
-            if step.status in ("waiting", "running"):
-                # Refused before the first step: that one failed, the others depend on it.
-                failed = rest == "skipped" and (i == 0 or step.status == "running")
-                self._set_step(entry, step.name, "failed" if failed else rest, None, on_step)
-        with self._lock:
-            entry.job.status, entry.job.error = status, error
+        try:
+            for i, step in enumerate(list(entry.job.steps)):
+                if step.status in ACTIVE:
+                    # Refused before the first step: that one failed, the others depend on it.
+                    failed = i == 0 or step.status == "running"
+                    rest = "failed" if failed else "skipped"
+                    self._set_step(entry, step.name, "cancelled" if status == "cancelled" else rest)
+            with self._lock:
+                entry.job.status, entry.job.error = status, error
+        finally:
+            entry.ended.set()
+
+
+def _problem(code: str, message: str) -> ErrorDetail:
+    return ErrorDetail(code=code, message=message)
 
 
 def create_router(
-    store: SessionStore, jobs: JobManager, is_recording: Callable[[str], bool]
+    store: SessionStore, jobs: JobManager, refuse_unfinished: Callable[[str], None]
 ) -> APIRouter:
     router = APIRouter(prefix="/api")
     missing = {404: {"model": ErrorBody}}
@@ -247,15 +268,20 @@ def create_router(
     )
     def process(session_id: str, body: NewJob) -> Job:
         """Run LLM steps on a session, in the order given. Follow it with `GET /api/jobs/{id}`."""
+        store.read(session_id)
+        refuse_unfinished(session_id)  # may write to the file
         path, data = store.read(session_id)
-        if is_recording(session_id):
-            raise ApiError(409, "conflict", "The session is still being recorded.")
         consent = jobs.guard.agree(
             shown=body.cloud_shown,
             allow_cloud=body.allow_cloud,
             sensitive=store.is_sensitive(data),
         )
         return jobs.start(path, body.steps, consent)
+
+    @router.get("/jobs")
+    def list_jobs() -> JobList:
+        """The jobs that run or wait, in that order."""
+        return JobList(items=jobs.active())
 
     @router.get("/jobs/{job_id}", responses=missing)
     def get_job(job_id: str) -> Job:

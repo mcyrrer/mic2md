@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,12 +19,16 @@ import httpx
 import pytest
 from recording_fakes import FakeOllama, Studio
 
-from mic2md import llm
+from mic2md import engine, llm, models
 from mic2md.engine import RecordingEngine, recording_lock
 from mic2md.meetings import CalendarError, Meeting
+from mic2md.pipeline import LlmConfig, process_session
 from mic2md.server import app as server
+from mic2md.server import jobs
 from mic2md.server.auth import Auth
+from mic2md.server.recordings import RecordingManager
 from mic2md.writer import (
+    SessionWriter,
     extract_notes,
     extract_summary,
     parse_document,
@@ -84,8 +89,31 @@ class Client(httpx.Client):
     def job(self, job_id):
         """The job, once it has stopped."""
         return until(
-            lambda: (j := self.get(f"/api/jobs/{job_id}").json())["status"] != "running" and j
+            lambda: (
+                (j := self.get(f"/api/jobs/{job_id}").json())["status"]
+                not in ("waiting", "running")
+                and j
+            )
         )
+
+    def processed(self, session_id):
+        """The session, once nothing is being done with it."""
+        path = f"/api/sessions/{session_id}"
+        busy = ("waiting", "running")
+        return until(
+            lambda: (
+                ((s := self.get(path).json())["job"] is None or s["job"]["status"] not in busy)
+                and s
+            )
+        )
+
+    def record(self, *texts, **body):
+        """A whole recording; returns how it ended."""
+        self.begin(**body)
+        for i, text in enumerate(texts):
+            self.studio.say(text)
+            self.lines(i + 1)
+        return self.finish()
 
     @contextlib.contextmanager
     def events(self, last_id=None):
@@ -131,12 +159,13 @@ def serve(out, studio, ollama):
             base_url=f"http://127.0.0.1:{port}", headers=BEARER, trust_env=False, timeout=10
         )
         client.web, client.thread, client.recording = web, thread, deps.recording
+        client.studio = studio
         running.append(client)
         return client
 
     yield make
-    studio.loaded.set()
-    studio.listening.set()
+    for event in (studio.loaded, studio.opening, studio.listening):
+        event.set()
     ollama.mode = "ok"
     for client in running:
         client.close()
@@ -173,7 +202,7 @@ def test_record_annotate_stop_and_process(client, studio, out):
     )
     assert first["title"] == "Q4 plan" and first["participants"] == ["Anna Berg"]
     assert first["tags"] == ["q4-budget"] and first["session_id"] is None
-    assert [(s["name"], s["status"]) for s in first["steps"]] == [(s, "waiting") for s in STEPS]
+    assert first["use_llm"] is True
     assert client.get("/api/status").json()["recording"] is True
     studio.say("We start maybe now.")
     (line,) = client.lines(1)
@@ -189,9 +218,7 @@ def test_record_annotate_stop_and_process(client, studio, out):
     done = client.wait_for("done", "failed")
     assert done["state"] == "done" and done["error"] is None and done["partial"] == ""
     assert [line["text"] for line in done["lines"]] == ["We start maybe now.", "The last words."]
-    assert [(s["name"], s["status"]) for s in done["steps"]] == [(s, "done") for s in STEPS]
-    assert done["steps"][0]["chars"] == len("# Polished\n\nThe polished text.")
-    session = client.get(f"/api/sessions/{done['session_id']}").json()
+    session = client.processed(done["session_id"])
     assert session["title"] == "Q4 plan" and session["language"] == "sv"
     assert session["failed_steps"] == [] and session["job"] is None
     assert session["tags"] == ["q4-budget", "budget", "planning"]
@@ -206,29 +233,20 @@ def test_record_annotate_stop_and_process(client, studio, out):
 
 
 def test_without_llm_nothing_is_sent(client, studio, ollama, out):
-    assert client.begin(use_llm=False, type="thoughts")["steps"] == []
+    assert client.begin(use_llm=False, type="thoughts")["use_llm"] is False
     studio.say("Just a thought.")
     client.lines(1)
     assert client.finish()["state"] == "done"
     assert ollama.prompts == []
     meta = saved(out).meta
+    assert client.get("/api/jobs").json() == {"items": []}
     assert "failed" not in meta and "meeting" not in meta and meta["type"] == "thoughts"
-
-
-def test_model_size_is_only_used_for_its_language(client, studio):
-    config = client.recording.config
-    config.model_size = "base.en"
-    for language, size in (("en", "base.en"), ("sv", None)):
-        client.begin(language=language)
-        assert studio.config.model_size == size
-        client.finish()
 
 
 def test_silence_leaves_nothing(client, out):
     client.begin()
     done = client.finish()
     assert done["state"] == "done" and done["session_id"] is None
-    assert {s["status"] for s in done["steps"]} == {"skipped"}
     assert not list((out / "transcripts").rglob("*.md"))
 
 
@@ -274,27 +292,97 @@ def test_recording_elsewhere(client):
     client.begin()
 
 
-def test_no_start_while_processing(client, studio, ollama):
+def test_back_to_back_meetings(client, ollama, out):
+    """The next recording can start at once; the LLM takes the sessions one after the other."""
     ollama.mode = "hang"
-    client.begin()
-    studio.say("Some words.")
-    client.lines(1)
-    client.post(f"{CURRENT}/stop")
-    session_id = client.wait_for("processing")["session_id"]
+    first = client.record("The first meeting.")["session_id"]
     until(lambda: ollama.prompts)
-    r = client.post("/api/recordings", json={"cloud_shown": False})
-    assert error(r) == (409, "already_recording")
+    assert client.get("/api/status").json()["recording"] is False
+    second = client.record("The second meeting.")["session_id"]
+    assert second != first and len(ollama.prompts) == 1
+    jobs = client.get("/api/jobs").json()["items"]
+    assert [(j["session_id"], j["status"]) for j in jobs] == [
+        (first, "running"),
+        (second, "waiting"),
+    ]
+    session = client.get(f"/api/sessions/{second}").json()
+    assert session["job"]["status"] == "waiting" and session["failed_steps"] == []
+    ollama.mode = "ok"
+    for session_id in (first, second):
+        assert client.processed(session_id)["polished"]
+    assert client.get("/api/jobs").json() == {"items": []}
+
+
+def test_one_job_per_session_that_can_be_cancelled(client, ollama):
+    ollama.mode = "hang"
+    first = client.record("Some words.")["session_id"]
+    until(lambda: ollama.prompts)
+    second = client.record("More words.")["session_id"]
     body = {"steps": ["tags"], "cloud_shown": False}
-    r = client.post(f"/api/sessions/{session_id}/process", json=body)
-    assert error(r) == (409, "conflict")
-    # The session shows the same work as a job, which can be cancelled.
-    job = client.get(f"/api/sessions/{session_id}").json()["job"]
-    assert job["status"] == "running"
-    assert client.post(f"/api/jobs/{job['id']}/cancel").status_code == 200
-    done = client.wait_for("done", "failed")
-    assert done["state"] == "done" and {s["status"] for s in done["steps"]} == {"cancelled"}
+    for session_id in (first, second):  # it runs; it waits
+        r = client.post(f"/api/sessions/{session_id}/process", json=body)
+        assert error(r) == (409, "conflict")
+    running, waiting = client.get("/api/jobs").json()["items"]
+    r = client.post(f"/api/jobs/{waiting['id']}/cancel")  # doesn't wait for its turn
+    assert r.json()["status"] == "cancelled" and r.json()["error"] is None
+    client.post(f"/api/jobs/{running['id']}/cancel")
+    assert client.job(running["id"])["status"] == "cancelled"
+    for session_id in (first, second):
+        session = client.processed(session_id)
+        assert session["failed_steps"] == STEPS and session["job"]["status"] == "cancelled"
+        assert {s["status"] for s in session["job"]["steps"]} == {"cancelled"}
+    assert len(ollama.prompts) == 1
+
+
+def test_only_the_latest_jobs_are_kept(client, monkeypatch):
+    monkeypatch.setattr(jobs, "KEEP_FINISHED", 2)
+    session_id = client.record("Some words.", use_llm=False)["session_id"]
+    ids = []
+    for _ in range(4):
+        body = {"steps": ["tags"], "cloud_shown": False}
+        ids.append(client.post(f"/api/sessions/{session_id}/process", json=body).json()["id"])
+        client.job(ids[-1])
+    found = [client.get(f"/api/jobs/{i}").status_code for i in ids]
+    assert found == [404, 404, 200, 200]
+
+
+def test_an_old_error_goes_away_with_its_cause(client, ollama, out):
+    ollama.mode = "fail"
+    session_id = client.record("Some words.")["session_id"]
+    assert client.processed(session_id)["job"]["status"] == "failed"
+    ollama.mode = "ok"
+    path = saved(out).path  # as `mic2md polish` in a terminal does
+    process_session(path, out, LlmConfig("ollama", "fake", ollama.url), STEPS)
     session = client.get(f"/api/sessions/{session_id}").json()
-    assert session["failed_steps"] == STEPS and session["job"]["status"] == "cancelled"
+    assert session["failed_steps"] == [] and session["job"] is None
+
+
+def test_the_microphones_can_be_listed_before_it_opens(client, studio, monkeypatch):
+    """Looking for devices restarts the sound system, which would break a microphone just opened."""
+    entered, go = threading.Event(), threading.Event()
+
+    def slow(refresh=False):
+        entered.set()
+        go.wait(10)
+        return studio.devices
+
+    monkeypatch.setattr(client.recording, "list_devices", slow)
+    with ThreadPoolExecutor(2) as pool:
+        listing = pool.submit(client.get, "/api/devices")
+        entered.wait(10)
+        starting = pool.submit(client.post, "/api/recordings", json={"cloud_shown": False})
+        time.sleep(0.2)
+        opened = studio.opened
+        go.set()
+        assert listing.result(10).status_code == 200 and starting.result(10).status_code == 201
+    assert opened == 0
+
+
+def test_no_start_when_the_server_begins_to_stop(client, studio, monkeypatch):
+    """Between the first look and the start, there is a check of the LLM."""
+    monkeypatch.setattr(RecordingManager, "_find_device", lambda self, wanted: self.shutdown())
+    r = client.post("/api/recordings", json={"cloud_shown": False})
+    assert error(r) == (409, "conflict") and studio.opened == 0
 
 
 def test_a_session_being_recorded_is_left_alone(client):
@@ -323,6 +411,44 @@ def test_stop_while_loading(client, studio):
     studio.loaded.set()
     done = client.wait_for("done", "failed")
     assert done["state"] == "done" and done["session_id"] is None and studio.opened == 0
+    assert done["error"] is None
+    assert not any("microphone" in text for text in studio.said)
+
+
+def test_the_state_never_goes_back(client, studio):
+    """Stopped while the microphone opens: the engine reports that it records after that."""
+    studio.opening.clear()
+    client.post("/api/recordings", json={"cloud_shown": False})
+    with client.events() as events:
+        next(events)
+        time.sleep(0.1)
+        client.post(f"{CURRENT}/stop")
+        studio.opening.set()
+        states = []
+        for _, name, data in events:
+            if name == "state":
+                states.append(data["state"])
+                if data["state"] in ("done", "failed"):
+                    break
+    assert "recording" not in states and states[-1] == "done"
+
+
+def test_the_terminal_tells_when_the_microphone_is_on(client, studio):
+    client.record("Some words.", title="Secret title", use_llm=False)
+    on, off = studio.said
+    assert "microphone is on" in on and "microphone is off" in off
+    assert "Secret" not in on + off
+
+
+def test_a_slow_terminal_does_not_hold_up_the_page(client, monkeypatch):
+    go = threading.Event()
+    monkeypatch.setattr(client.recording, "say", lambda message: go.wait(10))
+    client.post("/api/recordings", json={"cloud_shown": False})
+    time.sleep(0.2)
+    began = time.monotonic()
+    client.state()
+    assert time.monotonic() - began < 2
+    go.set()
 
 
 def test_note_has_the_time_of_the_request(client, monkeypatch):
@@ -363,10 +489,12 @@ def test_model_error_has_no_path(client, studio, caplog):
     assert "secret" not in json.dumps(failed) + caplog.text and "Traceback" not in caplog.text
 
 
-def test_lost_microphone_keeps_the_text(client, studio, ollama, out):
+def test_lost_microphone_keeps_the_text(client, studio, ollama, out, monkeypatch):
+    monkeypatch.setattr(engine, "MIC_RETRY_S", (0.0,))
     client.begin(title="Budget")
     studio.say("Before it broke.")
     client.lines(1)
+    studio.mic_error = RuntimeError("gone")
     studio.unplug()
     failed = client.wait_for("failed")
     assert failed["error"]["code"] == "mic"
@@ -376,19 +504,63 @@ def test_lost_microphone_keeps_the_text(client, studio, ollama, out):
     assert "Budget" in (out / "index.md").read_text()
 
 
-def test_failed_transcription_does_not_tell_what_was_said(client, studio, out, caplog):
+def test_a_microphone_that_comes_back(client, studio, out):
     client.begin(use_llm=False)
-    studio.say("Before it broke.")
+    studio.say("Before the break.")
     client.lines(1)
+    with client.events() as events:
+        next(events)
+        studio.unplug()
+        problem = next(data for _, name, data in events if name == "problem")
+        assert problem["code"] == "mic"
+        until(lambda: studio.opened == 2)
+        studio.pause()
+        # The page learns that it works again, without the user doing anything.
+        next(d for _, name, d in events if name == "state" and d["error"] is None)
+    assert client.state()["state"] == "recording"
+    studio.say("After the break.")
+    client.lines(2)
+    done = client.finish()
+    assert done["state"] == "done" and done["error"] is None
+    text = saved(out).text
+    assert text.index("Before the") < text.index("(no sound from") < text.index("After the")
+
+
+def test_a_sentence_that_fails_does_not_end_the_recording(client, studio, out, caplog):
+    client.begin(use_llm=False)
     studio.whisper_error = RuntimeError("Heard this")
     with client.events() as events:
         next(events)
         studio.say("Not heard.")
         problem = next(data for _, name, data in events if name == "problem")
+        assert next(data for _, name, data in events if name == "state")["missing"] == 1
     assert problem["code"] == "transcription" and "Heard" not in problem["message"] + caplog.text
-    if client.state()["state"] == "recording":
-        client.finish()
-    client.wait_for("done", "failed")
+    studio.texts.get()
+    studio.whisper_error = None
+    studio.say("Heard again.")
+    client.lines(1)
+    now = client.state()
+    assert now["state"] == "recording" and now["error"] is None and now["missing"] == 1
+    studio.texts.put("Not heard.")  # tried once more when it stops
+    done = client.finish()
+    assert done["state"] == "done" and done["missing"] == 0 and len(done["lines"]) == 2
+
+
+def test_transcription_that_keeps_failing_ends_the_recording(client, studio, out, caplog):
+    client.begin()
+    studio.say("Before it broke.")
+    client.lines(1)
+    studio.whisper_error = RuntimeError("Heard this")
+    for i in range(engine.MAX_FAILED_IN_ROW):
+        assert client.state()["state"] == "recording"
+        studio.say("Not heard.")
+        until(lambda n=i: client.state()["missing"] > n)
+    failed = client.wait_for("done", "failed")
+    assert failed["state"] == "failed" and failed["error"]["code"] == "transcription"
+    assert failed["missing"] == engine.MAX_FAILED_IN_ROW
+    assert "Heard" not in json.dumps(failed) + caplog.text
+    session = client.get(f"/api/sessions/{failed['session_id']}").json()
+    assert session["failed_steps"] == STEPS and session["missing"] == failed["missing"]
     assert "Before it broke." in saved(out).text
 
 
@@ -399,15 +571,17 @@ def test_failed_llm_and_retry(client, studio, ollama, out, caplog):
     client.lines(1)
     done = client.finish()
     assert done["state"] == "done"
-    assert [s["status"] for s in done["steps"]] == ["failed", "skipped", "skipped"]
     path = f"/api/sessions/{done['session_id']}"
-    session = client.get(path).json()
-    assert session["failed_steps"] == STEPS and "Ollama returned 500" in session["job"]["error"]
-    assert "private" not in session["job"]["error"] + caplog.text
+    session = client.processed(done["session_id"])
+    assert [s["status"] for s in session["job"]["steps"]] == ["failed", "skipped", "skipped"]
+    problem = session["job"]["error"]
+    assert session["failed_steps"] == STEPS
+    assert problem["code"] == "llm_failed" and "Ollama returned HTTP 500" in problem["message"]
+    assert "private" not in problem["message"] + caplog.text
 
     ollama.mode = "ok"
     r = client.post(f"{path}/process", json={"steps": STEPS, "cloud_shown": False})
-    assert r.status_code == 202 and r.json()["status"] == "running"
+    assert r.status_code == 202 and r.json()["status"] == "waiting"
     job = client.job(r.json()["id"])
     assert job["status"] == "done" and {s["status"] for s in job["steps"]} == {"done"}
     session = client.get(path).json()
@@ -470,8 +644,8 @@ def test_devices(client, studio):
     ]
     client.begin(device="2:USB mic")
     assert studio.mic.device == 2
-    client.get("/api/devices")
-    assert studio.refreshed == [True, False, False]  # never while a microphone is open
+    assert len(client.get("/api/devices").json()["items"]) == 2
+    assert studio.refreshed == [True, False]  # not looked for while a microphone is open
     client.finish()
     client.begin()
     assert studio.mic.device is None and studio.refreshed[-1] is True
@@ -600,23 +774,20 @@ def test_open_stream_goes_on_with_the_next_recording(client, studio):
         assert next(data for _, name, data in events if name == "line")["text"] == "Hello there."
 
 
-def test_states_and_steps_as_events(client, studio):
+def test_states_as_events(client, studio):
     client.begin()
     studio.say("Hello there.")
     client.lines(1)
-    steps, states = [], []
+    states = []
     with client.events() as events:
         next(events)
         client.post(f"{CURRENT}/stop")
         for _, name, data in events:
-            if name == "step":
-                steps.append((data["name"], data["status"]))
             if name == "state":
                 states.append(data["state"])
                 if data["state"] == "done":
                     break
-    assert list(dict.fromkeys(steps)) == [(n, s) for n in STEPS for s in ("running", "done")]
-    assert list(dict.fromkeys(states)) == ["finishing", "processing", "done"]
+    assert list(dict.fromkeys(states)) == ["finishing", "done"]
 
 
 # --- cloud ---
@@ -676,11 +847,35 @@ def test_model_that_became_a_cloud_model_gets_nothing(client, studio, ollama, se
     client.lines(1)
     ollama.remote_host = "https://ollama.com"
     done = client.finish()
+    job = client.processed(done["session_id"])["job"]
     assert ollama.prompts == [] and done["state"] == "done"
-    assert [s["status"] for s in done["steps"]] == ["failed", "skipped", "skipped"]
+    assert [s["status"] for s in job["steps"]] == ["failed", "skipped", "skipped"]
     assert saved(out).meta["failed"] == "polish, tags, summary"
-    job = client.get(f"/api/sessions/{done['session_id']}").json()["job"]
-    assert "another service" in job["error"]
+    assert job["error"]["code"] == "cloud_moved"
+
+
+def test_model_that_becomes_a_cloud_model_between_two_steps(client, ollama, monkeypatch, out):
+    """Each step asks where its text would go, not only the first."""
+    answer = FakeOllama.answer
+
+    def move(system):
+        ollama.remote_host = "https://ollama.com"
+        return answer(system)
+
+    monkeypatch.setattr(ollama, "answer", move)
+    session = client.processed(client.record("Not for others.")["session_id"])
+    assert len(ollama.prompts) == 1 and session["polished"]
+    assert session["failed_steps"] == ["tags", "summary"]
+    assert session["job"]["error"]["code"] == "cloud_moved"
+
+
+def test_a_yes_to_the_cloud_is_for_what_was_known_then(client, ollama, out):
+    client.begin(sensitive=True, allow_cloud=True)  # the model runs on this computer
+    client.studio.say("Not for others.")
+    client.lines(1)
+    ollama.remote_host = "https://ollama.com"
+    session = client.processed(client.finish()["session_id"])
+    assert ollama.prompts == [] and session["job"]["error"]["code"] == "cloud_moved"
 
 
 def test_process_asks_again(client, studio, ollama):
@@ -710,9 +905,10 @@ def test_shutdown_while_recording_saves_the_last_words(client, studio, ollama, o
     with client.events() as events:
         next(events)
         client.web.handle_exit(signal.SIGINT, None)
-        until(lambda: studio.said)
+        until(lambda: any("Saving" in text for text in studio.said))
+        before = len(studio.said)
         client.web.handle_exit(signal.SIGINT, None)  # impatient
-        until(lambda: len(studio.said) == 2)
+        until(lambda: any("last words" in text for text in studio.said[before - 1 :]))
         r = client.post("/api/recordings", json={"cloud_shown": False})
         assert error(r) == (409, "conflict")
         assert client.thread.is_alive()
@@ -726,7 +922,7 @@ def test_shutdown_while_recording_saves_the_last_words(client, studio, ollama, o
     assert "First sentence." in text and "And the last words." in text
     assert found.meta["duration"] and found.meta["failed"] == "polish, tags, summary"
     assert ollama.prompts == []
-    assert "Saving" in studio.said[0] and studio.said[-1].startswith("Saved as 20")
+    assert studio.said[-1].startswith("Saved as 20")
 
 
 @pytest.mark.parametrize("retry", [False, True])
@@ -775,8 +971,10 @@ def test_shutdown_while_loading_does_not_wait_for_the_model(client, studio):
     studio.loaded.clear()
     client.post("/api/recordings", json={"cloud_shown": False})
     client.web.handle_exit(signal.SIGINT, None)
+    client.web.handle_exit(signal.SIGINT, None)  # impatient
     client.thread.join(8)
     assert not client.thread.is_alive()
+    assert studio.said == ["Stopping. Nothing was recorded."]
 
 
 REAL_SERVER = Path(__file__).with_name("ui") / "real_server.py"
@@ -819,6 +1017,89 @@ def test_signals_to_a_real_process(out, names):
     assert process.returncode == (-signal.SIGTERM if "SIGTERM" in names else 0)
 
 
+# --- a full disk ---
+
+
+class Disk:
+    """``full``: nothing more can be written to a session file."""
+
+    def __init__(self, monkeypatch):
+        self.full = False
+        for name in ("_append_unsaved", "finalize"):
+            monkeypatch.setattr(SessionWriter, name, self._refuse(getattr(SessionWriter, name)))
+
+    def _refuse(self, method):
+        def refuse(*args):
+            if self.full:
+                raise OSError(28, "No space left on device")
+            return method(*args)
+
+        return refuse
+
+
+@pytest.fixture
+def disk(monkeypatch):
+    return Disk(monkeypatch)
+
+
+def fill_up(client, disk, **body):
+    """A recording whose second line doesn't fit on the disk."""
+    client.begin(**body)
+    client.studio.say("It is on the disk.")
+    client.lines(1)
+    disk.full = True
+    client.studio.say("It is not.")
+    client.lines(2)
+    until(lambda: client.state()["error"])
+    failed = client.finish()
+    assert failed["state"] == "failed" and failed["error"]["code"] == "disk"
+    assert [line["text"] for line in failed["lines"]][1] == "It is not."  # to copy from the page
+    return failed["session_id"]
+
+
+def test_room_on_the_disk_again_while_recording(client, studio, disk, out):
+    client.begin(use_llm=False)
+    disk.full = True
+    studio.say("First.")
+    until(lambda: (client.state()["error"] or {}).get("code") == "disk")
+    disk.full = False
+    studio.say("Second.")
+    client.lines(2)
+    until(lambda: client.state()["error"] is None)
+    assert client.finish()["state"] == "done"
+    assert "First." in saved(out).text and "Second." in saved(out).text
+
+
+def test_lines_from_a_full_disk_are_saved_by_the_next_start(client, disk, out):
+    session_id = fill_up(client, disk)
+    r = client.post(
+        f"/api/sessions/{session_id}/process", json={"steps": STEPS, "cloud_shown": False}
+    )
+    assert error(r) == (409, "disk")  # not half the text to the LLM
+    disk.full = False
+    client.begin()
+    (path,) = (p for p in (out / "transcripts").rglob("*.md") if p.stem == session_id)
+    text = path.read_text()
+    assert text.count("It is on the disk.") == text.count("It is not.") == 1
+    assert "duration:" in text and "failed: polish, tags, summary" in text
+
+
+@pytest.mark.parametrize("room", [True, False])
+def test_shutdown_long_after_a_full_disk(client, studio, disk, out, room):
+    """Nothing is being recorded any more, and there has even been another recording."""
+    fill_up(client, disk, use_llm=False)
+    disk.full = not room
+    client.web.handle_exit(signal.SIGINT, None)
+    client.thread.join(10)
+    assert not client.thread.is_alive()
+    if room:
+        assert "It is not." in saved(out).text and studio.rescued == []
+    else:
+        assert "It is not." not in saved(out).text
+        assert ["It is not." in line for line in studio.rescued] == [True]
+        assert not any(text.startswith("Saved as") for text in studio.said)
+
+
 def test_nothing_said_is_logged(client, studio, caplog):
     caplog.set_level(logging.DEBUG, logger="mic2md.server")
     client.begin(title="Secret title")
@@ -827,3 +1108,133 @@ def test_nothing_said_is_logged(client, studio, caplog):
     client.post(f"{CURRENT}/notes", json={"text": "Secret note"})
     client.finish()
     assert "Secret" not in "".join(r.getMessage() for r in caplog.records)
+
+
+# --- the speech recognition models ---
+
+
+class ModelHost:
+    """Where the models come from: sends half of one, and waits for ``go``."""
+
+    def __init__(self):
+        self.go = threading.Event()
+        self.asked = 0
+        self.status = 200
+        host = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                host.asked += 1
+                self.send_response(host.status)
+                self.send_header("Content-Length", "2000")
+                self.end_headers()
+                with contextlib.suppress(OSError):
+                    self.wfile.write(b"x" * 1000)
+                    self.wfile.flush()
+                    while not host.go.wait(0.02):
+                        pass
+                    self.wfile.write(b"x" * 1000)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
+
+
+@pytest.fixture
+def host(monkeypatch, client):
+    host = ModelHost()
+    url = f"http://127.0.0.1:{host.server.server_port}/model"
+    monkeypatch.setattr(models.ModelSpec, "url", property(lambda self: url))
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    client.recording.config.model_path = None
+    client.recording.config.model_size = "base.en"
+    yield host
+    host.go.set()
+    host.server.shutdown()
+    host.server.server_close()
+
+
+def english(client):
+    return client.get("/api/models").json()["items"][0]
+
+
+def test_download_of_a_model_beforehand(client, studio, host):
+    en, sv = client.get("/api/models").json()["items"]
+    assert (en["language"], en["name"], en["downloaded"]) == ("en", "base.en", False)
+    assert en["size_mb"] == 60 and en["download"] is None and en["error"] is None
+    assert (sv["language"], sv["name"]) == ("sv", "large")  # base.en is only for English
+    for _ in range(2):
+        assert client.post("/api/models/en/download").status_code == 202
+    until(lambda: (english(client)["download"] or {}).get("done") == 1000)
+    assert english(client)["download"]["total"] == 2000
+    host.go.set()
+    until(lambda: english(client)["downloaded"])
+    assert host.asked == 1
+    client.begin()
+    assert studio.config.model_path == models.local_path(models.get_spec("en", "base.en"))
+    assert studio.config.model_name == "base.en" and host.asked == 1
+
+
+def test_cancelled_and_failed_downloads(client, host):
+    client.post("/api/models/en/download")
+    until(lambda: (english(client)["download"] or {}).get("done"))
+    assert client.post("/api/models/en/cancel").json()["download"] is None
+    host.go.set()
+    until(lambda: not list(models.cache_dir().glob("*.part")))
+    assert not english(client)["downloaded"] and english(client)["error"] is None
+    host.status = 500
+    client.post("/api/models/en/download")
+    assert until(lambda: english(client)["error"])["code"] == "download"
+    assert "127.0.0.1" not in english(client)["error"]["message"]
+    assert error(client.post("/api/models/de/download")) == (422, "invalid")
+
+
+def test_a_recording_shows_the_download_and_stop_cancels_it(client, studio, host):
+    with client.events() as events:
+        next(events)
+        client.post("/api/recordings", json={"cloud_shown": False})
+        got = next(d for _, name, d in events if name == "download" and d["done"])
+        assert got == {"done": 1000, "total": 2000}
+    now = client.state()
+    assert now["state"] == "loading" and now["download"] == got
+    client.post(f"{CURRENT}/stop")
+    until(lambda: english(client)["download"] is None)
+    host.go.set()  # it looks for a stop with every piece
+    done = client.wait_for("done", "failed")
+    assert done["state"] == "done" and done["error"] is None and done["download"] is None
+    assert studio.opened == 0 and not list(models.cache_dir().iterdir())
+
+
+def test_stop_leaves_a_download_that_someone_else_began(client, host):
+    client.post("/api/models/en/download")
+    client.post("/api/recordings", json={"cloud_shown": False})
+    until(lambda: client.state()["download"])
+    client.post(f"{CURRENT}/stop")
+    assert client.wait_for("done", "failed")["state"] == "done"
+    assert english(client)["download"] is not None and host.asked == 1
+    host.go.set()
+    until(lambda: english(client)["downloaded"])
+
+
+def test_a_failed_download_ends_the_start(client, studio, host, caplog):
+    host.status = 404
+    client.post("/api/recordings", json={"cloud_shown": False})
+    failed = client.wait_for("done", "failed")
+    assert failed["error"]["code"] == "download" and studio.opened == 0
+    assert "Traceback" not in caplog.text
+    host.status = 200
+    host.go.set()
+    client.begin()
+
+
+def test_shutdown_ends_a_download(client, host):
+    client.post("/api/models/en/download")
+    until(lambda: (english(client)["download"] or {}).get("done"))
+    client.web.handle_exit(signal.SIGTERM, None)
+    time.sleep(0.5)  # until it has been told
+    host.go.set()
+    client.thread.join(8)
+    assert not client.thread.is_alive() and not list(models.cache_dir().iterdir())

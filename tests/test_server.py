@@ -351,6 +351,7 @@ def test_status(client, out):
         "model": llm.DEFAULT_MODEL,
         "cloud": False,
         "llm_ok": True,
+        "llm_code": "",
         "llm_message": "",
         "recording": False,
     }
@@ -361,12 +362,13 @@ def test_status_reports_a_failed_check_and_remembers_it(out, auth, static):
 
     def check(url, model, timeout, backend):
         calls.append((model, timeout, backend))
-        raise llm.LLMError("not here")
+        raise llm.LLMError("Ollama model `x` is not installed. Run ollama pull x")
 
     client = _client(out, auth, static, BEARER, backend="claude", model="opus", check_llm=check)
     for _ in range(3):
         body = client.get("/api/status").json()
-        assert body["cloud"] and not body["llm_ok"] and body["llm_message"] == "not here"
+        assert body["cloud"] and not body["llm_ok"] and "not installed" in body["llm_message"]
+        assert body["llm_code"] == "llm_model_missing"
     assert calls == [("opus", 1.0, "claude")]
 
 
@@ -383,16 +385,17 @@ def test_llm_status_does_not_wait_for_a_slow_check():
     assert time.monotonic() - began < 2 and len(calls) == 1
     release.set()
     for _ in range(100):
-        if status.get() == (True, ""):
+        if status.get()[0]:
             break
-    assert status.get() == (True, "") and len(calls) == 1
+    assert status.get()[0] and len(calls) == 1
 
 
 def test_llm_status_survives_an_unexpected_error():
     def check():
         raise ValueError("odd")
 
-    assert server.LlmStatus(check).get() == (False, "The LLM check failed (ValueError).")
+    ok, problem = server.LlmStatus(check).get()
+    assert not ok and problem.message == "The LLM check failed (ValueError)."
 
 
 # --- the list ---

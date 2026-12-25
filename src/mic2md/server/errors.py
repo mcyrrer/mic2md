@@ -9,6 +9,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 
+from mic2md.server.schemas import ErrorDetail
+
 # Fixed texts, so nothing from the request ends up in an answer.
 _BY_STATUS = {
     401: ("unauthorized", "Sign in, or send the API key as a bearer token."),
@@ -20,8 +22,8 @@ _BY_STATUS = {
 
 # What follows is output of a model or a program, which can repeat the transcript.
 _OUTPUT = re.compile(
-    r"\A(Ollama sent something unreadable|Ollama error|Ollama returned \d+"
-    r"|(?:claude|copilot) -p failed|Could not start `\w+`): .*",
+    r"\A(Ollama sent something unreadable|Ollama error|Ollama returned HTTP \d+"
+    r"|Ollama request failed|(?:claude|copilot) -p failed|Could not start `\w+`): .*",
     re.S,
 )
 _CREDENTIALS = re.compile(r"://\S*@")
@@ -34,10 +36,48 @@ def public_text(message: str) -> str:
     """The message of an exception, fit for an answer or the log: no paths, no password from
     a URL, and no text that a model or another program wrote."""
     if m := _OUTPUT.match(message):
-        return f"{m[1]}. Run `mic2md polish` on the session in the terminal to see why."
+        return f"{m[1]}. {_SEE_WHY}"
     if m := _ERRNO.match(message):
         return m[1]
     return _PATH.sub("…", _CREDENTIALS.sub("://", message))[:MAX_ERROR_CHARS]
+
+
+_SEE_WHY = "Run `mic2md polish` on the session in the terminal to see why."
+# What the LLM steps can say: (what to look for, code, text; None: the message as it is).
+_LLM: tuple[tuple[str, str, str | None], ...] = (
+    (
+        r"Ollama is not reachable at (\S+) .*",
+        "llm_unreachable",
+        r"Ollama is not reachable at \1. Start it with `ollama serve`.",
+    ),
+    (r"The server at .* doesn't answer like Ollama\.", "llm_unreachable", None),
+    (r"Ollama model .* is not installed\..*", "llm_model_missing", None),
+    (r"The `\w+` CLI was not found on PATH\..*", "llm_cli_missing", None),
+    (
+        r"Ollama didn't say where .*",
+        "cloud_unknown",
+        "It could not be checked whether the model runs on this computer.",
+    ),
+    (r"The model wasn't done after \d+ minutes\.", "llm_timeout", None),
+    (r"The model's answer got too long.*|The model stopped before the end.*", "llm_too_long",
+     "The model's answer got too long."),
+    (r"The file was (changed|moved).*", "file_changed", None),
+    (r"\[Errno 28\].*|No space left.*", "disk", "The disk is full."),
+    (
+        r"(Ollama returned HTTP \d+).*",
+        "llm_failed",
+        rf"\1. {_SEE_WHY}",
+    ),
+)  # fmt: skip
+
+
+def llm_problem(message: str) -> ErrorDetail:
+    """Why an LLM step failed: a code for the UI, and a text of our own. Only messages that are
+    known to be harmless are passed on, since others can repeat the transcript."""
+    for pattern, code, text in _LLM:
+        if m := re.fullmatch(pattern, message, re.S):
+            return ErrorDetail(code=code, message=public_text(m.expand(text) if text else message))
+    return ErrorDetail(code="llm_failed", message=f"The LLM failed. {_SEE_WHY}")
 
 
 class ApiError(Exception):

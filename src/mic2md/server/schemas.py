@@ -29,6 +29,7 @@ class Status(BaseModel):
     model: str
     cloud: bool
     llm_ok: bool
+    llm_code: str  # as in Job.error; "" when llm_ok
     llm_message: str
     recording: bool
 
@@ -95,9 +96,13 @@ class Step(BaseModel):
 class Job(BaseModel):
     id: str
     session_id: str
-    status: Literal["running", "done", "failed", "cancelled"]
+    status: Literal["waiting", "running", "done", "failed", "cancelled"]
     steps: list[Step]
-    error: str | None
+    error: ErrorDetail | None
+
+
+class JobList(BaseModel):
+    items: list[Job]
 
 
 class Session(SessionItem):
@@ -114,6 +119,7 @@ class Session(SessionItem):
     llm_model: str | None
     summary_model: str | None
     whisper_model: str | None
+    missing: int  # sentences that could not be transcribed
     job: Job | None
 
 
@@ -136,9 +142,14 @@ class RecordedLine(BaseModel):
     uncertain: list[str]
 
 
-RecordingState = Literal[
-    "idle", "loading", "recording", "finishing", "processing", "done", "failed"
-]
+RecordingState = Literal["idle", "loading", "recording", "finishing", "done", "failed"]
+
+
+class Download(BaseModel):
+    """Bytes of a speech recognition model; ``total`` is null if the server didn't say."""
+
+    done: int
+    total: int | None
 
 
 class Recording(BaseModel):
@@ -154,7 +165,9 @@ class Recording(BaseModel):
     lines: list[RecordedLine] = []
     notes: list[Note] = []
     partial: str = ""
-    steps: list[Step] = []
+    missing: int = 0  # sentences that could not be transcribed
+    use_llm: bool = False
+    download: Download | None = None
     error: ErrorDetail | None = None
 
 
@@ -162,6 +175,7 @@ class StateEvent(BaseModel):
     state: RecordingState
     session_id: str | None
     elapsed: int
+    missing: int
     error: ErrorDetail | None
 
 
@@ -180,6 +194,7 @@ class Request(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+Language = Literal["en", "sv"]
 Name = Annotated[str, StringConstraints(max_length=200)]
 
 
@@ -187,7 +202,7 @@ class NewRecording(Request):
     title: Name = ""
     participants: Annotated[list[Name], Field(max_length=200)] = []
     type: SessionType = DEFAULT_TYPE
-    language: Literal["en", "sv"] = "en"
+    language: Language = "en"
     device: Annotated[str, StringConstraints(max_length=500)] | None = None
     tags: Annotated[list[Name], Field(max_length=MAX_TAGS)] = []
     sensitive: StrictBool = False
@@ -216,6 +231,19 @@ class Device(BaseModel):
 
 class DeviceList(BaseModel):
     items: list[Device]
+
+
+class Model(BaseModel):
+    language: Language
+    name: str
+    size_mb: int
+    downloaded: bool
+    download: Download | None  # while it is being fetched
+    error: ErrorDetail | None  # why the last try didn't work
+
+
+class ModelList(BaseModel):
+    items: list[Model]
 
 
 class CalendarEvent(BaseModel):

@@ -52,6 +52,7 @@ from mic2md.writer import (
 # At most 999 hours: Python refuses to convert numbers with thousands of digits.
 _TIME = r"([0-9]{1,3}):([0-9]{2}):([0-9]{2})"
 _STAMPED = re.compile(rf"\A\[{_TIME}\] ?(.*)\Z", re.S)
+_MISSING = re.compile(r"^(?:\[[0-9:]+\] )?\(not transcribed, [0-9]+ s\)$", re.M)
 _DURATION = re.compile(rf"\A{_TIME}\Z")
 log = logging.getLogger("mic2md.server")
 
@@ -237,6 +238,10 @@ class SessionStore:
         summary = extract_summary(text) or None
         body = readable_body(text)
         original = self._original(path, text)
+        job = self.find_job(session_id)
+        if job is not None and job.status not in ("waiting", "running"):
+            # Why something is missing; if nothing is, someone has run the steps since.
+            job = job if described[1].failed_steps else None
         return Session(
             **described[1].model_dump(),
             user_tags=normalize_tags(user_tags(meta)),
@@ -254,7 +259,8 @@ class SessionStore:
             llm_model=meta.get("llm_model") or None,
             summary_model=meta.get("summary_model") or None,
             whisper_model=meta.get("whisper_model") or None,
-            job=self.find_job(session_id),
+            missing=len(_MISSING.findall(original or "")),
+            job=job,
         )
 
     def _original(self, path: Path, text: str) -> str | None:

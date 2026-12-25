@@ -1871,12 +1871,15 @@ def _tell(message: str) -> None:
         console.print(message, highlight=False, markup=False, soft_wrap=True)
 
 
-def _rescue(lines: list[str]) -> None:
-    """Show the text that the server couldn't write to the disk. Not in a log file."""
-    if console.is_terminal:
-        _tell("These lines are not in the file:")
-        for line in lines:
-            _tell(line)
+def _rescue(session_id: str, lines: list[str]) -> None:
+    """Show the text that the server couldn't write to the disk. Not in a log file: Rich can be told
+    to take one for a terminal (FORCE_COLOR), so ask the system."""
+    if not sys.stderr.isatty():
+        _tell(f"The disk is full: {len(lines)} lines are missing from {session_id}.")
+        return
+    _tell(f"The disk is full. These lines are missing from {session_id}:")
+    for line in lines:
+        _tell(line)
 
 
 @app.command("web")

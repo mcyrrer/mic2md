@@ -24,12 +24,12 @@ from starlette.types import Receive, Scope, Send
 
 from mic2md import __version__, llm, meetings
 from mic2md.pipeline import LlmConfig
-from mic2md.server import auth, errors, inputs, jobs, recordings, sessions
+from mic2md.server import auth, downloads, errors, inputs, jobs, recordings, sessions
 from mic2md.server.auth import AccessMiddleware, Auth, is_api
 from mic2md.server.cloud import CloudGuard
 from mic2md.server.lifecycle import Lifecycle, Server
 from mic2md.server.recordings import RecordingDeps
-from mic2md.server.schemas import ErrorBody, Settings, Status
+from mic2md.server.schemas import ErrorBody, ErrorDetail, Settings, Status
 from mic2md.transcriber import GLOSSARY_FILE, read_glossary
 
 STATIC_DIR = Path(__file__).with_name("static")
@@ -56,6 +56,9 @@ class Deps:
         return LlmConfig(self.backend, self.model, self.llm_url)
 
 
+_CHECKING = ErrorDetail(code="llm_checking", message="Still checking whether the LLM is available.")
+
+
 class LlmStatus:
     """Whether the LLM can be used, checked in a thread and remembered for a while.
 
@@ -64,18 +67,19 @@ class LlmStatus:
     def __init__(self, check: Callable[[], None], ttl: float = 10.0, wait: float = 1.5) -> None:
         self._check, self._ttl, self._wait = check, ttl, wait
         self._lock = threading.Lock()
-        self._result: tuple[bool, str] | None = None
+        self._result: tuple[bool, ErrorDetail] | None = None
         self._at = 0.0
         self._running: threading.Event | None = None
 
     def _run(self, done: threading.Event) -> None:
         try:
             self._check()
-            result = (True, "")
+            result = (True, ErrorDetail(code="", message=""))
         except llm.LLMError as e:
-            result = (False, errors.public_text(str(e)))
+            result = (False, errors.llm_problem(str(e)))
         except Exception as e:  # e.g. something other than Ollama answers on that port
-            result = (False, f"The LLM check failed ({type(e).__name__}).")
+            message = f"The LLM check failed ({type(e).__name__})."
+            result = (False, ErrorDetail(code="llm_failed", message=message))
         with self._lock:
             self._result, self._at, self._running = result, time.monotonic(), None
         done.set()
@@ -85,7 +89,7 @@ class LlmStatus:
         with self._lock:
             self._at = float("-inf")
 
-    def get(self) -> tuple[bool, str]:
+    def get(self) -> tuple[bool, ErrorDetail]:
         with self._lock:
             if self._result is not None and time.monotonic() - self._at < self._ttl:
                 return self._result
@@ -95,7 +99,7 @@ class LlmStatus:
             done = self._running
         done.wait(self._wait)
         with self._lock:
-            return self._result or (False, "Still checking whether the LLM is available.")
+            return self._result or (False, _CHECKING)
 
 
 class CloudAndLlm(LlmStatus):
@@ -126,7 +130,7 @@ def _status_router(
     @router.get("/status")
     def status() -> Status:
         """The server's settings, and whether the LLM can be used."""
-        ok, message = llm_status.get()
+        ok, problem = llm_status.get()
         return Status(
             version=__version__,
             output_dir=str(output_dir),
@@ -134,7 +138,8 @@ def _status_router(
             model=deps.model,
             cloud=llm_status.cloud,
             llm_ok=ok,
-            llm_message=message,
+            llm_code=problem.code,
+            llm_message=problem.message,
             recording=is_recording(),
         )
 
@@ -215,8 +220,9 @@ def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
         terms=terms,
         keep_original=deps.recording.config.keep_raw,
     )
+    model_files = downloads.Downloads(deps.recording.config)
     recorder = recordings.RecordingManager(
-        output_dir, llm_status.guard, job_manager, deps.recording, terms
+        output_dir, llm_status.guard, job_manager, model_files, deps.recording, terms
     )
     store = sessions.SessionStore(output_dir, job_manager.latest)
     lifecycle = app.state.lifecycle
@@ -235,7 +241,8 @@ def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
             recorder.devices, inputs.CalendarLookup(deps.find_meetings), lifecycle
         ),
         recordings.create_router(recorder, lifecycle),
-        jobs.create_router(store, job_manager, recorder.is_current),
+        jobs.create_router(store, job_manager, recorder.refuse_unfinished),
+        downloads.create_router(model_files),
         auth.create_code_router(deps.auth),
     ):
         app.include_router(router, dependencies=documented)

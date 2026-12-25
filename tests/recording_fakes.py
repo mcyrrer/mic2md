@@ -7,6 +7,7 @@ import queue
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import numpy as np
 
@@ -37,6 +38,8 @@ class Studio:
         self.opened = 0
         self.loaded = threading.Event()  # set: the model loads at once
         self.loaded.set()
+        self.opening = threading.Event()  # clear: the microphone doesn't open until it is set
+        self.opening.set()
         self.listening = threading.Event()  # clear: Whisper is busy until it is set
         self.listening.set()
         self.load_error = self.mic_error = self.whisper_error = None
@@ -47,14 +50,16 @@ class Studio:
         self.vocabulary = ""
 
     def deps(self, **config):
-        config = RecordingConfig(**{"threshold": 0.01, "model_name": "fake", **config})
+        """``model_path=None``: the server gets the model, as it does for a user."""
+        fake = {"threshold": 0.01, "model_name": "fake", "model_path": Path("fake")}
+        config = RecordingConfig(**{**fake, **config})
         return RecordingDeps(
             config=config,
             transcriber_factory=self._load,
             mic_factory=lambda device: _Mic(self, device),
             list_devices=self._list,
             say=self.said.append,
-            rescue=self.rescued.extend,
+            rescue=lambda session_id, lines: self.rescued.extend(lines),
         )
 
     def _list(self, refresh=False):
@@ -108,6 +113,7 @@ class _Mic:
                 self.frames.put(_LOUD if self.speaking else _QUIET)
 
     def __enter__(self):
+        self.studio.opening.wait(20)
         if self.studio.mic_error:
             raise self.studio.mic_error
         self.studio.mic = self
