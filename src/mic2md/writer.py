@@ -529,12 +529,6 @@ def extract_actions(text: str) -> str | None:
     return "\n\n".join(found) if found else None
 
 
-def without_actions(text: str) -> str:
-    """The whole file but for the actions block, to see whether anything else in it changed."""
-    body = split_front_matter(text)[1]
-    return text[: len(text) - len(body)] + _drop_actions(body)
-
-
 def _actions_block(contents: str) -> str:
     return f"{ACTIONS_OPEN}\n{contents}\n{ACTIONS_CLOSE}\n\n---\n\n"
 
@@ -590,6 +584,11 @@ def _strip_blocks(text: str) -> tuple[dict[str, str], str]:
     if notes := _find_notes(body):
         body = body[: notes[0]] + "\n" + body[notes[2] :]
     return meta, _drop_raw_notes(body)
+
+
+def same_transcript(a: str, b: str) -> bool:
+    """Whether two versions of a file have the same text, whatever else is new in them."""
+    return _strip_blocks(a)[1].split() == _strip_blocks(b)[1].split()
 
 
 def parse_document(text: str) -> tuple[dict[str, str], str]:
