@@ -239,3 +239,23 @@ def test_thoughts_get_their_own_summary_prompt():
 def test_notes_and_tags_wording_fits_every_type():
     assert "meeting" not in llm.notes_block(["[00:00:01] x"])
     assert "meeting notes" not in llm.TAGS_PROMPT
+
+
+@pytest.mark.parametrize(
+    ("backend", "model", "url", "leaves"),
+    [
+        ("ollama", "qwen3.5:9b", "http://localhost:11434", False),
+        ("ollama", "qwen3.5:9b", "127.0.0.1:11434", False),
+        ("ollama", "qwen3.5:9b", "0.0.0.0", False),
+        ("ollama", "qwen3.5:9b", "http://[::1]:11434", False),
+        ("ollama", "qwen3.5:9b", "http://gpu.example.com:11434", True),
+        ("ollama", "qwen3.5:9b", "http://localhost.example.com", True),
+        ("ollama", "qwen3.5:9b", "http://[broken", True),
+        ("ollama", "gpt-oss:120b-cloud", "http://localhost:11434", True),
+        ("ollama", "glm-4.6:cloud", "http://localhost:11434", True),
+        ("claude", "sonnet", "http://localhost:11434", True),
+        ("copilot", "", "http://localhost:11434", True),
+    ],
+)
+def test_leaves_machine(backend, model, url, leaves):
+    assert llm.leaves_machine(backend, model, url) is leaves

@@ -12,6 +12,7 @@ from mic2md.writer import (
     TRANSCRIPTS_DIR,
     extract_notes,
     extract_summary,
+    is_sensitive,
     parse_document,
     split_front_matter,
 )
@@ -106,7 +107,8 @@ def render_session(path: Path) -> str:
     if notes:
         body.append("<h2>Notes</h2><pre>" + escape("\n".join(notes)) + "</pre>")
     body.append(f"<h2>Transcript</h2><pre>{escape(transcript)}</pre>")
-    return _page(title, "".join(body))
+    # The page title ends up in the browser's history, so it stays neutral too.
+    return _page(index.PRIVATE_TITLE if is_sensitive(meta) else title, "".join(body))
 
 
 def resolve_session(output_dir: Path, relpath: str) -> Path | None:

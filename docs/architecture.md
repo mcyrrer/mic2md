@@ -154,6 +154,9 @@ reader/writer threads per external CLI call, joined before returning.
   block (also accepting the pre-rename `voice2text:summary` marker for backward
   compatibility) — the summary block is always stripped before transcript text is
   fed back into any LLM prompt.
+- **Sensitive text needs consent to leave the computer.** `cli._may_send` is asked before any
+  LLM pass on a session marked `sensitive: true`, and `index.collect` replaces such a session's
+  title and tags before anything else sees them.
 - **`index.md` is a derived, disposable artifact.** It is fully regenerated from
   session front matter on every mutating command and by `reindex`; the code never
   edits it incrementally, and its own footer tells the reader edits will be

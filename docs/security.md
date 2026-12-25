@@ -41,6 +41,21 @@ This is the one security-relevant choice `mic2md` exposes to the user, via `--ba
   attendee list leave the local machine and become subject to that provider's own data
   handling/retention policies, which mic2md has no control over.
 
+**Sensitive sessions** (`sensitive: true`, set with `--sensitive`) add a second decision per run.
+`cli._may_send` stands before every LLM call path (recording, `polish`, `summarize`, `tag`) and
+stops the pass unless you pass `--allow-cloud` or answer yes in the terminal. `llm.leaves_machine`
+decides what counts: `claude`, `copilot`, Ollama on a host other than this one, and Ollama's own
+cloud models (names ending in `cloud`), which a local Ollama server passes on. `tag --all` skips
+sensitive sessions without asking. Their title and tags stay out of the file name, `index.md`, the
+web list and the "existing tags" sent along when other notes are tagged. Limits:
+- The files are not encrypted, and the folder still shows that a session exists, when and of what
+  type. Anyone who can read the folder can read the title inside the file.
+- Marking an existing session by hand doesn't rename it, so a title in its file name stays.
+- Consent isn't saved, but text already sent can't be called back.
+- The check reads the front matter. If that block is broken by hand (e.g. no closing `---`), the
+  mark isn't seen.
+- A program in front of Ollama on this computer (a proxy or tunnel) isn't detected.
+
 Mitigations already in place for the cloud path:
 - Both CLIs are invoked from an **empty temporary directory** (`llm._run_cli`), so no
   `CLAUDE.md`, `AGENTS.md`, `.github/copilot-instructions.md`, or other project files are

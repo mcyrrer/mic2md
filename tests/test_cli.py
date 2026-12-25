@@ -1331,3 +1331,187 @@ def test_tag_all_picks_sessions_with_only_your_own_tags(tmp_path, monkeypatch):
     assert _invoke("tag", "--all", "-o", tmp_path).exit_code == 0
     assert _meta(own)["tags"] == "[mine, new]"
     assert _meta(done)["tags"] == "[mine, x]"
+
+
+@pytest.fixture
+def llm_calls(monkeypatch):
+    """The real LLM call path with only the transport faked; collects what would be sent."""
+    from mic2md import cli
+
+    calls = []
+
+    def chat(messages, model, url, on_token=None, timeout=0, backend="ollama"):
+        calls.append((backend, messages))
+        return '["llm-tag"]' if "You pick tags" in messages[0]["content"] else "# T\n\nLLM text."
+
+    monkeypatch.setattr(cli.llm, "chat", chat)
+    monkeypatch.setattr(cli.llm, "check", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_ask", lambda *a, **k: pytest.fail("prompted"))
+    return calls
+
+
+CLOUD = [
+    ["-b", "claude"],
+    ["-b", "copilot"],
+    ["--llm", "gpt-oss:120b-cloud"],
+    ["--ollama-url", "http://gpu.example.com:11434"],
+]
+SENSITIVE = "meeting: Layoffs\nsensitive: true\n"
+
+
+@pytest.mark.parametrize("cloud", CLOUD, ids=lambda c: c[-1])
+@pytest.mark.parametrize("command", ["polish", "summarize", "tag"])
+def test_sensitive_session_needs_consent_for_the_cloud(tmp_path, llm_calls, command, cloud):
+    f = _raw_session(tmp_path, meta=SENSITIVE)
+    before = f.read_bytes()
+
+    result = _invoke(command, f, "-o", tmp_path, *cloud)
+    assert result.exit_code == 1 and "--allow-cloud" in result.output
+    assert llm_calls == [] and f.read_bytes() == before
+    assert not list(f.parent.glob("*.raw.md"))
+
+    assert _invoke(command, f, "-o", tmp_path, *cloud, "--allow-cloud").exit_code == 0
+    assert llm_calls and f.read_bytes() != before
+    assert _meta(f)["sensitive"] == "true"
+    # Consent is for that run only, and may also be given before the command.
+    llm_calls.clear()
+    assert _invoke(command, f, "-o", tmp_path, *cloud).exit_code == 1
+    assert llm_calls == []
+    assert _invoke("--allow-cloud", command, f, "-o", tmp_path, *cloud).exit_code == 0
+
+
+@pytest.mark.parametrize("command", ["polish", "summarize", "tag"])
+def test_sensitive_session_needs_no_consent_for_a_local_model(tmp_path, llm_calls, command):
+    f = _raw_session(tmp_path, meta=SENSITIVE)
+    assert _invoke(command, f, "-o", tmp_path).exit_code == 0
+    assert llm_calls
+
+
+@pytest.mark.parametrize(("answer", "sent"), [("y", True), ("n", False), ("", False)])
+def test_consent_can_be_given_in_the_terminal_once_per_run(
+    tmp_path, monkeypatch, llm_calls, answer, sent
+):
+    from mic2md import cli
+
+    asked = []
+    monkeypatch.setattr(cli, "_interactive", lambda: True)
+    monkeypatch.setattr(cli, "_ask", lambda q, default="": asked.append(q) or answer or default)
+    f = _raw_session(tmp_path, meta=SENSITIVE)
+    assert _invoke("polish", f, "-o", tmp_path, "-b", "claude").exit_code == (0 if sent else 1)
+    assert len(asked) == 1 and bool(llm_calls) is sent
+
+
+def test_tag_all_skips_sensitive_sessions_without_asking(tmp_path, monkeypatch, llm_calls):
+    from mic2md import cli
+
+    monkeypatch.setattr(cli, "_interactive", lambda: True)  # llm_calls fails on any prompt
+    private = _raw_session(tmp_path, meta=SENSITIVE)
+    normal = _raw_session(tmp_path, name="2026-09-24T10-00-00.md")
+    assert _invoke("tag", "--all", "-o", tmp_path, "-b", "claude").exit_code == 0
+    assert len(llm_calls) == 1
+    assert "tags" not in _meta(private) and _meta(normal)["tags"] == "[llm-tag]"
+    assert _invoke("tag", "--all", "-o", tmp_path, "-b", "claude", "--allow-cloud").exit_code == 0
+    assert _meta(private)["tags"] == "[llm-tag]"
+
+
+def test_tags_of_sensitive_sessions_never_reach_another_prompt(tmp_path, llm_calls):
+    _raw_session(tmp_path, meta=SENSITIVE + "tags: [secret-project]\n")
+    f = _raw_session(tmp_path, name="2026-09-24T10-00-00.md")
+    assert _invoke("tag", f, "-o", tmp_path, "-b", "claude").exit_code == 0
+    assert "secret-project" not in str(llm_calls)
+
+
+@pytest.mark.parametrize("command", ["polish", "summarize"])
+@pytest.mark.parametrize("marked_in", ["flag", "file"])
+def test_sensitive_import(tmp_path, llm_calls, command, marked_in):
+    ext = tmp_path / "ext.md"
+    mark = "sensitive: true\n" if marked_in == "file" else ""
+    ext.write_text(f"---\nmeeting: Layoffs\n{mark}---\n\nWe let ten people go.\n")
+    out = tmp_path / "out"
+    flag = ["--sensitive"] if marked_in == "flag" else []
+    assert _invoke(command, ext, "-o", out, "-b", "claude", *flag).exit_code == 1
+    assert llm_calls == []
+    (f,) = _sessions(out)
+    assert "layoffs" not in f.name and "We let ten people go." in f.read_text()
+    assert _meta(f)["sensitive"] == "true" and _meta(f)["meeting"] == "Layoffs"
+    index_text = (out / "index.md").read_text()
+    assert "Layoffs" not in index_text and "Private session" in index_text
+
+
+def test_sensitive_notes(tmp_path):
+    result = _invoke("notes", "--sensitive", "-o", tmp_path, input="Hi")
+    assert result.exit_code == 0, result.output
+    assert _meta(_only_session(tmp_path))["sensitive"] == "true"
+
+
+@pytest.mark.parametrize("command", ["polish", "summarize", "tag"])
+def test_sensitive_flag_on_an_existing_session_is_refused(tmp_path, llm_calls, command):
+    f = _raw_session(tmp_path)
+    before = f.read_bytes()
+    result = _invoke("--sensitive", command, f, "-o", tmp_path, "-b", "claude")
+    assert result.exit_code == 2 and "sensitive: true" in result.output
+    assert llm_calls == [] and f.read_bytes() == before
+
+
+def _stub_sensitive_recording(tmp_path, monkeypatch):
+    from mic2md import cli
+
+    stream = cli._stream_llm
+    _stub_recording(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli, "_stream_llm", stream)  # the real one; llm_calls fakes the transport
+
+
+def test_sensitive_recording_without_consent_keeps_the_raw_transcript(
+    tmp_path, monkeypatch, llm_calls
+):
+    _stub_sensitive_recording(tmp_path, monkeypatch)
+    out = tmp_path / "out"
+    base = ["--sensitive", "--meeting", "Layoffs", "--tags", "mine", "-b", "claude", "-o", out]
+    result = _invoke(*base)
+
+    assert result.exit_code == 1 and "raw transcript is saved" in result.output
+    assert llm_calls == []
+    f = _only_session(out)
+    assert "layoffs" not in f.name and "We ship on Friday." in f.read_text()
+    meta = _meta(f)
+    assert (meta["sensitive"], meta["meeting"], meta["tags"]) == ("true", "Layoffs", "[mine]")
+    # The real title is nowhere else.
+    others = [p for p in out.rglob("*") if p.is_file() and p != f]
+    assert others and all("Layoffs" not in p.read_text() for p in others)
+
+
+@pytest.mark.parametrize("how", ["flag", "after command", "prompt"])
+def test_sensitive_recording_with_consent_runs_every_step(tmp_path, monkeypatch, llm_calls, how):
+    from mic2md import cli
+
+    _stub_sensitive_recording(tmp_path, monkeypatch)
+    out = tmp_path / "out"
+    args = ["--sensitive", "--no-calendar", "-b", "claude", "-o", out]
+    asked = []
+    if how == "flag":
+        args.append("--allow-cloud")
+    elif how == "after command":
+        args = ["--no-calendar", "summarize", "--sensitive", "--allow-cloud", "-b", "claude"]
+        args += ["-o", out]
+    else:
+        monkeypatch.setattr(cli, "_interactive", lambda: True)
+        monkeypatch.setattr(cli, "_ask", lambda q, default="": asked.append(q) or "y")
+    result = _invoke(*args)
+
+    assert result.exit_code == 0, result.output
+    assert len(llm_calls) == 3  # polish, summary, tags
+    assert len(asked) == (how == "prompt")
+    assert _meta(_only_session(out))["sensitive"] == "true"
+
+
+def test_no_llm_recording_never_asks_for_consent(tmp_path, monkeypatch, llm_calls):
+    from contextlib import ExitStack
+
+    from mic2md import cli
+
+    _stub_sensitive_recording(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli, "_interactive", lambda: True)
+    opts = cli.RecordOptions(no_llm=True, no_calendar=True, sensitive=True)
+    with ExitStack() as stack:
+        writer, _ = cli._record(opts, cli.Backend.claude, "m", "u", tmp_path / "o", stack=stack)
+    assert llm_calls == [] and "We ship on Friday." in writer.path.read_text()

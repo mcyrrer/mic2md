@@ -127,6 +127,15 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   `user_tags:` when the file is created. `user_tags` is the subset an LLM pass may not replace;
   `_run_tags` returns `writer.merge_tags(user, llm)`, yours first, so every caller merges the same
   way. `tag --all` picks sessions with no tags beyond `user_tags` (`index._needs_tags`).
+- **Sensitive sessions**: `--sensitive` (recordings, imports and `notes`) writes `sensitive: true`;
+  read it with `writer.is_sensitive`. The file name gets no slug, and `index.collect` hands out
+  `PRIVATE_TITLE` and no tags, so `index.md`, the web list, `tag_counts` and other notes' prompts
+  never see the real ones. The real title belongs only in the session's own files.
+- **Cloud consent**: every command that calls the LLM must first ask `cli._may_send`. For a
+  sensitive session whose text would leave the computer (`llm.leaves_machine`: claude, copilot,
+  Ollama on another host or an Ollama `*cloud` model) it needs `--allow-cloud` or a yes in the
+  terminal, for that run only. Otherwise there is no LLM pass and the text stays as it is.
+  Recording asks before it starts; `tag --all` skips such sessions without asking.
 - **Session id** = file name without `.md`. `index.find_session` is the only lookup by id; it
   accepts nothing but names in the session format, and only files under `transcripts/`.
 - **Glossary**: `--glossary` / `<output_dir>/glossary.txt` (`cli._glossary_terms`,
@@ -155,7 +164,8 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
 - **File names** come from `writer.session_filename`: `%Y-%m-%dT%H-%M-%S.md`, ISO 8601 with
   `-` instead of `:`, plus a `-<slug>` suffix (`slugify_title`, lowercase-hyphenated, max 20
   chars) when a meeting title is known. `index._SESSION_NAME` and `migrate_flat` must accept
-  both the bare and suffixed forms. Front matter is flat `key: value` lines. `parse_document`
+  both the bare and suffixed forms. Front matter is flat `key: value` lines (`render_front_matter`
+  turns line breaks in a value into spaces, so a title can't add keys). `parse_document`
   depends on
   that format. It still reads the `<summary>Raw transcript</summary>` section that older
   polished files have; newer files contain only the polished body.

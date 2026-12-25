@@ -14,6 +14,7 @@ from mic2md.writer import (
     MAX_TAGS,
     TRANSCRIPTS_DIR,
     SessionType,
+    is_sensitive,
     merge_tags,
     parse_document,
     parse_tags,
@@ -23,6 +24,8 @@ from mic2md.writer import (
 )
 
 INDEX_FILE = "index.md"
+# Shown instead of the title of a sensitive session, everywhere outside its own files.
+PRIVATE_TITLE = "Private session"
 _SESSION_NAME = re.compile(r"\A(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})(?:-[a-z0-9-]+)?\.md\Z")
 _MONTH_DIR = re.compile(r"\A\d{4}-\d{2}\Z")
 
@@ -35,6 +38,8 @@ class Entry:
     tags: list[str] = field(default_factory=list)
     session_type: SessionType = DEFAULT_TYPE
     needs_tags: bool = False  # see _needs_tags
+    # The title and tags above are then the neutral ones; the real ones are only in the file.
+    sensitive: bool = False
 
 
 def _started(meta: dict[str, str], path: Path) -> datetime:
@@ -73,7 +78,11 @@ def find_session(output_dir: Path, session_id: str) -> Path | None:
 
 
 def collect(output_dir: Path) -> list[Entry]:
-    """All session files under ``transcripts/``, newest first."""
+    """All session files under ``transcripts/``, newest first.
+
+    Sensitive sessions get a neutral title and no tags already here, so nothing built from the
+    entries (``index.md``, the web list, tag suggestions, the tagger's prompt) can show them.
+    """
     entries = []
     for path in (output_dir / TRANSCRIPTS_DIR).rglob("*.md"):
         if not _SESSION_NAME.match(path.name):
@@ -86,14 +95,16 @@ def collect(output_dir: Path) -> list[Entry]:
             started = _started(meta, path)
         except ValueError:
             continue
+        sensitive = is_sensitive(meta)
         entries.append(
             Entry(
                 started,
-                meta.get("meeting", ""),
+                PRIVATE_TITLE if sensitive else meta.get("meeting", ""),
                 path.relative_to(output_dir),
-                parse_tags(meta.get("tags", "")),
+                [] if sensitive else parse_tags(meta.get("tags", "")),
                 session_type(meta),
                 _needs_tags(meta),
+                sensitive,
             )
         )
     entries.sort(key=lambda e: e.started.replace(tzinfo=None), reverse=True)

@@ -92,9 +92,9 @@ between the two writes loses nothing.
 
 ### 4. Sensitive sessions (S)
 
-- [ ] `--sensitive`, saved as `sensitive: true`.
-- [ ] The file name gets no title slug, and `index.md` shows a neutral title.
-- [ ] A sensitive session is not sent to a cloud backend unless you confirm it for that session.
+- [x] `--sensitive`, saved as `sensitive: true`.
+- [x] The file name gets no title slug, and `index.md` shows a neutral title.
+- [x] A sensitive session is not sent to a cloud backend unless you confirm it for that session.
 
 **Done when:** the real title is only found inside the session's own files.
 

@@ -273,3 +273,19 @@ def test_find_session_prefers_the_current_layout(tmp_path):
     _file(tmp_path, "2026-09-01T10-00-00", folder="transcripts/2026-09")
     new = _file(tmp_path, "2026-09-01T10-00-00")
     assert index.find_session(tmp_path, "2026-09-01T10-00-00") == new
+
+
+def test_sensitive_sessions_are_neutral_everywhere_outside_their_file(tmp_path):
+    front = "meeting: Layoffs\ntags: [secret, budget]\nuser_tags: [secret]\nsensitive: true\n"
+    f = _file(tmp_path, "2026-09-01T10-00-00", front)
+    _file(tmp_path, "2026-09-02T10-00-00", "meeting: Standup\ntags: [budget]\n")
+
+    text = index.update(tmp_path).read_text()
+
+    assert "| meeting | Private session |  |" in text and f.name in text
+    assert "Layoffs" not in text and "secret" not in text
+    assert "`budget` (1)" in text
+    assert index.tag_counts(tmp_path) == [("budget", 1)]
+    assert index.known_tags(tmp_path) == ["budget"]
+    entry = index.collect(tmp_path)[1]
+    assert entry.sensitive and not entry.needs_tags  # still known to be tagged already

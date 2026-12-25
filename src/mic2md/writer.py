@@ -29,6 +29,20 @@ def session_type(meta: dict[str, str]) -> SessionType:
         return DEFAULT_TYPE
 
 
+_NOT_SENSITIVE = {"", "false", "no", "off", "0"}
+
+
+def is_sensitive(meta: dict[str, str]) -> bool:
+    """Whether the session is marked ``sensitive:``. Any value but a clear "no" counts, so a
+    hand-edited file is rather treated as sensitive once too often."""
+    return meta.get("sensitive", "").strip().strip("\"'").lower() not in _NOT_SENSITIVE
+
+
+def _file_title(meta: dict[str, str]) -> str:
+    """The title to build the file name from: none for a sensitive session."""
+    return "" if is_sensitive(meta) else meta.get("meeting", "")
+
+
 _FRONT_MATTER = re.compile(r"\A---\n(.*?)\n---\n", re.S)
 # Files polished by older versions kept the raw transcript in a <details> section.
 _RAW_SECTION = re.compile(
@@ -89,8 +103,15 @@ def format_duration(td: timedelta) -> str:
     return f"{total // 3600:02d}:{total % 3600 // 60:02d}:{total % 60:02d}"
 
 
+def _one_line(value: object) -> str:
+    return " ".join(str(value).splitlines())
+
+
 def render_front_matter(meta: dict[str, str]) -> str:
-    return "---\n" + "".join(f"{k}: {v}".rstrip() + "\n" for k, v in meta.items()) + "---\n"
+    """Flat ``key: value`` lines. Line breaks in a value (a pasted or imported title) become
+    spaces, so it can't add keys of its own or end the block."""
+    lines = (f"{_one_line(k)}: {_one_line(v)}".rstrip() + "\n" for k, v in meta.items())
+    return "---\n" + "".join(lines) + "---\n"
 
 
 def format_tags(tags: list[str]) -> str:
@@ -231,7 +252,7 @@ class SessionWriter:
         session_type: SessionType = DEFAULT_TYPE,
     ) -> None:
         self.started = started.astimezone()
-        title = (extra_meta or {}).get("meeting", "")
+        title = _file_title(extra_meta or {})
         self.path = session_path(output_dir, self.started, title, session_type)
         self.meta = {
             "date": self.started.isoformat(timespec="seconds"),
@@ -302,7 +323,7 @@ def import_document(output_dir: Path, started: datetime, meta: dict[str, str], b
     If a session (or the original left by a deleted one) already uses that second, the next
     free second is taken so the file name keeps the session pattern (and shows up in the index).
     """
-    title, kind = meta.get("meeting", ""), session_type(meta)
+    title, kind = _file_title(meta), session_type(meta)
     path = session_path(output_dir, started, title, kind)
     while path.exists() or raw_path(path).exists():
         started += timedelta(seconds=1)

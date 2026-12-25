@@ -128,6 +128,12 @@ Index updated: ~/Documents/mic2md/index.md
 - **Your own tags.** `--tags "q4 budget, hiring"` sets them when the recording starts. They come
   first in `tags:` and are also saved in `user_tags:`, so `polish`, `summarize` and `tag` only
   replace the LLM's tags. To drop one of your own later, remove it from both lines.
+- **Sensitive sessions.** `--sensitive` keeps the title out of the file name, and `index.md` and
+  the web list show "Private session" without tags. The text only goes to a cloud LLM (`claude`,
+  `copilot`, Ollama on another computer or an Ollama cloud model) if you say yes in the terminal
+  or pass `--allow-cloud`; otherwise you keep the raw transcript. To mark an existing session, add
+  `sensitive: true` to its front matter and run `mic2md reindex` (its file name doesn't change).
+  The files themselves are not encrypted.
 - **Organized by type and month with an index.** Sessions go into
   `transcripts/<type>/YYYY-MM/` (e.g. `transcripts/meeting/2026-09/`) inside the output folder.
   `index.md` in the output folder has one table per month (date, time, type, title, tags), newest first, and a Tags section listing every tag with links to its notes.
@@ -153,6 +159,7 @@ mic2md --no-llm                         # raw transcript only, no LLM pass
 mic2md --no-calendar                    # don't look up or ask for the meeting
 mic2md --meeting "Standup" --participants "Ana, Erik" summarize   # known meeting, no prompts
 mic2md --tags "q4 budget, hiring"        # your own tags, kept next to the LLM's
+mic2md --sensitive                      # neutral title in the index, no cloud LLM without a yes
 mic2md --session-file ~/tmp/mic2md-session.txt   # write the session file's path there, for tailing
 mic2md -T thoughts                      # general thoughts: no calendar, ideas + next steps
 mic2md --backend claude                 # polish with Claude (`claude -p`) instead of Ollama
@@ -180,8 +187,8 @@ mic2md web                              # browse sessions in a local, read-only 
 mic2md models                           # list models and which are downloaded
 ```
 
-`--backend`, `--llm`, `--lang`, `--ollama-url`, `--output-dir` and `--glossary` also work
-with the commands, before or after the command name: `mic2md -b claude summarize FILE` and
+`--backend`, `--llm`, `--lang`, `--ollama-url`, `--output-dir`, `--glossary` and `--allow-cloud`
+also work with the commands, before or after the command name: `mic2md -b claude summarize FILE` and
 `mic2md summarize FILE -b claude` do the same thing. Recording-only options (`-m`,
 `--model-path`, `-d`, `--silence-ms`, `--threshold`, `--no-calendar`, `--meeting`,
 `--participants`, `--tags`, `--session-file`) go before the command,
@@ -219,6 +226,8 @@ Without a command, `mic2md` records, polishes and summarizes. `p` and `s` are sh
 | `--meeting` | `MIC2MD_MEETING` | | Meeting title for the session. Skips the calendar and the prompts; also used for the file name, Whisper's vocabulary and the glossary. Meetings only (ignored with `-T thoughts`) |
 | `--participants` | `MIC2MD_PARTICIPANTS` | | Comma-separated names, used with `--meeting` (or alone; then the title stays empty). Ignored with `-T thoughts` |
 | `--tags` | `MIC2MD_TAGS` | | Your own tags, comma-separated, at most 8. Kept when the LLM's tags are replaced. Also on `notes` |
+| `--sensitive` | | off | Mark a new recording or import as sensitive (see Features). Also on `polish`/`summarize` for imports, and on `notes` |
+| `--allow-cloud` | | off | Let this run send sensitive sessions to a cloud LLM without asking. Also on `polish`, `summarize` and `tag` |
 | `--session-file` | | | Write the absolute path of the session file to this file as soon as it's created, so another program can follow the transcript |
 | `--fullscreen / --no-fullscreen` | `MIC2MD_FULLSCREEN` | on | Use the whole terminal while recording; `--no-fullscreen` shows a one-line status bar instead |
 | `-t, --transcript` | | off | Also print the transcript to the terminal (in fullscreen: when recording stops, so it stays in the scrollback) |

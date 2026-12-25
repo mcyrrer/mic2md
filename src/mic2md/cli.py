@@ -35,6 +35,7 @@ from mic2md.writer import (
     import_document,
     insert_summary,
     is_raw_path,
+    is_sensitive,
     merge_tags,
     normalize_tag,
     parse_document,
@@ -126,6 +127,21 @@ TagsOpt = Annotated[
         "tags and are never replaced by them.",
     ),
 ]
+SensitiveOpt = Annotated[
+    bool,
+    typer.Option(
+        "--sensitive",
+        help="Mark a new recording or import as sensitive: no title in the file name, a neutral "
+        "title in index.md, and no text to a cloud LLM unless you confirm it.",
+    ),
+]
+AllowCloudOpt = Annotated[
+    bool,
+    typer.Option(
+        "--allow-cloud",
+        help="Let this run send sensitive sessions to a cloud LLM without asking.",
+    ),
+]
 GLOSSARY_FILE = "glossary.txt"
 GlossaryOpt = Annotated[
     Path | None,
@@ -183,6 +199,8 @@ SHARED_OPTIONS = (
     "session_type",
     "keep_raw",
     "tags",
+    "sensitive",
+    "allow_cloud",
 )
 
 
@@ -469,6 +487,51 @@ def _stream_llm(
         elapsed = time.monotonic() - progress.started
         console.print(f"[dim]Done in {elapsed:.0f}s ({progress.chars:,} characters).[/]")
     return result
+
+
+def _may_send(
+    meta: dict[str, str],
+    backend: Backend,
+    model: str,
+    url: str,
+    allow_cloud: bool,
+    *,
+    ask: bool = True,
+) -> bool:
+    """Whether the LLM may see this session. Every command that calls the LLM asks this first.
+
+    Only a sensitive session whose text would leave the computer needs consent: --allow-cloud, or
+    a yes in the terminal (never asked for with ``ask=False``). It holds for this run only.
+    """
+    if allow_cloud or not is_sensitive(meta):
+        return True
+    if not llm.leaves_machine(backend.value, model, url):
+        return True
+    label = escape(llm.describe(backend.value, model))
+    if ask and _interactive():
+        question = f"This session is sensitive. Send its text to {label}, outside this computer?"
+        if _ask(f"{question} (y/n)", "n").lower() in ("y", "yes", "j", "ja"):
+            return True
+    console.print(
+        f"[yellow]⚠ Sensitive session: nothing is sent to {label}, so there is no LLM pass and "
+        "the text stays as it is.[/] [dim]Use --allow-cloud to allow it, or a local model with "
+        "-b ollama.[/]",
+        soft_wrap=True,
+    )
+    return False
+
+
+def _refuse_sensitive_flag(sensitive: bool) -> None:
+    """--sensitive on an existing session can't be ignored (its text might be sent off) and
+    can't be honoured fully (its file name may hold the title), so stop and say what to do."""
+    if sensitive:
+        console.print(
+            "[red]--sensitive only applies to a new recording or import.[/] For an existing "
+            "session, add `sensitive: true` to its front matter and run `mic2md reindex`. "
+            "[dim]A title in its file name stays there.[/]",
+            soft_wrap=True,
+        )
+        raise typer.Exit(2)
 
 
 def _run_tags(
@@ -850,6 +913,8 @@ def main(
     session_type: TypeOpt = None,
     keep_raw: KeepRawOpt = True,
     tags: TagsOpt = "",
+    sensitive: SensitiveOpt = False,
+    allow_cloud: AllowCloudOpt = False,
     version: Annotated[
         bool | None, typer.Option("--version", callback=_version, is_eager=True)
     ] = None,
@@ -874,6 +939,8 @@ def main(
         fullscreen=fullscreen,
         keep_raw=keep_raw,
         tags=tags,
+        sensitive=sensitive,
+        allow_cloud=allow_cloud,
     )
     if ctx.invoked_subcommand is not None:
         # The converted values (Path, enums), not the raw strings in ctx.params.
@@ -887,6 +954,8 @@ def main(
             "session_type": session_type,
             "keep_raw": keep_raw,
             "tags": tags,
+            "sensitive": sensitive,
+            "allow_cloud": allow_cloud,
         }
         ctx.obj = {n: values[n] for n in SHARED_OPTIONS if _from_command_line(ctx, n)}
         # For `summarize` without a file, which records first.
@@ -907,6 +976,7 @@ def main(
         ollama_url=ollama_url,
         glossary=glossary,
         session_type=None,
+        allow_cloud=allow_cloud,
     )
 
 
@@ -947,6 +1017,8 @@ class RecordOptions:
     session_type: SessionType = DEFAULT_TYPE
     keep_raw: bool = True
     tags: str = ""
+    sensitive: bool = False
+    allow_cloud: bool = False
 
 
 def _done() -> None:
@@ -987,6 +1059,12 @@ def _record(
     """
     language = opts.lang.value
     model_size, model_path, no_llm = opts.model_size, opts.model_path, opts.no_llm
+    marks = {"sensitive": "true"} if opts.sensitive else {}
+    if not no_llm:
+        # Asked before recording: the fullscreen view can't prompt. The answer also covers the
+        # summary that may follow.
+        opts.allow_cloud = _may_send(marks, backend, llm_model, ollama_url, opts.allow_cloud)
+        no_llm = not opts.allow_cloud
     try:
         if model_path:
             path, model_name = model_path.expanduser(), model_path.stem
@@ -1020,7 +1098,7 @@ def _record(
         started,
         language,
         model_name,
-        extra_meta={**meeting_meta, **_own_tags(opts.tags)},
+        extra_meta={**meeting_meta, **marks, **_own_tags(opts.tags)},
         session_type=opts.session_type,
     )
     if opts.session_file:
@@ -1145,6 +1223,8 @@ def polish(
     glossary: GlossaryOpt = None,
     session_type: TypeOpt = None,
     keep_raw: KeepRawOpt = True,
+    sensitive: SensitiveOpt = False,
+    allow_cloud: AllowCloudOpt = False,
 ) -> None:
     """Re-run the LLM polish on a session file, from the original transcript if it was kept.
 
@@ -1163,10 +1243,15 @@ def polish(
     terms = _glossary_terms(_inherit(ctx, "glossary", glossary), output_dir)
     keep_raw = _inherit(ctx, "keep_raw", keep_raw)
     _refuse_original(file, output_dir)
+    sensitive = _inherit(ctx, "sensitive", sensitive)
+    allow_cloud = _inherit(ctx, "allow_cloud", allow_cloud)
     imported = not file.resolve().is_relative_to(output_dir)
     if imported:
-        file = _import_external(file, output_dir, lang, _inherit(ctx, "session_type", session_type))
+        kind = _inherit(ctx, "session_type", session_type)
+        file = _import_external(file, output_dir, lang, kind, sensitive)
         _update_index(output_dir)
+    else:
+        _refuse_sensitive_flag(sensitive)
     text = file.read_text(encoding="utf-8")
     meta, _ = parse_document(text)
     raw, is_original = polish_source(file, text)
@@ -1175,7 +1260,11 @@ def polish(
         raise typer.Exit(1)
     language = lang.value if lang else meta.get("language", "en")
     llm_model = llm_model or llm.default_model(backend.value)
-    polished = _run_polish(raw, language, backend, llm_model, ollama_url, _llm_terms(meta, terms))
+    polished = None
+    if _may_send(meta, backend, llm_model, ollama_url, allow_cloud):
+        polished = _run_polish(
+            raw, language, backend, llm_model, ollama_url, _llm_terms(meta, terms)
+        )
     if polished is None:
         if imported:
             console.print(f"[dim]The imported file is kept: {file}[/]", soft_wrap=True)
@@ -1192,7 +1281,11 @@ def polish(
 
 
 def _import_external(
-    file: Path, output_dir: Path, lang: Lang | None, kind: SessionType | None = None
+    file: Path,
+    output_dir: Path,
+    lang: Lang | None,
+    kind: SessionType | None = None,
+    sensitive: bool = False,
 ) -> Path:
     """Copy a file from outside the output folder into it, asking for the front matter.
 
@@ -1213,6 +1306,8 @@ def _import_external(
     )
     when, front = _ask_front_matter(meta, default_when, default_lang, kind or session_type(meta))
     front["source"] = str(file.resolve())
+    if sensitive:
+        front["sensitive"] = "true"
     path = import_document(output_dir, when, front, body)
     console.print(f"[green]✔ Imported to[/] {path}", soft_wrap=True)
     return path
@@ -1272,6 +1367,8 @@ def _record_for_summary(
     terms: list[str],
     stack: ExitStack,
     kind: SessionType | None = None,
+    sensitive: bool = False,
+    allow_cloud: bool = False,
 ) -> Path:
     """Record and polish a new session for `summarize`; returns its file.
 
@@ -1283,12 +1380,22 @@ def _record_for_summary(
         opts.lang = lang
     if kind:
         opts.session_type = kind
+    opts.sensitive = opts.sensitive or sensitive
+    opts.allow_cloud = opts.allow_cloud or allow_cloud
     if opts.no_llm:
         console.print("[red]--no-llm can't be combined with summarize.[/]")
         raise typer.Exit(2)
     writer, polished = _record(
         opts, backend, llm_model, ollama_url, output_dir, terms, tag=False, stack=stack
     )
+    if polished is None and not opts.allow_cloud and opts.sensitive:
+        _say(
+            "[yellow]⚠ Sensitive session: the raw transcript is saved, and nothing was polished, "
+            "tagged or summarized.[/] Do it later with a local model, or add --allow-cloud: "
+            f"`mic2md polish {writer.path}`, then `mic2md summarize`.",
+            soft_wrap=True,
+        )
+        raise typer.Exit(1)
     if polished is None:
         _say(
             "[yellow]⚠ Skipping the summary because polishing didn't finish. Run "
@@ -1334,6 +1441,8 @@ def summarize(
     ] = llm.DEFAULT_URL,
     glossary: GlossaryOpt = None,
     session_type: TypeOpt = None,
+    sensitive: SensitiveOpt = False,
+    allow_cloud: AllowCloudOpt = False,
 ) -> None:
     """Add a summary (for meetings: decisions and action items) to the top of a session file.
 
@@ -1355,9 +1464,22 @@ def summarize(
     output_dir = _inherit(ctx, "output_dir", output_dir).expanduser().resolve()
     terms = _glossary_terms(_inherit(ctx, "glossary", glossary), output_dir)
     kind = _inherit(ctx, "session_type", session_type)
+    sensitive = _inherit(ctx, "sensitive", sensitive)
+    allow_cloud = _inherit(ctx, "allow_cloud", allow_cloud)
     with ExitStack() as stack:
         summary = _summarize(
-            ctx, file, lang, backend, llm_model, ollama_url, output_dir, terms, stack, kind
+            ctx,
+            file,
+            lang,
+            backend,
+            llm_model,
+            ollama_url,
+            output_dir,
+            terms,
+            stack,
+            kind,
+            sensitive,
+            allow_cloud,
         )
         _done()
     _emit_stdout(summary)
@@ -1374,6 +1496,8 @@ def _summarize(
     terms: list[str],
     stack: ExitStack,
     kind: SessionType | None = None,
+    sensitive: bool = False,
+    allow_cloud: bool = False,
 ) -> str:
     """The body of `summarize`; returns the summary that was inserted."""
     imported = False
@@ -1381,37 +1505,52 @@ def _summarize(
         _refuse_original(file, output_dir)
     if file is None:
         file = _record_for_summary(
-            ctx, lang, backend, llm_model, ollama_url, output_dir, terms, stack, kind
+            ctx,
+            lang,
+            backend,
+            llm_model,
+            ollama_url,
+            output_dir,
+            terms,
+            stack,
+            kind,
+            sensitive,
+            allow_cloud,
         )
+        allow_cloud = True  # consent, if it was needed, was given before the recording
     elif imported := not file.resolve().is_relative_to(output_dir):
-        file = _import_external(file, output_dir, lang, kind)
+        file = _import_external(file, output_dir, lang, kind, sensitive)
         _update_index(output_dir)
+    else:
+        _refuse_sensitive_flag(sensitive)
     text = file.read_text(encoding="utf-8")
     meta, transcript = parse_document(text)
     if not transcript:
         _say("[red]No transcript found in file.[/]")
         raise typer.Exit(1)
     language = lang.value if lang else meta.get("language", "en")
-    summary = _stream_llm(
-        "summarizing",
-        backend,
-        llm_model,
-        ollama_url,
-        lambda on_token: llm.summarize(
-            transcript,
-            language,
-            meeting=meta.get("meeting", ""),
-            participants=meta.get("participants", ""),
-            model=llm_model,
-            url=ollama_url,
-            on_token=on_token,
-            backend=backend.value,
-            terms=terms,
-            notes=extract_notes(text),
-            session_type=session_type(meta).value,
-        ),
-        "file left unchanged",
-    )
+    summary = None
+    if _may_send(meta, backend, llm_model, ollama_url, allow_cloud):
+        summary = _stream_llm(
+            "summarizing",
+            backend,
+            llm_model,
+            ollama_url,
+            lambda on_token: llm.summarize(
+                transcript,
+                language,
+                meeting=meta.get("meeting", ""),
+                participants=meta.get("participants", ""),
+                model=llm_model,
+                url=ollama_url,
+                on_token=on_token,
+                backend=backend.value,
+                terms=terms,
+                notes=extract_notes(text),
+                session_type=session_type(meta).value,
+            ),
+            "file left unchanged",
+        )
     if summary is None:
         if imported:
             _say(f"[dim]The imported file is kept: {file}[/]", soft_wrap=True)
@@ -1443,6 +1582,7 @@ def notes(
     ] = DEFAULT_OUTPUT_DIR,
     session_type: TypeOpt = None,
     tags: TagsOpt = "",
+    sensitive: SensitiveOpt = False,
 ) -> None:
     """Save a pasted transcript (e.g. from Teams) as a session, as is: no polish or summary.
 
@@ -1464,6 +1604,8 @@ def notes(
         {}, datetime.now().astimezone(), lang.value if lang else "en", kind
     )
     front["source"] = "pasted"
+    if _inherit(ctx, "sensitive", sensitive):
+        front["sensitive"] = "true"
     front.update(_own_tags(_inherit(ctx, "tags", tags)))
     path = import_document(output_dir, when, front, body)
     _update_index(output_dir)
@@ -1495,24 +1637,29 @@ def tag(
     ollama_url: Annotated[
         str, typer.Option("--ollama-url", envvar="OLLAMA_HOST", help="Ollama server URL.")
     ] = llm.DEFAULT_URL,
+    allow_cloud: AllowCloudOpt = False,
 ) -> None:
     """Add topic tags to the front matter of session files (e.g. ones made before tags existed).
 
     Files given by name are always re-tagged; --all only picks sessions the LLM hasn't tagged yet
-    (also those that only have tags of your own). Your own tags are always kept.
+    (also those that only have tags of your own). Your own tags are always kept. With a cloud LLM,
+    --all skips sensitive sessions unless you add --allow-cloud.
     """
     backend = _inherit(ctx, "backend", backend)
     llm_model = _inherit(ctx, "llm_model", llm_model) or llm.default_model(backend.value)
     ollama_url = _inherit(ctx, "ollama_url", ollama_url)
     output_dir = _inherit(ctx, "output_dir", output_dir).expanduser()
+    allow_cloud = _inherit(ctx, "allow_cloud", allow_cloud)
+    _refuse_sensitive_flag(_inherit(ctx, "sensitive", False))
     targets = list(files or [])
     for path in targets:
         _refuse_original(path, output_dir)
+    named = set(targets)
     if all_untagged:
         targets += [
             output_dir / e.path
             for e in index.collect(output_dir)
-            if e.needs_tags and output_dir / e.path not in targets
+            if e.needs_tags and output_dir / e.path not in named
         ]
     if not targets:
         console.print("Nothing to tag. Pass session files, or --all for every untagged session.")
@@ -1528,6 +1675,11 @@ def tag(
         meta, transcript = parse_document(path.read_text(encoding="utf-8"))
         if not transcript:
             console.print("[yellow]⚠ No transcript, skipped.[/]")
+            continue
+        # Only a file you named is worth a question; --all could mean dozens of them.
+        ask = path in named
+        if not _may_send(meta, backend, llm_model, ollama_url, allow_cloud, ask=ask):
+            failed += ask
             continue
         language = meta.get("language", "en")
         tags = _run_tags(transcript, language, backend, llm_model, ollama_url, output_dir, meta)

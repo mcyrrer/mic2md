@@ -125,3 +125,17 @@ def test_server_binds_localhost_and_is_read_only(out, client):
     assert c.get("/", headers={"Host": "evil.example"}).status_code == 403
     assert "default-src 'none'" in c.get("/").headers["content-security-policy"]
     assert before == {p: p.stat().st_mtime_ns for p in out.rglob("*") if p.is_file()}
+
+
+def test_sensitive_title_is_only_on_the_session_page(tmp_path):
+    from mic2md import index
+
+    path = session_path(tmp_path, datetime(2026, 9, 3, 9, 0, 0))
+    path.parent.mkdir(parents=True)
+    write_final(path, {"meeting": "Layoffs", "tags": "[secret]", "sensitive": "true"}, "x", None)
+
+    listing = web.render_list(index.collect(tmp_path))
+    assert "Private session" in listing
+    assert "Layoffs" not in listing and "secret" not in listing
+    page = web.render_session(path)
+    assert "<title>Private session</title>" in page and "<h1>Layoffs</h1>" in page

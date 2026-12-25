@@ -344,3 +344,37 @@ def test_normalize_tag_has_one_definition():
 
     assert llm.normalize_tag is writer.normalize_tag
     assert llm.MAX_TAGS == writer.MAX_TAGS
+
+
+def test_sensitive_sessions_have_no_title_in_the_file_name(tmp_path):
+    from mic2md.writer import import_document
+
+    when = datetime(2026, 9, 1, 14, 0, 0)
+    meta = {"meeting": "Layoffs", "sensitive": "true"}
+    w = SessionWriter(tmp_path / "a", when, "en", "m", meta)
+    assert w.path.name == "2026-09-01T14-00-00.md"
+    assert parse_document(w.path.read_text())[0]["meeting"] == "Layoffs"
+    assert import_document(tmp_path / "b", when, meta, "x").name == "2026-09-01T14-00-00.md"
+
+
+def test_is_sensitive_doubts_in_favour_of_yes():
+    from mic2md.writer import is_sensitive
+
+    for value in ("true", "True", '"true"', "yes", "1", "maybe"):
+        assert is_sensitive({"sensitive": value}), value
+    for meta in ({}, {"sensitive": ""}, {"sensitive": "false"}, {"sensitive": "No"}):
+        assert not is_sensitive(meta), meta
+
+
+def test_front_matter_values_cannot_add_lines(tmp_path):
+    from mic2md.writer import render_front_matter, split_front_matter
+
+    for br in ("\n", "\r\n", "\r", "\u2028", "\x85", "\x0b"):
+        meta = {"meeting": f"A{br}sensitive: false{br}---{br}body", "sensitive": "true"}
+        path = tmp_path / "x.md"
+        path.write_text(render_front_matter(meta) + "\nreal body\n", encoding="utf-8")
+        got, body = split_front_matter(path.read_text(encoding="utf-8"))
+        assert got == {"meeting": "A sensitive: false --- body", "sensitive": "true"}, repr(br)
+        assert body == "\nreal body\n"
+    # Anything else in a value is left as it is, such as two spaces in a path.
+    assert "source: /a  b.md\n" in render_front_matter({"source": "/a  b.md"})

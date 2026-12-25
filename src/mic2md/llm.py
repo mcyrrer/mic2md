@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 from collections.abc import Callable
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -189,6 +190,27 @@ def describe(backend: str, model: str) -> str:
 def normalize_url(url: str) -> str:
     url = url.strip().rstrip("/")
     return url if "://" in url else f"http://{url}"
+
+
+# 0.0.0.0 and :: are listen addresses people put in OLLAMA_HOST; connecting stays on this machine.
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "::"}
+
+
+def leaves_machine(backend: str, model: str = "", url: str = DEFAULT_URL) -> bool:
+    """Whether a call with these settings sends its text to another computer.
+
+    True for the cloud backends, but also for Ollama on another host and for Ollama's own cloud
+    models (``name:cloud``, ``name:120b-cloud``), which the local server passes on.
+    """
+    if backend != OLLAMA:
+        return True
+    if model.strip().lower().endswith((":cloud", "-cloud")):
+        return True
+    try:
+        host = urlsplit(normalize_url(url)).hostname
+    except ValueError:
+        return True
+    return (host or "") not in _LOCAL_HOSTS
 
 
 def check(url: str, model: str, timeout: float = 3.0, backend: str = OLLAMA) -> None:
