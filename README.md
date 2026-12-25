@@ -355,7 +355,7 @@ mic2md --lang sv               # Swedish
 
 Press **Ctrl+C** to stop recording. Press Ctrl+C again during polishing to skip it and keep
 the raw transcript. Pressed again while the last words are transcribed, it only says how to give up
-on them: a third Ctrl+C within 5 seconds does that, for when Whisper hangs. What is on disk stays.
+on them, for when Whisper hangs: Ctrl+C once more, at least 3 seconds later. What is on disk stays.
 Closing the terminal or logging out while recording saves the text, without the LLM steps.
 
 If Whisper fails on a sentence, the recording goes on and the text says

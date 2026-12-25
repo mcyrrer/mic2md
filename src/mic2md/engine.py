@@ -53,6 +53,8 @@ MIC_SILENT_S = 10.0
 _MIC_WAIT_S = 0.1
 # A microphone that is gone is opened again after these waits; each try takes up to a second.
 MIC_RETRY_S = (0.0, 0.5, 1.0, 1.5, 2.0, 2.0)
+# How long the sound system may take to open or close one.
+MIC_HANGS_S = 5.0
 # Whisper is given up after this many sentences in a row that it failed on (twice each).
 MAX_FAILED_IN_ROW = 3
 # Sound that failed is kept, in memory only, for another try at the end.
@@ -119,12 +121,14 @@ class Busy:
     busy: bool
 
 
-ProblemCode = Literal["model", "mic", "transcription", "disk", "vad", "internal"]
+ProblemCode = Literal["model", "mic", "transcription", "disk", "edited", "vad", "internal"]
 
 
 @dataclass(frozen=True)
 class Problem:
-    """Something went wrong. The recording goes on, unless a ``failed`` state follows."""
+    """Something went wrong. The recording goes on, unless a ``failed`` state follows.
+
+    ``edited``: recorded lines were gone from the file, and were saved again when it ended."""
 
     kind: ClassVar[str] = "error"
     code: ProblemCode
@@ -294,8 +298,8 @@ class RecordingEngine:
         self._seg: Segmenter | None = None
         self._audio = _Audio()
         self._mic = None
-        self._mic_lock = threading.Lock()  # for closing it
-        self._closer: threading.Thread | None = None
+        self._mic_lock = threading.Lock()
+        self._closing: list[tuple[object, threading.Thread]] = []  # each microphone is closed once
         self._empty_reads = 0  # in a row
         self._taken = 0  # frames taken from this microphone
         self._last_taken: int | None = None  # the number of the last one before stop()
@@ -486,7 +490,9 @@ class RecordingEngine:
                     self._fail("internal", f"{type(e).__name__}: {e}")
             finally:
                 self.stop()  # the clock, if it wasn't stopped yet
-                self._wait_closed()
+                if self._open:
+                    self._set_state("finishing")
+                self._close_mic(self._mic)
             self._finish()
 
     def _load(self) -> bool:
@@ -534,13 +540,15 @@ class RecordingEngine:
         except Exception as e:
             self._fail("disk", str(e) or type(e).__name__)
             return False
-        self._closer = threading.Thread(target=self._close_when_stopped, daemon=True)
-        self._closer.start()
+        threading.Thread(target=self._close_when_stopped, daemon=True).start()
         with self._writing:
             self._open = True
         return True
 
     # The microphone
+
+    # Closing a broken device can hang for good, and so can opening one after it. Neither may hold
+    # up the thread that has the text: they run in threads of their own, and are given up on.
 
     def _open_mic(self, mic) -> None:
         try:
@@ -548,28 +556,83 @@ class RecordingEngine:
         except BaseException:
             self._close_mic(mic)  # opening can fail halfway
             raise
+        self._use_mic(mic)
+
+    def _use_mic(self, mic) -> None:
         self._mic, self._taken, self._empty_reads = mic, 0, 0
         if self._stopping:  # stop() didn't see this one
             mic.muted, self._last_taken = True, 0
 
-    def _close_mic(self, mic) -> None:
-        # A device that was unplugged may refuse; what it recorded is still in the queue.
-        with self._mic_lock, contextlib.suppress(Exception):
-            mic.__exit__(None, None, None)
+    def _open_again(self, old, tick: Callable[[], None]):
+        """The same microphone, opened anew. None if that hangs, or if the recording is stopped."""
+        done: queue.Queue = queue.Queue()
+        lock, unwanted = threading.Lock(), False
+
+        def work() -> None:
+            mic = error = None
+            try:
+                again = getattr(old, "again", None)
+                mic = again() if again else self._mic_factory(self.config.device)
+                mic.__enter__()
+            except Exception as e:
+                error = e
+            with lock:
+                if not unwanted:
+                    done.put((mic, error))
+                    return
+            if mic is not None:
+                self._start_closing(mic)
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        self._wait_for(thread, tick, until_stop=True)
+        with lock:
+            unwanted = done.empty()
+        if unwanted:
+            return None
+        mic, error = done.get()
+        if error is not None:
+            if mic is not None:
+                self._close_mic(mic, tick)
+            raise error
+        self._use_mic(mic)
+        return mic
+
+    def _start_closing(self, mic) -> threading.Thread:
+        def close() -> None:
+            # A device that was unplugged may refuse; what it recorded is still in the queue.
+            with contextlib.suppress(Exception):
+                mic.__exit__(None, None, None)
+
+        with self._mic_lock:
+            for other, thread in self._closing:
+                if other is mic:
+                    return thread
+            thread = threading.Thread(target=close, daemon=True)
+            self._closing.append((mic, thread))
+            thread.start()
+            return thread
+
+    def _close_mic(self, mic, tick: Callable[[], None] = lambda: None) -> None:
+        if mic is not None:
+            self._wait_for(self._start_closing(mic), tick)
+
+    def _wait_for(
+        self, thread: threading.Thread, tick: Callable[[], None], until_stop: bool = False
+    ) -> None:
+        """Wait until the thread is done, but at most MIC_HANGS_S."""
+        until = time.monotonic() + MIC_HANGS_S
+        while thread.is_alive() and time.monotonic() < until:
+            if until_stop and self._stopping:
+                return
+            thread.join(0.05)
+            tick()
 
     def _close_when_stopped(self) -> None:
         """Closes the microphone soon after stop(), though the other thread may be transcribing."""
         while not self._stopping:
             time.sleep(0.05)
-        self._close_mic(self._mic)
-
-    def _wait_closed(self) -> None:
-        if self._closer is not None:
-            self._closer.join(timeout=5.0)
-            if self._closer.is_alive():  # a broken sound system must not hold up the text
-                return
-        if self._mic is not None:  # also one that was opened while the other was being closed
-            self._close_mic(self._mic)
+        self._start_closing(self._mic)
 
     def _loop(self, on_tick: Callable[[], None] | None) -> None:
         def tick() -> None:
@@ -608,8 +671,8 @@ class RecordingEngine:
             self._commit(tail, self._seg.last_start_s)
         gone_at = self._seg.position_s
         old = self._mic
-        self._close_mic(old)
         self._emit(Problem("mic", "The microphone stopped sending sound. Trying to open it again."))
+        self._close_mic(old, tick)
         reason = ""
         for wait in MIC_RETRY_S:
             until = time.monotonic() + wait
@@ -619,8 +682,9 @@ class RecordingEngine:
             if self._stopping:
                 break
             try:
-                again = getattr(old, "again", None)
-                mic = again() if again else self._mic_factory(self.config.device)
+                if (mic := self._open_again(old, tick)) is None:
+                    reason = "The sound system doesn't answer."
+                    break  # more tries would only wait for the same thing
                 first = self._first_frame(mic)
             except Exception as e:
                 reason = str(e)
@@ -637,8 +701,7 @@ class RecordingEngine:
             raise _Stop
 
     def _first_frame(self, mic) -> np.ndarray | None:
-        """Open the microphone; None (and closed again) if it opens but sends nothing."""
-        self._open_mic(mic)
+        """None, and closed again, if the microphone is open but sends nothing."""
         try:
             first = mic.frames.get(timeout=1.0)
         except queue.Empty:
@@ -658,9 +721,10 @@ class RecordingEngine:
                 self._taken += 1
 
     def _feed(self) -> None:
-        """Run the frames through the segmenter, and save every sentence that ends in them."""
+        """Run the frames through the segmenter, and save every sentence that ends in them. After
+        stop() the rest waits until everyone knows that the recording is over."""
         seg, frames = self._seg, self._audio.frames
-        while frames:
+        while frames and not (self._stopping and self.state == "recording"):
             done = seg.feed(frames[0])
             frames.popleft()  # not before: speech detection may fail
             self._peak = max(self._peak, seg.level)
@@ -795,8 +859,6 @@ class RecordingEngine:
         broken = False
         while True:
             try:
-                if self.state != "finishing":
-                    self._set_state("finishing")
                 self._take_all()
                 if self._audio.pending is not None:
                     self._commit(*self._audio.pending)
@@ -831,7 +893,7 @@ class RecordingEngine:
 
     def _save(self) -> None:
         """Complete the session file, or remove it if nothing was said or typed."""
-        failed = None
+        failed, recovered = None, ""
         with self._writing:
             self._open = False
             if self.writer is None:
@@ -840,11 +902,14 @@ class RecordingEngine:
                 if not self.writer.discard_if_empty():
                     self._saved = True
                     self.writer.finalize(datetime.now())
+                    recovered = self.writer.recovered
             except OSError as e:
                 failed = str(e)
         if failed is not None:
             # The lines are in the file already, but for the ones in writer.unsaved.
             self._fail("disk", failed)
+        elif recovered:
+            self._emit(Problem("edited", recovered))
 
     def _close_transcriber(self) -> None:
         if self._transcriber is not None:

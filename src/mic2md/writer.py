@@ -154,9 +154,10 @@ _NOTE_ITEM = re.compile(r"^- (?:\*\*(\d\d:\d\d:\d\d)\*\* )?(.*)$", re.M)
 
 
 # Where sound was lost: "[00:01:05] (not transcribed, 4 s)".
-_GAP_LINE = re.compile(
-    r"^\[\d\d:\d\d:\d\d\] \((?:not transcribed|no sound from the microphone), \d+ s\)$", re.M
-)
+_GAP = r"\[\d\d:\d\d:\d\d\] \((?:not transcribed|no sound from the microphone), \d+ s\)"
+_GAP_LINE = re.compile(rf"^{_GAP}$", re.M)
+_SILENT_LINE = re.compile(r"\[\d\d:\d\d:\d\d\] \(no sound from the microphone, \d+ s\)")
+_FORMATTING = str.maketrans("", "", "*_~`\\")
 
 
 def gap_line(
@@ -173,9 +174,8 @@ def drop_gaps(text: str) -> str:
 
 def keep_gaps(source: str, polished: str) -> str:
     """``polished`` with the gaps of ``source`` that the model left out, at the end."""
-    missing = Counter(_GAP_LINE.findall(source)) - Counter(
-        line.strip().lstrip("->*_ ").rstrip("*_") for line in polished.splitlines()
-    )
+    there = re.findall(_GAP, polished.translate(_FORMATTING))
+    missing = Counter(_GAP_LINE.findall(source)) - Counter(there)
     lost = [line for line in dict.fromkeys(_GAP_LINE.findall(source)) if line in missing]
     return "\n\n".join([polished.rstrip(), *lost]) if lost else polished
 
@@ -350,6 +350,20 @@ def _parse_block(block: str) -> dict[str, str] | None:
         else:
             meta[key] = format_tags(items)
     return meta if meta or not lines else None
+
+
+def _set_line(head: str, key: str, value: str) -> str:
+    """Front matter, with its dashes, with another value for ``key``. The rest of it stays as
+    someone wrote it, also what this program can't read."""
+    lines = head.splitlines(keepends=True)
+    end = max(i for i, line in enumerate(lines) if _FENCE.fullmatch(_INVISIBLE.sub("", line)))
+    new = f"{key}: {value}" + ("\r\n" if "\r\n" in head else "\n")
+    old = [i for i, line in enumerate(lines[:end]) if re.match(rf"{key}[ \t]*:", line)]
+    if old:
+        lines[old[-1]] = new
+    else:
+        lines.insert(end, new)
+    return "".join(lines)
 
 
 def read_front_matter(path: Path) -> dict[str, str]:
@@ -610,6 +624,8 @@ class SessionWriter:
         self.lines: list[str] = []
         # Typed notes, "[HH:MM:SS] text"; kept apart so raw_text is speech only.
         self.notes: list[str] = []
+        # What finalize() had to do because recorded lines were gone from the file, for the user.
+        self.recovered = ""
         # Lines and notes that couldn't be written yet, as they should be in the file.
         self.unsaved: list[str] = []
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -653,15 +669,39 @@ class SessionWriter:
             i = self.unsaved.index(line)
             self.unsaved[i : i + 1] = [new] if new else []
             return
-        old, new_block = f"{line}\n\n", f"{new}\n\n" if new else ""
-        with self._lock():
-            now = self.path.read_text(encoding="utf-8")
-            if old in now:
-                atomic_write(self.path, now.replace(old, new_block, 1))
-                self._written = self._written.replace(old, new_block, 1)
-                return
+        try:
+            with self._lock():
+                now = self._read()
+                if now is None:  # moved or deleted
+                    now = self._written
+                if line in now:
+                    changed = self._swap(now, line, new)
+                    atomic_write(self.path, changed.encode("utf-8", errors="surrogateescape"))
+                    self._written = self._swap(self._written, line, new)
+                    return
+        except OSError:
+            if new:
+                self.unsaved.append(new)
+            raise
         if new:
             self._save(new)
+
+    @staticmethod
+    def _swap(text: str, line: str, new: str) -> str:
+        """``text`` with ``new`` for ``line``; what someone typed on the same line stays."""
+        if not new:
+            alone = rf"^{re.escape(line)}[ \t]*(?:\r?\n|\Z)(?:\r?\n)?"
+            text, found = re.subn(alone, "", text, count=1, flags=re.M)
+            if found:
+                return text
+        return text.replace(line, new, 1)
+
+    def _read(self) -> str | None:
+        """The file as it is, also when it isn't valid UTF-8 any more; None if it is gone."""
+        try:
+            return self.path.read_bytes().decode("utf-8", errors="surrogateescape")
+        except FileNotFoundError:
+            return None
 
     def append_note(self, text: str, at: float | None = None) -> None:
         """Add a typed note; it goes to the file right away, marked so it isn't speech.
@@ -730,30 +770,62 @@ class SessionWriter:
         self.unsaved.clear()
 
     def _changed_text(self) -> str | None:
-        """The file's text if someone else changed it; None if not, or if it is gone."""
-        try:
-            now = self.path.read_bytes()
-        except FileNotFoundError:
-            return None
-        if now == self._written.encode("utf-8"):
-            return None
-        return now.decode("utf-8", errors="surrogateescape")
+        """The file's text if someone else changed it; None if not, or if it is gone or empty."""
+        now = self._read()
+        return None if now is None or not now.strip() or now == self._written else now
 
     def _complete(self, now: str) -> None:
+        waiting = list(self.unsaved)
+        lost = [line for line in self.lines if line not in now and line not in waiting]
+        add = [*self._lost_notes(now, waiting), *waiting]
+        # If the writing fails, whoever shows ``unsaved`` must show these as well.
+        self.unsaved = [*lost, *add]
+        if lost and not parse_document(now)[1]:
+            add = [*self.lines, *(text for text in add if text not in self.lines)]
+            self.recovered = (
+                "The file was replaced by an older version while recording. "
+                "The lines that were missing are back in it."
+            )
+        elif lost:
+            keep_raw(self.path, self.raw_text)
+            self.recovered = (
+                "The file was changed while recording, and some recorded lines are not in it now. "
+                f"All of them are in {raw_path(self.path).name}."
+            )
         meta, body = split_front_matter(now)
-        if body == now:  # it has no front matter now, or none that can be read
-            meta = dict(self.meta) if is_sensitive(self.meta) and not is_sensitive(meta) else {}
-        elif is_sensitive(self.meta) and "sensitive" not in meta:
-            meta["sensitive"] = "true"
-        if meta:
-            meta["duration"] = self.meta["duration"]
-            now = render_front_matter(meta) + "\n" + body.lstrip("\n")
-        if self.unsaved:
-            now = "\n\n".join([now.rstrip("\n"), *self.unsaved]) + "\n\n"
+        if body != now:
+            head = now[: len(now) - len(body)]
+            head = _set_line(head, "duration", self.meta["duration"])
+            if is_sensitive(self.meta) and "sensitive" not in meta:
+                head = _set_line(head, "sensitive", "true")
+            now = head + body
+        elif is_sensitive(self.meta) and not is_sensitive(meta):  # it has no front matter now
+            now = render_front_matter(self.meta) + "\n" + body.lstrip("\r\n")
+        if add:
+            now = "\n\n".join([now.rstrip("\r\n"), *add]) + "\n\n"
         atomic_write(self.path, now.encode("utf-8", errors="surrogateescape"))
 
+    def _lost_notes(self, now: str, waiting: list[str]) -> list[str]:
+        """The typed notes that are missing in ``now``, as lines for the file. One with the same
+        time but another text was edited, and is not missing."""
+        there = extract_notes(now)
+        times = Counter(note[:10] for note in there)
+        lines = []
+        for note in self.notes:
+            line = f"{note[:10]} {NOTE_MARK}{note[10:]}"
+            if line in waiting:
+                continue
+            if times[note[:10]] > 0:
+                times[note[:10]] -= 1
+            elif note not in there:
+                lines.append(line)
+        return lines
+
     def discard_if_empty(self) -> bool:
-        if not self.lines and not self.notes and self._changed_text() is None:
+        """Remove the file if nothing was said or typed. A sentence that couldn't be transcribed was
+        said; that the microphone was silent for a while is not worth a file."""
+        said = [line for line in self.lines if not _SILENT_LINE.fullmatch(line)]
+        if not said and not self.notes and self._changed_text() is None:
             self.path.unlink(missing_ok=True)
             return True
         return False
