@@ -4,7 +4,7 @@ import { clock, day, duration, failedText, marked, time } from "../format.js";
 import { plural, t } from "../i18n.js";
 import { followJob, isBusy, jobMessage, jobProgress, retrySession } from "../process.js";
 import { overviewHash, sessionHash } from "../router.js";
-import { currentRecording, pageTitle, toast } from "../shell.js";
+import { currentRecording, pageTitle, recordingNotice, refreshJobs, toast } from "../shell.js";
 
 const TABS = [
   ["sammanfattning", "tab_summary"], ["putsad", "tab_polished"], ["original", "tab_original"], ["anteckningar", "tab_notes"],
@@ -26,9 +26,10 @@ export default {
 
     const head = h("div");
     const notice = h("div");
+    const edited = h("p", { id: "edited", class: "note split warn", role: "status", hidden: true });
     const tabs = h("div", { class: "tabs", role: "tablist", "aria-label": t("session_tabs") });
     const panel = h("div", { class: "panel", role: "tabpanel", id: "panel", tabindex: "0" });
-    fill(ctx.el, head, notice, tabs, panel);
+    fill(ctx.el, head, edited, notice, tabs, panel);
 
     const shown = () => tab ?? (session.has_summary ? "sammanfattning" : session.polished ? "putsad" : "original");
 
@@ -53,6 +54,8 @@ export default {
     }
 
     function drawNotice() {
+      edited.textContent = recordingNotice(session.id);
+      edited.hidden = !edited.textContent;
       if (live()) {
         const state = currentRecording().state;
         fill(notice, h("div", { class: "note split" }, h("p", { role: "status" }, t(state === "finishing" ? "session_finishing" : "session_live")),
@@ -201,6 +204,7 @@ export default {
     /** Say how the steps went and show what they changed. */
     async function finished(result) {
       following = false;
+      refreshJobs(); // for the menu
       retry = ["refused", "unknown", "lost"].includes(result?.status) ? result.message : "";
       if (result?.status === "done") toast(result.message);
       session.job = null;
@@ -246,6 +250,7 @@ export default {
     const catchUp = () => reload().then(follow);
     ctx.listen(window, "mic2md:state", () => {
       if (live() || wasLive) catchUp();
+      else keepBox(drawNotice);
       wasLive = live();
     });
     ctx.listen(window, "mic2md:jobs", () => following || catchUp());

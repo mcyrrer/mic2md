@@ -303,6 +303,7 @@ test("a job can be cancelled on the session page, and is not called a failure", 
   assert.ok(!(await page.innerText("#view")).includes("misslyckades"));
   assert.equal(await focused(page), "retry");
   assert.equal((await calls("POST", "/api/jobs/1/cancel")).length, 1);
+  await eventually(async () => assert.equal(await page.isVisible("#work"), false), 1500);
   await shot(page, "cancelled-light");
   await page.click("#retry");
   await see(page, "#job", "Putsar texten");
@@ -428,6 +429,19 @@ test("without AI the button only says stop, and missing sentences are counted", 
   await cmd("set", { sessions: [{ ...(await (await fetch(`${base}/api/sessions/${RELEASE}`)).json()), missing: 1 }] });
   await page.goto(`${base}/#mote-${RELEASE}`);
   await see(page, "#view", "1 mening kunde inte transkriberas");
+});
+
+test("a file that was changed while recording is a notice on the session's page", async (page) => {
+  await startRecording(page);
+  await emit("line", { id: 1, at: 1, text: "Några ord.", uncertain: [] });
+  await cmd("state", { state: "finishing", error: { code: "edited", message: "English text" } });
+  await cmd("finish");
+  await see(page, "#edited", "Filen ändrades under inspelningen");
+  await page.reload();
+  await see(page, "#edited", "Filen ändrades under inspelningen");
+  await page.goto(`${base}/#mote-${RELEASE}`);
+  await see(page, "h1", "Releaseplanering");
+  assert.equal(await page.isVisible("#edited"), false);
 });
 
 test("problems with the LLM are in the user's language", async (page) => {

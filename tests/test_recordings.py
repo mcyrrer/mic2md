@@ -1058,6 +1058,19 @@ def fill_up(client, disk, **body):
     return failed["session_id"]
 
 
+def test_a_file_that_was_replaced_while_recording_is_a_notice(client, studio, out, caplog):
+    client.begin(use_llm=False)
+    empty = saved(out).text
+    studio.say("Secret words.")
+    client.lines(1)
+    saved(out).path.write_text(empty)  # as a sync program does
+    done = client.finish()
+    assert done["state"] == "done" and done["error"]["code"] == "edited"
+    assert "Secret words." in saved(out).text and "Secret" not in done["error"]["message"]
+    client.begin()
+    assert client.state()["error"] is None
+
+
 def test_room_on_the_disk_again_while_recording(client, studio, disk, out):
     client.begin(use_llm=False)
     disk.full = True

@@ -51,6 +51,9 @@ PROBLEMS = {
     "mic": "The microphone can't be used, or it stopped sending sound.",
     "transcription": "The speech recognition failed for a sentence.",
     "disk": "The text could not be written to the disk. Is it full?",
+    "edited": "The file was changed during the recording, and some recorded lines were gone "
+    "from it. They have been saved again, in the file or in the one beside it that ends "
+    "with .raw.md.",
     "vad": "The speech detector could not be loaded, so loudness is used instead.",
     "internal": "Something went wrong in the recording.",
 }
@@ -80,6 +83,7 @@ class _Run:
         self.engine: RecordingEngine | None = None
         self.stopped = False  # someone asked for that
         self.download_failed = False
+        self.edited = False  # recorded lines were gone from the file, and are saved again
         self.mic_on = False
         self.ended = threading.Event()  # the file is complete, and the LLM steps are in the queue
 
@@ -317,6 +321,9 @@ class RecordingManager:
             case engine.StateChanged() if run.mic_on:
                 run.mic_on = False
                 self.deps.say("The microphone is off.")
+            case engine.Problem(code="edited"):
+                run.edited = True
+                log.warning("Recording: %s", PROBLEMS["edited"])
             case engine.Problem(code=code) if not (code == "model" and run.stopped):
                 # The reason in full where it helps and can't hold what was said.
                 reason = event.message if code in ("model", "mic") else ""
@@ -404,7 +411,8 @@ class RecordingManager:
         except Exception as e:
             log.error("Finishing the recording failed (%s)", type(e).__name__)
         finally:
-            self._advance(run, "failed" if error else "done", error)
+            notice = _problem("edited") if run.edited else None
+            self._advance(run, "failed" if error else "done", error or notice)
             run.ended.set()
 
     def _finish(self, run: _Run, consent: Consent) -> ErrorDetail | None:

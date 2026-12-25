@@ -168,7 +168,7 @@ def test_public_text():
     [
         ("Ollama is not reachable at http://me:pw@localhost:1 (words).", "llm_unreachable", ":1. "),
         ("Ollama model `x` is not installed. Run `ollama pull x`.", "llm_model_missing", "pull x"),
-        ("The model wasn't done after 60 minutes.", "llm_timeout", "60 minutes"),
+        ("The model sent no text for 60 minutes.", "llm_timeout", "60 minutes"),
         ("Ollama returned HTTP 500: words", "llm_failed", "HTTP 500."),
         ("Ollama request failed: words", "llm_failed", "The LLM failed"),
         ("something new with words", "llm_failed", "The LLM failed"),

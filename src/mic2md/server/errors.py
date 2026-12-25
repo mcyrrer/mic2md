@@ -58,7 +58,7 @@ _LLM: tuple[tuple[str, str, str | None], ...] = (
         "cloud_unknown",
         "It could not be checked whether the model runs on this computer.",
     ),
-    (r"The model wasn't done after \d+ minutes\.", "llm_timeout", None),
+    (r"The model sent no text for \d+ minutes\.", "llm_timeout", None),
     (r"The model's answer got too long.*|The model stopped before the end.*", "llm_too_long",
      "The model's answer got too long."),
     (r"The file was (changed|moved).*", "file_changed", None),

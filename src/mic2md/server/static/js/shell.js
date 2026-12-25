@@ -34,6 +34,9 @@ let paused = false;
 export const currentStatus = () => status;
 /** The recording's state and session, or null when there is none. */
 export const currentRecording = () => (ACTIVE.includes(recording?.state) ? recording : null);
+/** What the user should know about how a session was recorded; "" if nothing. */
+export const recordingNotice = (id) =>
+  recording?.session_id === id && recording.state === "done" && recording.error ? errorText(recording.error) : "";
 /** The job of a session that runs or waits, if any. */
 export const jobOf = (id) => jobs.find((job) => job.session_id === id);
 
