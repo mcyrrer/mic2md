@@ -128,11 +128,11 @@ sentence, and a manual recording on macOS works from the terminal.
 
 ### 7. API: server, key and reading (M)
 
-- [ ] FastAPI app, started by `mic2md web`. Imported lazily so `--help` stays fast.
-- [ ] Key in a file only the user can read. Other programs send it as a bearer token; the browser
+- [x] FastAPI app, started by `mic2md web`. Imported lazily so `--help` stays fast.
+- [x] Key in a file only the user can read. Other programs send it as a bearer token; the browser
   swaps a one-time code for an `HttpOnly`, `SameSite=Strict` cookie.
-- [ ] Reject wrong `Host` and foreign `Origin`.
-- [ ] `GET /api/sessions`, `GET /api/sessions/{id}`, `GET /api/tags?q=`, `GET /api/status`.
+- [x] Reject wrong `Host` and foreign `Origin`.
+- [x] `GET /api/sessions`, `GET /api/sessions/{id}`, `GET /api/tags?q=`, `GET /api/status`.
 
 **Done when:** calls without a key, from another origin or with `../` in the id are refused in
 tests, and the API is documented in `docs/api.md` and

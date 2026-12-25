@@ -45,11 +45,16 @@ src/mic2md/
   index.py        index.md builder (scans transcripts/**/ front matter), migrate_flat()
   writer.py       SessionWriter (incremental append), write_final(), parse_document()
   keys.py         KeyReader (stdin cbreak, non-blocking) + parse_keys, for typed notes
-  web.py          `mic2md web` (alias `w`): read-only stdlib http.server UI on 127.0.0.1
-  server/static/  The new web UI (not served by `mic2md web` yet): index.html, app.css, fonts/ and ES
-                  modules in js/. No build step or libraries. `app.js` has the routes, `shell.js`
-                  the menu, `dom.js` builds elements (`h`; `serverHtml` for `*_html` fields only),
-                  `i18n.js` all texts in Swedish and English, `views/*.js` one file per page
+  settings.py     config_dir() (`MIC2MD_CONFIG_DIR`, else XDG, else ~/.config/mic2md) and api_key()
+  server/         `mic2md web` (alias `w`): FastAPI on 127.0.0.1, see docs/api.md
+    app.py        create_app(output_dir, port=, deps=), Deps, LlmStatus, bind(), make_server()
+    auth.py       AccessMiddleware (Host, Origin, key or cookie, headers), Auth, /login
+    sessions.py   SessionStore (list with cache, one session) and its router
+    schemas.py, errors.py, markdown.py; static/ is the UI
+  server/static/  The web UI: index.html, app.css, fonts/ and ES modules in js/. No build step or
+                  libraries. `app.js` has the routes, `shell.js` the menu, `dom.js` builds elements
+                  (`h`; `serverHtml` for `*_html` fields only), `i18n.js` all texts in Swedish and
+                  English, `views/*.js` one file per page
   ui.py           rich LiveView: fullscreen Layout (header, transcript panel, session sidebar
                   ≥100 cols, mic history footer) or inline partial line + status bar
 tests/            pytest; pure-logic tests with synthetic audio and httpx.MockTransport
@@ -146,6 +151,13 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   can't be read. The file name gets no slug, and `index.collect` hands out
   `PRIVATE_TITLE` and no tags, so `index.md`, the web list, `tag_counts` and other notes' prompts
   never see the real ones. The real title belongs only in the session's own files.
+- **Local API**: the contract is `docs/superpowers/plans/2026-12-25-web-ui.md`; `docs/api.md`
+  documents what exists. Access is checked in `AccessMiddleware`, never per route, and
+  everything under `/api` needs the key. Raise `errors.ApiError(status, code, message)`; never put
+  request input or paths in a message. Turn an id into a path only with `index.find_session`.
+  HTML comes only from `server.markdown.render`. List items of sensitive sessions have no title
+  or tags. FastAPI's docs pages (CDN), telemetry and uvicorn's access log stay off. A new part of the
+  API is a module with `create_router(...)`, included in `create_app`.
 - **Cloud consent**: every command that calls the LLM must first ask `cli._may_send`. For a
   sensitive session whose text would leave the computer (`llm.leaves_machine`: claude, copilot,
   Ollama on another host or an Ollama `*cloud` model; else `llm.is_remote_model` asks the server
@@ -224,7 +236,8 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   `innerHTML`. A view registers timers, listeners and event sources on its `ctx` (`router.js`), so
   they stop when the user leaves. `js/tags.js` `normalizeTag` must match `llm.normalize_tag`:
   `tests/ui/normalize_cases.json` is checked against both.
-- **Heavy imports** (`pywhispercpp`, `sounddevice`) are imported lazily, so `--help`,
+- **Heavy imports** (`pywhispercpp`, `sounddevice`, and `fastapi`/`uvicorn` for `web`) are
+  imported lazily, so `--help`,
   `models` and the tests stay fast and work without audio hardware.
 - Style: ruff (line length 100, rules E/F/I/B/UP/SIM), type hints, `from __future__ import
   annotations`. Python 3.11–3.13 (`pywhispercpp` has no 3.14 wheels yet).

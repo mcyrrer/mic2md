@@ -25,6 +25,9 @@ GitHub Copilot CLI).
 | `typer` | `>=0.12` | CLI framework (the `mic2md` Typer `app` in `cli.py`) |
 | `pyobjc-framework-eventkit` | `>=10` (darwin only) | macOS Calendar access (EventKit) for meeting lookup |
 | `pysilero-vad` | `>=3.4` | Silero voice-activity-detection model wrapper |
+| `fastapi` | `>=0.168` | The API behind `mic2md web` (telemetry turned off) |
+| `uvicorn` | `>=0.30` | Runs that app on `127.0.0.1` |
+| `markdown-it-py` | `>=3` | Markdown to safe HTML for the web UI |
 
 Dev dependencies (`[dependency-groups].dev`): `pytest>=8`, `ruff>=0.6`.
 Build backend: `hatchling`.

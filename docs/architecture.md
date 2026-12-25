@@ -3,7 +3,7 @@
 ## Overview
 
 `mic2md` is a single-user, local-first CLI for real-time dictation on macOS Apple
-Silicon. It has no server, no persisted process, and no concept of accounts: each
+Silicon. It has no central server, no background process, and no concept of accounts: each
 invocation is one operation (record, polish, summarize, tag, reindex) that reads and
 writes plain Markdown files on disk. The three external systems it talks to are all
 optional and independently substitutable: the microphone (via `sounddevice`), the
@@ -85,6 +85,12 @@ reader/writer threads per external CLI call, joined before returning.
   uncertain-word underlining) with no side effects beyond producing `rich` renderables;
   `cli.py` is responsible for actually printing it via `Live`.
 
+- **`server/`** — `mic2md web`: a FastAPI app on `127.0.0.1` with a JSON API for the sessions and the
+  static web UI. `auth.py` checks every request in one middleware, `sessions.py` reads the files (the
+  list is cached per file by time and size), `markdown.py` makes harmless HTML. Holds no state of its
+  own that matters: Markdown files stay the source of truth. Imported only by that command.
+- **`settings.py`** — The user's config folder and the API key in it.
+
 ## Key Use Cases
 
 1. **Record** (`mic2md`, default command) — Loads/downloads the Whisper model,
@@ -120,6 +126,7 @@ reader/writer threads per external CLI call, joined before returning.
    free session-name slot; the original file is never modified or deleted.
 7. **Models** (`mic2md models`) — Lists the Whisper model registry and cache status;
    pure read, no recording/LLM involved.
+8. **Web** (`mic2md web` / `w`) — Serves the UI and the API until Ctrl+C. Reads only.
 
 ## Domain Rules & Invariants
 
@@ -188,7 +195,7 @@ reader/writer threads per external CLI call, joined before returning.
 
 ## User Roles
 
-Single-user, local CLI — there is no authentication, multi-tenancy, or shared state.
+Single-user, local CLI — apart from the key to `mic2md web` there is no authentication, multi-tenancy, or shared state.
 The only "role" distinction in the code is environmental, not a user role: whether
 stdout is a TTY (interactive prompts + rich UI) vs. piped (`_emit_stdout` writes only
 the final document, so `mic2md | pbcopy` works), and whether a run is attended

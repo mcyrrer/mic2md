@@ -5,7 +5,7 @@ from __future__ import annotations
 import queue
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -1788,32 +1788,61 @@ def web(
         int,
         typer.Option("--port", "-p", envvar="MIC2MD_PORT", help="Port on 127.0.0.1."),
     ] = 8765,
-    no_open: Annotated[bool, typer.Option("--no-open", help="Do not open the browser.")] = False,
+    no_open: Annotated[
+        bool,
+        typer.Option("--no-open", help="Print the sign-in link instead of opening the browser."),
+    ] = False,
+    backend: BackendOpt = Backend.ollama,
+    llm_model: ModelOpt = None,
+    ollama_url: Annotated[
+        str, typer.Option("--ollama-url", envvar="OLLAMA_HOST", help="Ollama server URL.")
+    ] = llm.DEFAULT_URL,
 ) -> None:
-    """Serve a read-only web page of your sessions on 127.0.0.1 (Ctrl+C stops it)."""
+    """Serve your sessions as a web page and an API on 127.0.0.1 (Ctrl+C stops it).
+
+    The browser is signed in with a link that works once. Other programs use the key in the file
+    that is printed at the start; see docs/api.md.
+    """
     import webbrowser
 
-    from mic2md import web as web_ui
+    from mic2md import settings
+    from mic2md.server import app as server
+    from mic2md.server.auth import Auth
 
+    backend = _inherit(ctx, "backend", backend)
+    llm_model = _inherit(ctx, "llm_model", llm_model) or llm.default_model(backend.value)
+    ollama_url = _inherit(ctx, "ollama_url", ollama_url)
     output_dir = _inherit(ctx, "output_dir", output_dir).expanduser()
     if not output_dir.is_dir():
         console.print(f"[red]No such folder:[/] {output_dir}")
         raise typer.Exit(1)
     try:
-        server = web_ui.make_server(output_dir, "127.0.0.1", port)
-    except OSError as e:
+        auth = Auth(settings.api_key(lambda m: console.print(f"[yellow]⚠[/] {escape(m)}")))
+        key_file = settings.key_path()
+    except (settings.KeyFileError, OSError) as e:
+        console.print(f"[red]No API key:[/] {escape(str(e))}", soft_wrap=True)
+        raise typer.Exit(1) from e
+    try:
+        sock = server.bind(port)
+    except (OSError, OverflowError) as e:
         console.print(f"[red]Can't listen on port {port}:[/] {e}")
         raise typer.Exit(1) from e
-    url = f"http://127.0.0.1:{server.server_address[1]}"
-    console.print(f"Serving {escape(str(output_dir))} at {url} (Ctrl+C to stop)", highlight=False)
-    if not no_open:
-        webbrowser.open(url)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
+    with sock:
+        port = sock.getsockname()[1]
+        deps = server.Deps(auth, backend.value, llm_model, ollama_url)
+        web_app = server.create_app(output_dir, port=port, deps=deps)
+        url = f"http://127.0.0.1:{port}"
+        where = escape(str(output_dir))
+        console.print(f"Serving {where} at {url} (Ctrl+C to stop)", highlight=False, soft_wrap=True)
+        console.print(f"[dim]API key: {escape(str(key_file))}[/]", highlight=False, soft_wrap=True)
+        # The socket already listens, so the browser can connect before the server runs.
+        if no_open or not webbrowser.open(f"{url}/login?code={auth.new_code()}"):
+            link = f"{url}/login?code={auth.new_code(ttl=300)}"
+            console.print(
+                f"Sign in (works once, within 5 minutes): {link}", highlight=False, soft_wrap=True
+            )
+        with suppress(KeyboardInterrupt):
+            server.make_server(web_app).run(sockets=[sock])
 
 
 @app.command("models")
