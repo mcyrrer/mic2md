@@ -17,11 +17,12 @@ import socket
 import subprocess
 import tempfile
 import threading
-from collections.abc import Callable, Iterable
+import time
+from collections.abc import Callable, Iterable, Iterator
 
 import httpx
 
-from mic2md.writer import MAX_TAGS, normalize_tag
+from mic2md.writer import MAX_TAGS, clean_line, normalize_tag, strip_control
 
 OLLAMA = "ollama"
 CLAUDE = "claude"
@@ -63,6 +64,8 @@ every sentence. Instead, end each `## ` heading with the time its section starts
 `(HH:MM:SS)`, e.g. `## Budget (00:12:31)`. Without headings, put it at the end of the first \
 line of each paragraph that starts a new topic. The `# ` title gets no time. Never invent or \
 change times.
+- A line such as `[00:01:05] (not transcribed, 4 s)` or `[00:01:05] (no sound from the microphone, \
+4 s)` marks missing sound. Keep each of them exactly as it is, on a line of its own, where it is.
 - Output only the Markdown document: no preamble, no explanations, no code fences."""
 
 
@@ -178,6 +181,14 @@ class LLMError(RuntimeError):
 
 OllamaError = LLMError  # older name
 
+MAX_REASON_CHARS = 300
+
+
+def short_reason(text: str) -> str:
+    """An error text for a person: one line, at most MAX_REASON_CHARS."""
+    text = clean_line(text)
+    return text if len(text) <= MAX_REASON_CHARS else text[: MAX_REASON_CHARS - 1].rstrip() + "…"
+
 
 class Cancelled(Exception):
     """The caller's ``cancel`` event was set while the model worked."""
@@ -212,6 +223,26 @@ def _host(url: str) -> str | None:
         return None
 
 
+def _shown(url: str) -> str:
+    """The address for a message, without a user name or password in it."""
+    try:
+        parsed = httpx.URL(normalize_url(url))
+        return f"{parsed.scheme}://{parsed.netloc.decode('ascii')}"
+    except (httpx.InvalidURL, UnicodeDecodeError):
+        return "an address that could not be read"
+
+
+def _http_reason(e: Exception) -> str:
+    """Why a call failed. Not from httpx' own text where that can hold the whole address."""
+    if isinstance(e, httpx.HTTPStatusError):
+        return f"HTTP {e.response.status_code}"
+    if isinstance(e, httpx.InvalidURL | httpx.UnsupportedProtocol):
+        return "the address is not valid"
+    if isinstance(e, httpx.TimeoutException):
+        return "no answer in time"
+    return short_reason(str(e)) or type(e).__name__
+
+
 def _is_local(url: str) -> bool:
     return _host(url) in _LOCAL_HOSTS
 
@@ -230,6 +261,10 @@ def leaves_machine(backend: str, model: str = "", url: str = DEFAULT_URL) -> boo
     return backend != OLLAMA or _is_cloud_model(model) or not _is_local(url)
 
 
+# What reading an answer of another shape than Ollama's raises.
+_NOT_OLLAMA = (ValueError, KeyError, TypeError, AttributeError, RecursionError)
+
+
 def is_remote_model(url: str, model: str, timeout: float = 3.0) -> bool:
     """Whether the Ollama server passes ``model`` on to another one (``remote_host`` in its model
     list, e.g. a copy of a cloud model under its own name). Raises LLMError if it can't tell."""
@@ -243,9 +278,9 @@ def is_remote_model(url: str, model: str, timeout: float = 3.0) -> bool:
         for entry in listed:
             if entry["name"].lower() in (wanted, f"{wanted}:latest"):
                 return bool(entry.get("remote_host") or entry.get("remote_model"))
-    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as e:
+    except (httpx.HTTPError, httpx.InvalidURL, *_NOT_OLLAMA) as e:
         raise LLMError(f"Ollama didn't say where the model runs ({type(e).__name__}).") from e
-    raise LLMError(f"Ollama model {model!r} is not installed.")
+    raise LLMError(short_reason(f"Ollama model {model!r} is not installed."))
 
 
 def destination(backend: str, model: str, url: str) -> str:
@@ -269,32 +304,51 @@ def check(url: str, model: str, timeout: float = 3.0, backend: str = OLLAMA) -> 
         # A proxy from the environment must not see calls to this machine.
         resp = httpx.get(f"{url}/api/tags", timeout=timeout, trust_env=not _is_local(url))
         resp.raise_for_status()
-    except httpx.HTTPError as e:
+    except (httpx.HTTPError, httpx.InvalidURL) as e:
         raise OllamaError(
-            f"Ollama is not reachable at {url} ({e}). Start it with `ollama serve`."
+            f"Ollama is not reachable at {_shown(url)} ({_http_reason(e)}). "
+            "Start it with `ollama serve`."
         ) from e
     try:
         names = {m.get("name", "") for m in resp.json().get("models", [])}
-    except (ValueError, AttributeError, TypeError) as e:
+    except _NOT_OLLAMA as e:
         raise OllamaError(f"The server at {_host(url)} doesn't answer like Ollama.") from e
     if model not in names and f"{model}:latest" not in names:
-        raise OllamaError(f"Ollama model {model!r} is not installed. Run `ollama pull {model}`.")
+        raise OllamaError(
+            short_reason(f"Ollama model {model!r} is not installed. Run `ollama pull {model}`.")
+        )
+
+
+_FENCE_START = re.compile(r"```(?:markdown|md)?[ \t]*")
+_TITLE_TIME = re.compile(r"\(\d{2}:\d{2}:\d{2}\)[ \t]*\Z")
+
+
+# These run on whatever a model answers, so none of them may take quadratic time.
 
 
 def strip_wrapping(text: str) -> str:
     """Remove <think> blocks and a surrounding ```markdown fence if the model added them."""
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
-    if m := re.fullmatch(r"```(?:markdown|md)?\s*\n(.*?)\n```", text, flags=re.S):
-        text = m.group(1).strip()
+    parts, at = [], 0
+    while (start := text.find("<think>", at)) >= 0:
+        if (end := text.find("</think>", start)) < 0:
+            break
+        parts.append(text[at:start])
+        at = end + len("</think>")
+    text = "".join([*parts, text[at:]]).strip()
+    first, _, rest = text.partition("\n")
+    if _FENCE_START.fullmatch(first) and rest.endswith("\n```"):
+        text = rest[: -len("\n```")].strip()
     return text
-
-
-_TITLE_TIME = re.compile(r"^(# [^\n]*?)\s*\(\d{2}:\d{2}:\d{2}\)[ \t]*$", re.M)
 
 
 def drop_title_time(text: str) -> str:
     """Models like to put the first section's time on the `# ` title as well; remove it there."""
-    return _TITLE_TIME.sub(r"\1", text, count=1)
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        if line.startswith("# ") and (m := _TITLE_TIME.search(line)):
+            lines[i] = line[: m.start()].rstrip()
+            break
+    return "\n".join(lines)
 
 
 def terms_rule(terms: list[str] | None) -> str:
@@ -371,11 +425,12 @@ def build_tags_messages(
 def parse_tags(text: str) -> list[str]:
     """Tags from the model's answer: a JSON array, or failing that a comma/line list."""
     text = strip_wrapping(text)
-    if m := re.search(r"\[.*\]", text, re.S):
+    start, end = text.find("["), text.rfind("]") + 1
+    if 0 <= start < end:
         try:
-            items = json.loads(m.group(0))
-        except json.JSONDecodeError:
-            items = re.split(r"[,\n]", m.group(0).strip("[]"))
+            items = json.loads(text[start:end])
+        except (ValueError, RecursionError):
+            items = re.split(r"[,\n]", text[start:end].strip("[]"))
     else:
         items = re.split(r"[,\n]", text)
     tags: list[str] = []
@@ -461,50 +516,124 @@ def chat(
     Raises :class:`Cancelled` soon after ``cancel`` is set, also before the first token. By then
     the request is closed or the CLI is gone, so the model doesn't go on working for nobody.
     """
+    limits = _Limits.for_messages(messages, timeout)
+
+    def on_item(token: str) -> None:
+        if on_token and (token := strip_control(token)):
+            on_token(token)
+
     if backend == CLAUDE:
-        return _claude_chat(messages, model, on_token, timeout, cancel)
-    if backend == COPILOT:
-        return _copilot_chat(messages, model, on_token, timeout, cancel)
-    return _ollama_chat(messages, model, url, on_token, timeout, cancel)
+        text = _claude_chat(messages, model, on_item, limits, cancel)
+    elif backend == COPILOT:
+        text = _copilot_chat(messages, model, on_item, limits, cancel)
+    else:
+        text = _ollama_chat(messages, model, url, on_item, timeout, limits, cancel)
+    text = strip_wrapping(strip_control(text))
+    if not text:
+        name = "Ollama" if backend == OLLAMA else f"{backend} -p"
+        raise LLMError(f"{name} returned an empty response.")
+    return text
 
 
 # How often a wait for the model looks at the cancel event.
 _POLL_S = 0.1
+MIN_OUTPUT_CHARS = 200_000
+# A local model may need long for a long meeting; ``timeout`` is for one read.
+OLLAMA_DEADLINE_S = 3600.0
+_MAX_STDERR_CHARS = 100_000
+
+
+class _Limits:
+    """How much a model may answer, and how long it may take. Without them a model that repeats
+    itself for ever fills the memory, and holds the session's lock."""
+
+    def __init__(self, chars: int, seconds: float) -> None:
+        self.chars = chars
+        self.line = 8 * chars  # of the raw stream: JSON around and in the text
+        self.seconds = seconds
+        self._until = time.monotonic() + seconds
+        self._seen = 0
+
+    @classmethod
+    def for_messages(cls, messages: list[dict[str, str]], seconds: float) -> _Limits:
+        return cls(max(MIN_OUTPUT_CHARS, 4 * sum(len(m["content"]) for m in messages)), seconds)
+
+    def left(self) -> float:
+        """Seconds left; raises LLMError when there are none."""
+        if (left := self._until - time.monotonic()) <= 0:
+            raise LLMError(f"The model wasn't done after {self.seconds / 60:.0f} minutes.")
+        return left
+
+    def count(self, text: str) -> None:
+        self._seen += len(text)
+        if self._seen > self.chars:
+            raise LLMError(f"The model's answer got too long (over {self.chars} characters).")
+
+    def lines(self, chunks: Iterable[str]) -> Iterator[str]:
+        """Whole lines, without reading an endless one into memory."""
+        rest: list[str] = []
+        size = 0
+        for chunk in chunks:
+            *done, last = chunk.split("\n")
+            for part in done:
+                yield "".join([*rest, part])
+                rest, size = [], 0
+            if last:
+                rest.append(last)
+                size += len(last)
+                if size > self.line:
+                    raise LLMError("The model's answer got too long (a line without an end).")
+        if rest:
+            yield "".join(rest)
 
 
 def _pump(
     source: Callable[[], Iterable[str]],
     on_item: Callable[[str], None],
     cancel: threading.Event | None,
+    limits: _Limits,
 ) -> None:
     """Hand every item of ``source`` to ``on_item`` in this thread, while another thread waits
     for them: a blocked read can't look at ``cancel``. The caller must make that read end."""
-    items: queue.SimpleQueue[tuple[str | None, BaseException | None]] = queue.SimpleQueue()
+    items: queue.Queue[tuple[str | None, BaseException | None]] = queue.Queue(maxsize=256)
+    gone = threading.Event()
+
+    def put(item: str | None, error: BaseException | None = None) -> bool:
+        while not gone.is_set():
+            with contextlib.suppress(queue.Full):
+                items.put((item, error), timeout=_POLL_S)
+                return True
+        return False
 
     def read() -> None:
         try:
             for item in source():
-                items.put((item, None))
-            items.put((None, None))
+                if not put(item):
+                    return
+            put(None)
         except BaseException as e:  # raised again below, in the caller's thread
-            items.put((None, e))
+            put(None, e)
 
     if cancel is not None and cancel.is_set():
         raise Cancelled
     threading.Thread(target=read, daemon=True).start()
-    while True:
-        try:
-            item, error = items.get(timeout=_POLL_S)
-        except queue.Empty:
-            item, error = "", None
-        if cancel is not None and cancel.is_set():
-            raise Cancelled
-        if error is not None:
-            raise error
-        if item is None:
-            return
-        if item:
-            on_item(item)
+    try:
+        while True:
+            try:
+                item, error = items.get(timeout=_POLL_S)
+            except queue.Empty:
+                item, error = "", None
+            if cancel is not None and cancel.is_set():
+                raise Cancelled
+            if error is not None:
+                raise error
+            if item is None:
+                return
+            limits.left()
+            if item:
+                on_item(item)
+    finally:
+        gone.set()
 
 
 def claude_command(system: str, model: str) -> list[str]:
@@ -534,7 +663,9 @@ def parse_claude_event(line: str) -> tuple[str | None, dict | None]:
     """(text delta, final result event) from one stream-json line; either may be None."""
     try:
         event = json.loads(line)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
+        return None, None
+    if not isinstance(event, dict):
         return None, None
     if event.get("type") == "result":
         return None, event
@@ -552,12 +683,27 @@ def _signal_group(proc: subprocess.Popen, sig: signal.Signals) -> None:
         os.killpg(proc.pid, sig)
 
 
+def _has_exited(proc: subprocess.Popen) -> bool:
+    """Whether the CLI has ended, without reaping it where the system allows that: until then its
+    process id, which is also that of its group, can't be given to something else."""
+    if proc.returncode is not None:
+        return True
+    if not hasattr(os, "waitid"):  # macOS before Python 3.13
+        return proc.poll() is not None
+    try:
+        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:
+        return True
+
+
 def _stop_cli(proc: subprocess.Popen, grace: float = 1.0) -> None:
-    """End the CLI and everything it started, and reap it."""
+    """End the CLI and everything it started, and reap it. The CLI itself may be gone already and
+    have left the program that does the work."""
     try:
         _signal_group(proc, signal.SIGTERM)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=grace)
+        until = time.monotonic() + grace
+        while not _has_exited(proc) and time.monotonic() < until:
+            time.sleep(0.02)
     finally:  # also when a second Ctrl+C interrupts the wait
         _signal_group(proc, signal.SIGKILL)
         proc.wait()
@@ -568,13 +714,13 @@ def _run_cli(
     cmd: list[str],
     stdin: str | None,
     on_line: Callable[[str], None],
-    timeout: float,
+    limits: _Limits,
     cancel: threading.Event | None = None,
 ) -> tuple[int, str]:
     """Run an LLM CLI from an empty temp folder, feeding ``stdin`` and handing each stdout line
     to ``on_line``. Returns (exit code, stderr). The empty folder keeps project instruction
     files (CLAUDE.md, AGENTS.md, .github/copilot-instructions.md…) out of the context."""
-    with tempfile.TemporaryDirectory() as cwd:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as cwd:
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -590,11 +736,9 @@ def _run_cli(
                 start_new_session=True,
             )
         except OSError as e:
-            raise LLMError(f"Could not start `{name}`: {e}") from e
+            raise LLMError(f"Could not start `{name}`: {e.strerror or type(e).__name__}") from e
         err: list[str] = []
-        timer = threading.Timer(timeout, _signal_group, (proc, signal.SIGKILL))
-        timer.daemon = True
-        timer.start()
+        threads: list[threading.Thread] = []
 
         # stdin and stderr run in threads so a long transcript or chatty stderr can't
         # deadlock against the stdout reader.
@@ -605,27 +749,72 @@ def _run_cli(
             except (OSError, ValueError):  # it stopped reading
                 pass
 
-        threads = [threading.Thread(target=lambda: err.append(proc.stderr.read()), daemon=True)]
-        if stdin is not None:
-            threads.append(threading.Thread(target=feed, daemon=True))
-        for t in threads:
-            t.start()
+        def read_errors() -> None:
+            size = 0
+            while chunk := proc.stderr.read(4096):
+                if size < _MAX_STDERR_CHARS:
+                    err.append(chunk)
+                    size += len(chunk)
+
+        def output() -> Iterator[str]:
+            # A line at a time (they are shown as they come), but never one without an end.
+            for line in limits.lines(iter(lambda: proc.stdout.readline(65536), "")):
+                yield line + "\n"
+
         try:
-            _pump(lambda: proc.stdout, on_line, cancel)
-            proc.wait()
+            threads.append(threading.Thread(target=read_errors, daemon=True))
+            if stdin is not None:
+                threads.append(threading.Thread(target=feed, daemon=True))
+            for t in threads:
+                t.start()
+            _pump(output, on_line, cancel, limits)
+            while not _has_exited(proc):
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled
+                limits.left()
+                time.sleep(0.01)
         finally:
-            timer.cancel()
-            if proc.poll() is None:
-                _stop_cli(proc)
-            threads[0].join(timeout=1)
+            ended = _has_exited(proc)
+            _stop_cli(proc, grace=0 if ended else 1.0)
+            if threads:
+                threads[0].join(timeout=1)
     return proc.returncode, "".join(err).strip()
+
+
+def _cli_error(name: str, code: int, detail: str, prompt: str) -> LLMError:
+    """The reason a CLI gives on stderr, unless it quotes what it was sent."""
+    lines = (line.strip() for line in prompt.splitlines())
+    if any(line in detail for line in lines if len(line) >= 12):
+        detail = ""
+    return LLMError(f"{name} -p failed: {short_reason(detail) or f'exit code {code}'}")
+
+
+# What the CLIs say on stdout can hold text of the session, so it is only looked at for these.
+_KNOWN_PROBLEMS = (
+    (re.compile(r"log(?:ged)? ?in|/login|authenticat|api key", re.I), "Not logged in"),
+    (re.compile(r"credit|quota|(?:usage|rate) limit|limit reached", re.I), "Usage limit reached"),
+    (re.compile(r"overloaded|API Error: 5\d\d", re.I), "The service is overloaded or down"),
+    (
+        re.compile(r"prompt is too long|context (?:window|length)", re.I),
+        "The text is too long for the model",
+    ),
+    (
+        re.compile(r"issue with the selected model|model .{0,80}not (?:found|exist)", re.I),
+        "The model can't be used",
+    ),
+)
+
+
+def _known_problem(text: str) -> str:
+    head = text[:500]
+    return next((reason for pattern, reason in _KNOWN_PROBLEMS if pattern.search(head)), "")
 
 
 def _claude_chat(
     messages: list[dict[str, str]],
     model: str,
-    on_token: Callable[[str], None] | None,
-    timeout: float,
+    on_token: Callable[[str], None],
+    limits: _Limits,
     cancel: threading.Event | None = None,
 ) -> str:
     system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
@@ -639,20 +828,20 @@ def _claude_chat(
         if final is not None:
             result = final
         elif text:
+            limits.count(text)
             parts.append(text)
-            if on_token:
-                on_token(text)
+            on_token(text)
 
     code, stderr = _run_cli(
-        "claude", claude_command(system, model), prompt, on_line, timeout, cancel
+        "claude", claude_command(system, model), prompt, on_line, limits, cancel
     )
     if result is None or result.get("is_error"):
-        detail = (result or {}).get("result") or stderr or f"exit code {code}"
-        raise LLMError(f"claude -p failed: {detail}")
-    text = strip_wrapping("".join(parts) or result.get("result", ""))
-    if not text:
-        raise LLMError("claude -p returned an empty response.")
-    return text
+        detail = _known_problem(str((result or {}).get("result") or "")) or stderr
+        raise _cli_error("claude", code, detail, prompt)
+    if not parts:
+        limits.count(text := str(result.get("result") or ""))
+        return text
+    return "".join(parts)
 
 
 def copilot_prompt(messages: list[dict[str, str]]) -> str:
@@ -690,27 +879,25 @@ def copilot_command(prompt: str, model: str) -> list[str]:
 def _copilot_chat(
     messages: list[dict[str, str]],
     model: str,
-    on_token: Callable[[str], None] | None,
-    timeout: float,
+    on_token: Callable[[str], None],
+    limits: _Limits,
     cancel: threading.Event | None = None,
 ) -> str:
     # Plain text output (-s); the JSONL event format isn't documented, so lines stream as-is.
     parts: list[str] = []
 
     def on_line(line: str) -> None:
+        limits.count(line)
         parts.append(line)
-        if on_token:
-            on_token(line)
+        on_token(line)
 
+    prompt = copilot_prompt(messages)
     code, stderr = _run_cli(
-        "copilot", copilot_command(copilot_prompt(messages), model), None, on_line, timeout, cancel
+        "copilot", copilot_command(prompt, model), None, on_line, limits, cancel
     )
     if code != 0:
-        raise LLMError(f"copilot -p failed: {stderr or ''.join(parts).strip() or f'exit {code}'}")
-    text = strip_wrapping("".join(parts))
-    if not text:
-        raise LLMError("copilot -p returned an empty response.")
-    return text
+        raise _cli_error("copilot", code, stderr or _known_problem("".join(parts)), prompt)
+    return "".join(parts)
 
 
 class _Connection:
@@ -749,16 +936,19 @@ def _ollama_chat(
     messages: list[dict[str, str]],
     model: str,
     url: str,
-    on_token: Callable[[str], None] | None,
+    on_token: Callable[[str], None],
     timeout: float,
+    limits: _Limits,
     cancel: threading.Event | None = None,
 ) -> str:
+    limits = _Limits(limits.chars, max(OLLAMA_DEADLINE_S, timeout))
     payload = {
         "model": model,
         "messages": messages,
         "stream": True,
         "think": False,
-        "options": {"temperature": 0.2, "num_ctx": 16384},
+        # num_predict: well above the size of any real answer; the default is no limit.
+        "options": {"temperature": 0.2, "num_ctx": 16384, "num_predict": limits.chars // 2},
     }
     parts: list[str] = []
     connection = _Connection()
@@ -774,36 +964,49 @@ def _ollama_chat(
             ) as resp,
         ):
             if resp.status_code >= 400:
-                resp.read()
-                raise OllamaError(f"Ollama returned {resp.status_code}: {resp.text.strip()}")
-            for line in resp.iter_lines():
+                raise OllamaError(f"Ollama returned HTTP {resp.status_code}{_ollama_reason(resp)}")
+            for line in limits.lines(resp.iter_text()):
                 if connection.aborted:
                     return
-                if not line:
+                if not line.strip():
                     continue
                 try:
                     chunk = json.loads(line)
-                    token = (chunk.get("message") or {}).get("content") or ""
-                except (ValueError, AttributeError) as e:
-                    raise OllamaError(f"Ollama sent something unreadable: {line[:200]}") from e
+                    token = str((chunk.get("message") or {}).get("content") or "")
+                except _NOT_OLLAMA as e:
+                    raise OllamaError("Ollama sent something unreadable.") from e
                 if err := chunk.get("error"):
-                    raise OllamaError(f"Ollama error: {err}")
+                    raise OllamaError(f"Ollama error: {short_reason(str(err))}")
                 yield token
                 if chunk.get("done"):
+                    if chunk.get("done_reason") == "length":
+                        raise OllamaError(
+                            "The model stopped before the end: its answer got too long."
+                        )
                     break
 
     def on_item(token: str) -> None:
+        limits.count(token)
         parts.append(token)
-        if on_token:
-            on_token(token)
+        on_token(token)
 
     try:
-        _pump(tokens, on_item, cancel)
-    except httpx.HTTPError as e:
-        raise OllamaError(f"Ollama request failed: {e}") from e
+        _pump(tokens, on_item, cancel, limits)
+    except (httpx.HTTPError, httpx.InvalidURL) as e:
+        raise OllamaError(f"Ollama request failed: {_http_reason(e)}") from e
     finally:
         connection.abort()  # nothing to do after a normal end
-    result = strip_wrapping("".join(parts))
-    if not result:
-        raise OllamaError("Ollama returned an empty response.")
-    return result
+    return "".join(parts)
+
+
+def _ollama_reason(resp: httpx.Response) -> str:
+    """The server's own ``error`` text, if the start of its answer has one."""
+    body = b""
+    for chunk in resp.iter_bytes(4096):
+        body += chunk
+        if len(body) > 16_384:
+            return ""
+    try:
+        return ": " + short_reason(str(json.loads(body)["error"]))
+    except _NOT_OLLAMA:
+        return ""

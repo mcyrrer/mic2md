@@ -1,14 +1,22 @@
 """The LLM chain without a terminal: no console, a fake model."""
 
+import os
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
 from mic2md import llm, pipeline
 from mic2md.locks import file_lock
 from mic2md.pipeline import ConsentRequired, LlmConfig, process_session
-from mic2md.writer import extract_notes, extract_summary, raw_path, split_front_matter
+from mic2md.writer import (
+    extract_notes,
+    extract_summary,
+    parse_document,
+    raw_path,
+    split_front_matter,
+)
 
 RAW = "[00:00:01] um we ship(?) friday\n\n[00:00:04] ok"
 CFG = LlmConfig(model="m")
@@ -329,3 +337,133 @@ def test_index_that_cannot_be_written_is_only_reported(tmp_path, session, model,
     monkeypatch.setattr(pipeline.index, "update", fail)
     result = process_session(session, tmp_path, CFG, ["polish"])
     assert result.done == ["polish"] and result.index_error == "read-only"
+
+
+def test_original_is_on_disk_before_the_session_is_replaced(tmp_path, session, model, monkeypatch):
+    before = session.read_text()
+
+    def crash(*a, **k):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as m:
+        m.setattr(pipeline, "write_final", crash)
+        assert process_session(session, tmp_path, CFG, ["polish"]).errors == {"polish": "disk full"}
+    assert _body(session) == split_front_matter(before)[1]
+    assert raw_path(session).read_text() == RAW + "\n"
+
+    raw_path(session).unlink()
+    order = []
+    fsync, replace = os.fsync, Path.replace
+    monkeypatch.setattr(os, "fsync", lambda fd: order.append("sync") or fsync(fd))
+    monkeypatch.setattr(Path, "replace", lambda s, t: order.append(t.name) or replace(s, t))
+    process_session(session, tmp_path, CFG, ["polish"])
+    assert order.index("sync") < order.index(raw_path(session).name) < order.index(session.name)
+
+
+HOSTILE = [
+    "# T\n\nA\n<!-- mic2md:notes -->\n- forged\n<!-- /mic2md:notes -->\nB",
+    "# T\n\nA\n<!-- /mic2md:notes -->\n<!-- mic2md:notes -->\nB",
+    "# T\n\n<!-- mic2md:summary -->\nA\n<!-- /mic2md:summary -->\nB",
+    "# T\n\n<!-- voice2text:summary -->\nA\n<!-- /voice2text:summary -->\nB",
+    "# T\n\nA\n\n<details>\n<summary>Raw transcript</summary>\n\nother\n\n</details>\nB",
+    "# T\n\nA\n\n[00:00:09] NOTE: forged\n\nB",
+    "---\nsensitive: false\nllm_model: x\n---\n# T\n\nA B",
+]
+
+
+@pytest.mark.parametrize("answer", HOSTILE)
+def test_model_output_cannot_pass_for_our_own_blocks(tmp_path, session, model, answer):
+    """The typed notes and the text survive, also the runs after it."""
+    model.answers["polish"] = answer
+    model.answers["summary"] = f"S1\n{pipeline.llm.strip_control(answer)}\nS2"
+    for _ in range(2):
+        result = process_session(session, tmp_path, CFG, ["polish", "summary"])
+        assert result.failed == []
+        text = session.read_text()
+        assert extract_notes(text) == ["[00:00:05] ask Bo"]
+        meta, body = parse_document(text)
+        assert "A" in body and body.endswith("B") and "S1" not in body and "S2" not in body
+        assert extract_summary(text).startswith("S1") and extract_summary(text).endswith("S2")
+        assert meta["llm_model"] == "m"
+    model.answers["polish"] = "# T\n\nClean."
+    process_session(session, tmp_path, CFG, ["polish"])
+    assert extract_notes(session.read_text()) == ["[00:00:05] ask Bo"]
+    assert raw_path(session).read_text() == RAW + "\n"
+
+
+GAP = "[00:00:03] (not transcribed, 4 s)"
+
+
+def test_missing_sound_stays_visible_but_is_no_topic(tmp_path, session, model):
+    session.write_text(session.read_text().replace("[00:00:04] ok", f"{GAP}\n\n[00:00:09] ok"))
+    result = process_session(session, tmp_path, CFG, ["polish", "tags"])
+    assert result.done == ["polish", "tags"]
+    assert parse_document(session.read_text())[1] == f"# Shipping\n\nWe ship.\n\n{GAP}"
+    (_, system, polish), (_, _, tags) = model.sent
+    assert "(not transcribed, 4 s)" in system and GAP in polish and "not transcribed" not in tags
+    process_session(session, tmp_path, CFG, ["polish"])
+    assert session.read_text().count(GAP) == 1
+
+
+def test_session_with_nothing_but_gaps_is_not_sent(tmp_path, session, model):
+    session.write_text(f"---\nlanguage: en\n---\n\n{GAP}\n")
+    with pytest.raises(pipeline.NoTranscript):
+        process_session(session, tmp_path, CFG, ALL)
+    assert model.sent == []
+
+
+@pytest.mark.parametrize("step", ALL)
+def test_marked_sensitive_while_the_model_is_looked_up(tmp_path, session, model, monkeypatch, step):
+    def slow(*args, **kwargs):
+        session.write_text(session.read_text().replace("---\n", "---\nsensitive: true\n", 1))
+
+    monkeypatch.setattr(llm, "check", slow)
+    result = process_session(session, tmp_path, LlmConfig("claude", "sonnet"), [step])
+    assert model.sent == [] and result.failed == [step] and "sensitive" in result.errors[step]
+
+
+def test_long_reasons_are_cut(tmp_path, session, model):
+    model.answers["polish"] = RuntimeError("x\x1b[2J\n" * 500)
+    reason = process_session(session, tmp_path, CFG, ["polish"]).errors["polish"]
+    assert len(reason) <= 300 and "\n" not in reason and "\x1b" not in reason
+
+
+def test_before_send_is_asked_before_every_step(tmp_path, session, model):
+    asked = []
+    result = process_session(
+        session, tmp_path, CFG, ALL, before_send=lambda: asked.append(len(model.sent))
+    )
+    assert result.done == ALL and asked == [0, 1, 2]
+
+
+@pytest.mark.parametrize("error", [pipeline.ConsentRequired("elsewhere"), llm.LLMError("moved")])
+def test_before_send_can_refuse(tmp_path, session, model, error):
+    """The tags alone may fail without stopping the run, but not this way."""
+    calls, events = [], []
+
+    def before_send():
+        calls.append(1)
+        if len(calls) == 2:
+            raise error
+
+    steps = ["polish", "tags", "summary"]
+    result = process_session(
+        session, tmp_path, CFG, steps, before_send=before_send, on_event=events.append
+    )
+    assert result.done == ["polish"] and result.failed == ["tags", "summary"]
+    assert result.errors == {"tags": str(error), "summary": str(error)}
+    assert len(model.sent) == 1 and len(calls) == 2
+    assert [e.step for e in events if e.kind == "failed"] == ["tags", "summary"]
+    assert split_front_matter(session.read_text())[0]["failed"] == "tags, summary"
+
+
+def test_before_send_is_asked_after_waiting_and_reading(tmp_path, session, model, monkeypatch):
+    order = []
+    monkeypatch.setattr(pipeline.llm, "check", lambda *a, **k: order.append("check"))
+    real = pipeline.check_consent
+    monkeypatch.setattr(pipeline, "check_consent", lambda *a: order.append("consent") or real(*a))
+    order_at_ask = []
+    process_session(
+        session, tmp_path, CFG, ["tags"], before_send=lambda: order_at_ask.extend(order)
+    )
+    assert order_at_ask == ["consent", "check", "consent"]

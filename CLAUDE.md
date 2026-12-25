@@ -84,7 +84,7 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
 2. `RecordingEngine.run` (main thread in the CLI; `start()` gives it a thread of its own) loads
    the model, opens the mic, makes the session file, then drains the queue and calls
    `Segmenter.feed`. A returned array is a finished utterance, which goes to `_commit()`:
-   transcribe, `writer.append`, `Line` event.
+   transcribe (twice if it fails), `writer.append`, `Line` event.
 3. While in speech, `_maybe_partial()` re-transcribes the in-progress buffer with
    `partial=True` (small `audio_ctx`, greedy best_of 1, no temperature fallback) and shows it
    through a `Partial` event. The next partial waits max(0.3 s, 2 × the last one's duration).
@@ -92,10 +92,11 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
    (`--beam-size`, default 5; ~8% slower than greedy, measured). `decode_params` returns the
    strategy as "greedy"/"beam" and `Transcriber` maps it to the whisper.cpp enum, which is
    settable per call.
-4. `stop()` only sets a flag. In `run()` Ctrl+C does the same, through a signal handler, so it never
+4. `stop()` only sets flags: `mic.muted` drops all later sound, and a helper thread closes the mic,
+   also while Whisper works. In `run()` Ctrl+C does the same, through a signal handler, so it never
    interrupts Whisper. `_finish()` retries `pending` (an utterance whose transcription failed or
-   was interrupted), drains the leftover frames and flushes the segmenter.
-5. `_save()` completes the raw file (`writer.finalize(None, …)`). `cli._process` then runs
+   was interrupted), drains the leftover frames, flushes the segmenter and tries failed sentences again.
+5. `_save()` completes the raw file (`writer.finalize(ended)`). `cli._process` then runs
    `pipeline.process_session` on it: `llm.check`, `llm.polish`, save, and so on per step.
    Polish first saves the raw transcript as `<name>.raw.md`, then replaces the text.
    `cli.StepPrinter` shows the events (spinner and streamed text on stderr, or the fullscreen view).
@@ -115,18 +116,36 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
     worked, tags and summary go into the new text and polish fails, since it would replace the edit;
   - keeps the steps that didn't finish in `failed:` (front matter), also those never run because an
     earlier one failed, until they succeed. Only `tags` may fail without stopping the run;
+  - runs `llm.check` first and reads the file after it: nothing slow between the consent check and the
+    sending. `before_send` is called last of all, before every step; if it raises, nothing more is sent;
   - returns a `Result`; it never raises for a failed step. A callback that raises is ignored.
 - **Recording** (`engine.py`): one thread loads, uses and closes the model. The mic callback only
   enqueues. Every line is on disk before its event is sent. A callback that raises is ignored, and
-  must not be able to block for long. A problem (`Problem` event) ends the recording in the state
-  `failed` with everything kept: mic gone (also when no frame came for 10 s), Whisper failing. A
-  full disk doesn't end it; `SessionWriter.unsaved` is written with the next line. `done`/`failed`
+  must not be able to block for long. A `Problem` event alone doesn't end the recording; the state
+  `failed` does, with everything kept. A sentence Whisper fails on twice becomes a gap line, its sound
+  is kept in memory (`MAX_KEPT_S`, never on disk) for `_retry_missed`, and only `MAX_FAILED_IN_ROW` of
+  them end it (`engine.missing` counts what is left). A mic that is gone or silent (counted in empty
+  reads, not by the clock: Ctrl+Z) is opened again for ~10 s (`_reopen_mic`, `MicStream.again`: same
+  device only). A full disk doesn't end it; `SessionWriter.unsaved` is written with the next line. `done`/`failed`
   is sent last, when the file is complete and the lock is free.
+- **Gap lines**: `[t] (not transcribed, N s)` and `[t] (no sound from the microphone, N s)`
+  (`writer.gap_line`). Not speech: `drop_gaps` before tags, "is there any text" (`has_speech`) and
+  Whisper's context. `keep_gaps` puts back those a polish dropped.
+- **The file may be edited while recording**: `finalize` then keeps the front matter and body as they
+  are, and adds only `duration` and unsaved lines. A sensitive mark never gets lost there.
+- **Ending signals** (`cli._saves_when_ended`): SIGTERM and SIGHUP stop and save the recording, or cancel
+  the LLM step; no further step starts (`_exit_if_ended`, exit code 128 + signal). `cli._CtrlCWatch`:
+  the third Ctrl+C while saving ends the program, from a thread, since Whisper may hang in C.
 - **One recording per computer**: `flock` on `<config_dir>/recording.lock` (`AlreadyRecording`),
   released by the system after a crash. Where files can't be locked it holds within the process.
 - **Cancelling**: a `threading.Event` stops the whole run, also before the first token
   (`llm._pump` reads in a thread; the Ollama socket is shut down, a CLI's process group is ended and
   reaped). Ctrl+C stops the step it hits.
+- **Model output is untrusted**: `llm.chat` strips control characters (`writer.strip_control`),
+  `writer.safe_markdown` breaks up our own markers in `write_final`/`insert_summary`, and `llm._Limits`
+  bounds size and time for every backend. An answer that was cut off is an error, never saved.
+- **LLM errors** are one line of at most ~300 characters (`llm.short_reason`), and never hold a URL's
+  password (`_shown`, `_http_reason`), a CLI's stdout (`_known_problem`) or text of the session.
 - **Locks** (`locks.file_lock`): `run` = one LLM run per file, `write` = read, change, write back.
   Take `write` around any change to a session file. Lock files are in `<config_dir>/locks`, never
   beside the notes.
@@ -221,7 +240,8 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   ask `cli._may_send` first, so that you can say yes. For a sensitive session whose text would leave the computer (`llm.leaves_machine`: claude, copilot,
   Ollama on another host or an Ollama `*cloud` model; else `llm.is_remote_model` asks the server
   whether it passes the model on, and no answer means nothing is sent) it needs `--allow-cloud` or a yes in the
-  terminal, for that run only. Otherwise there is no LLM pass and the text stays as it is.
+  terminal, for that run only (`_may_send` returns True only then; a local model is no consent).
+  Otherwise there is no LLM pass and the text stays as it is.
   Recording asks before it starts; `tag --all` skips such sessions without asking.
 - **Session id** = file name without `.md`. `index.find_session` is the only lookup by id; it
   accepts nothing but names in the session format, only files under `transcripts/`, and no id that

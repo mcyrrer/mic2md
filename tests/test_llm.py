@@ -505,3 +505,278 @@ def test_check_something_that_is_not_ollama(monkeypatch):
     _mock(monkeypatch, lambda r: httpx.Response(200, content="<html>"))
     with pytest.raises(llm.LLMError, match="like Ollama"):
         llm.check("localhost", "m")
+
+
+STREAM = """
+import json, sys
+def say(text):
+    delta = {"type": "text_delta", "text": text}
+    event = {"type": "content_block_delta", "delta": delta}
+    print(json.dumps({"type": "stream_event", "event": event}), flush=True)
+def end(**result):
+    print(json.dumps({"type": "result", **result}), flush=True)
+"""
+
+
+def _reason(call):
+    with pytest.raises(llm.LLMError) as caught:
+        call()
+    text = str(caught.value)
+    assert len(text) <= 400 and "\n" not in text and "\x1b" not in text
+    return text
+
+
+def test_errors_never_hold_the_password_of_the_address(monkeypatch):
+    url = "http://me:hunter2@gpu.example.com:11434"
+
+    def refuse(request):
+        raise httpx.ConnectError("refused")
+
+    monkeypatch.setattr(llm, "_is_local", lambda url: True)
+    for answer in (refuse, lambda r: httpx.Response(401), lambda r: httpx.Response(200, text="<")):
+        _mock(monkeypatch, answer)
+        for call in (
+            lambda: llm.check(url, "m"),
+            lambda: llm.is_remote_model(url, "m"),
+            lambda: llm.polish("x", "en", model="m", url=url),
+        ):
+            assert "hunter2" not in _reason(call)
+    for bad in ("http://me:hunter2@x:port", "ftp://me:hunter2@x", "http://me:hunter2@[x"):
+        monkeypatch.undo()
+        assert "hunter2" not in _reason(lambda bad=bad: llm.check(bad, "m"))
+        assert "hunter2" not in _reason(lambda bad=bad: llm.polish("x", "en", model="m", url=bad))
+
+
+SECRET = "the secret sentence that was dictated"
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        lambda r: httpx.Response(200, text=SECRET),
+        lambda r: httpx.Response(200, text=json.dumps({"message": SECRET})),
+        lambda r: httpx.Response(500, text=SECRET),
+        lambda r: httpx.Response(500, text=json.dumps({"error": "x\x1b[2J\n" * 5000})),
+        lambda r: httpx.Response(200, text=json.dumps({"error": "x\x1b[2J\n" * 5000})),
+    ],
+)
+def test_ollama_errors_never_quote_the_answer(monkeypatch, response):
+    _mock(monkeypatch, response)
+    assert SECRET not in _reason(lambda: llm.polish("x", "en", model="m"))
+
+
+@pytest.mark.parametrize("name", ["claude", "copilot"])
+@pytest.mark.parametrize("where", ["stdout", "stderr"])
+def test_cli_errors_never_quote_the_text(tmp_path, monkeypatch, name, where):
+    script = f"""{STREAM}
+text = {SECRET!r}
+if {where!r} == "stderr":
+    print("bad input: " + text, file=sys.stderr)
+elif {name!r} == "claude":
+    end(is_error=True, result=text)
+else:
+    print(text)
+sys.exit(3)
+"""
+    _fake_claude(tmp_path, monkeypatch, script, name=name)
+    reason = _reason(lambda: llm.polish(SECRET, "en", backend=name))
+    assert "secret" not in reason and "exit code 3" in reason
+
+
+def test_long_stderr_is_cut(tmp_path, monkeypatch):
+    script = "import sys; sys.stderr.write('no\\x1b[2J ' * 2_000_000); sys.exit(1)"
+    _fake_claude(tmp_path, monkeypatch, script)
+    assert "claude -p failed: no" in _reason(lambda: llm.polish("x", "en", backend="claude"))
+
+
+ENDLESS = {
+    "claude": STREAM + "while True: say('x' * 1000)",
+    "claude, one line": STREAM + "while True: sys.stdout.write('x' * 1000)",
+    "claude, only the result": STREAM + "end(is_error=False, result='x' * 300_000)",
+    "copilot": "while True: print('x' * 1000)",
+    "copilot, one line": "import sys\nwhile True: sys.stdout.write('x' * 1000)",
+}
+
+
+@pytest.mark.parametrize("case", ENDLESS)
+def test_endless_output_of_a_cli_is_stopped(tmp_path, monkeypatch, case):
+    name = case.split(",")[0]
+    _fake_claude(tmp_path, monkeypatch, ENDLESS[case], name=name)
+    assert "too long" in _reason(lambda: llm.polish("x", "en", backend=name))
+
+
+@pytest.mark.parametrize("line_end", ["\n", ""])
+def test_endless_output_of_ollama_is_stopped(monkeypatch, line_end):
+    read = 0
+
+    def endless():
+        nonlocal read
+        while True:
+            read += 1
+            token = json.dumps({"message": {"content": "x" * 1000}}) if line_end else "x" * 1000
+            yield (token + line_end).encode()
+
+    def handler(request):
+        assert 0 < json.loads(request.content)["options"]["num_predict"] <= llm.MIN_OUTPUT_CHARS
+        return httpx.Response(200, content=endless())
+
+    _mock(monkeypatch, handler)
+    assert "too long" in _reason(lambda: llm.polish("x", "en", model="m"))
+    assert read < 3000
+
+
+def test_an_answer_that_was_cut_off_is_not_used(monkeypatch):
+    last = {"message": {"content": "# Half"}, "done": True, "done_reason": "length"}
+    _mock(monkeypatch, lambda r: httpx.Response(200, json=last))
+    assert "too long" in _reason(lambda: llm.polish("x", "en", model="m"))
+
+
+def test_reading_waits_for_a_slow_receiver():
+    """So that a fast model can't fill the memory."""
+    made = 0
+
+    def source():
+        nonlocal made
+        for _ in range(5000):
+            made += 1
+            yield "x"
+
+    seen = 0
+
+    def on_item(item):
+        nonlocal seen
+        assert made <= seen + 300
+        seen += 1
+
+    llm._pump(source, on_item, None, llm._Limits(10_000, 60))
+    assert seen == 5000
+
+
+@pytest.mark.parametrize("backend", ["claude", "ollama"])
+def test_a_trickle_does_not_go_on_for_ever(tmp_path, monkeypatch, backend):
+    import time
+
+    def trickle():
+        while True:
+            time.sleep(0.02)
+            yield b'{"message": {"content": "x"}}\n'
+
+    monkeypatch.setattr(llm, "OLLAMA_DEADLINE_S", 0.5)
+    _mock(monkeypatch, lambda r: httpx.Response(200, content=trickle()))
+    _fake_claude(
+        tmp_path, monkeypatch, STREAM + "import time\nwhile True: say('x'); time.sleep(0.02)"
+    )
+    reason = _reason(lambda: llm.polish("x", "en", model="m", backend=backend, timeout=0.5))
+    assert "wasn't done" in reason
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_what_a_launcher_leaves_behind_is_ended(tmp_path, monkeypatch, fails):
+    """The CLI has exited; the program it started has not, and has stdout closed or open."""
+    pid = tmp_path / "pid"
+    _fake_claude(
+        tmp_path,
+        monkeypatch,
+        f"""{STREAM}
+import subprocess
+null = subprocess.DEVNULL
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                         stdin=null, stdout=null, stderr=null)
+open({str(pid)!r}, "w").write(str(child.pid))
+say("# T")
+end(is_error={fails})
+""",
+    )
+    if fails:
+        _reason(lambda: llm.polish("x", "en", backend="claude"))
+    else:
+        assert llm.polish("x", "en", backend="claude") == "# T"
+    _wait_until_gone(int(pid.read_text()))
+
+
+def test_cancel_when_the_launcher_has_exited(tmp_path, monkeypatch):
+    import threading
+
+    pid = tmp_path / "pid"
+    _fake_claude(
+        tmp_path,
+        monkeypatch,
+        f"""
+import os, subprocess, sys
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+open({str(pid)!r} + ".tmp", "w").write(f"{{child.pid}} {{os.getpid()}}")
+os.replace({str(pid)!r} + ".tmp", {str(pid)!r})
+""",
+    )
+
+    def launcher_gone():
+        import os
+
+        if not pid.exists():
+            return False
+        stat = f"/proc/{pid.read_text().split()[1]}/stat"
+        return not os.path.exists("/proc/self") or (
+            not os.path.exists(stat) or open(stat).read().rsplit(")", 1)[1].split()[0] == "Z"
+        )
+
+    cancel = threading.Event()
+    error = _cancelled_run(
+        cancel, launcher_gone, lambda: llm.polish("x", "en", backend="claude", cancel=cancel)
+    )
+    assert isinstance(error, llm.Cancelled)
+    _wait_until_gone(int(pid.read_text().split()[0]))
+
+
+def test_connection_made_after_the_cancel_is_closed():
+    import socket
+
+    ours, theirs = socket.socketpair()
+
+    class Stream:
+        def get_extra_info(self, name):
+            return ours
+
+    with ours, theirs:
+        theirs.settimeout(20)
+        connection = llm._Connection()
+        connection.abort()
+        connection.trace("connection.connect_tcp.complete", {"return_value": Stream()})
+        assert theirs.recv(1) == b""
+
+
+@pytest.mark.parametrize("backend", ["claude", "ollama"])
+def test_control_characters_are_removed(tmp_path, monkeypatch, backend):
+    parts = ["# T\x1b]0;x\x07", "\x1b", "\n\n\tå\x9b2J\x00\r"]
+    lines = [json.dumps({"message": {"content": t}}) for t in parts] + ['{"done": true}']
+    _mock(monkeypatch, lambda r: httpx.Response(200, text="\n".join(lines)))
+    _fake_claude(
+        tmp_path,
+        monkeypatch,
+        STREAM + f"for t in {parts!r}: say(t)\nend(is_error=False)",
+    )
+    seen = []
+    out = llm.polish("x", "en", model="m", backend=backend, on_token=seen.append)
+    assert out == "# T]0;x\n\n\tå2J" and "".join(seen) == out
+
+
+def test_parsing_an_answer_takes_linear_time():
+    import time
+
+    n = 300_000
+    texts = [
+        "<think>" * n,
+        "```" + " " * n,
+        "\n" * n + "```",
+        "# " + " " * n + "x",
+        "[" * n,
+        "[," * n,
+    ]
+    texts += ["# (00:00:00)" * 50_000 + "x", "<think></think>" * 100_000]
+    start = time.monotonic()
+    for text in texts:
+        llm.strip_wrapping(text)
+        llm.drop_title_time(text)
+        llm.parse_tags(text)
+    assert time.monotonic() - start < 10  # it was minutes
+    assert llm.strip_wrapping("a<think>b</think>c<think>d</think>e") == "ace"
+    assert llm.strip_wrapping("<think>never closed") == "<think>never closed"

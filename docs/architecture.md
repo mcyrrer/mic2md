@@ -70,9 +70,9 @@ stdin and read stderr.
   transcription and the writer: `loading → recording → finishing → done | failed`. Used through
   `run()` or `start()`, `stop()`, `add_note()` and a callback for events (state, partial, line, note,
   level, busy, error). `stop()` can be called from any thread at any time; the sentence in progress is
-  always finished. `recording_lock()` allows one recording per computer.
+  always finished, and nothing said after it is kept. `recording_lock()` allows one recording per computer.
 - **`pipeline.py`** — The LLM steps (`polish`, `tags`, `summary`) on a session file, for the CLI and
-  the web server. `process_session` reads the file, checks consent, runs the steps in order, saves each
+  the web server. `process_session` checks that the model is there, reads the file, checks consent, runs the steps in order, saves each
   result at once and rebuilds the index. Progress goes to a callback as `Event`; the outcome is a
   `Result`. Knows nothing about terminals. `cancel` (a `threading.Event`) stops it from another
   thread.
@@ -116,7 +116,7 @@ stdin and read stderr.
    fast "partial" purely for on-screen preview (never persisted). Ctrl+C stops the
    loop without interrupting anything; `RecordingEngine._finish` transcribes the sound still in the
    queue and the segmenter's tail buffer so nothing spoken is lost, also if Ctrl+C is pressed
-   again. Then runs one polish pass and
+   again (a third time within 5 seconds gives up on them, for a Whisper that hangs). Then runs one polish pass and
    (if not `--no-llm`) one tagging pass, writes the final file, and rebuilds the
    index. With no subcommand this is actually implemented as `summarize` under the
    hood (record → polish → summarize → tag in one pass).
@@ -154,12 +154,18 @@ stdin and read stderr.
   raw transcript is kept as the file's body and a warning is printed — the code path
   never crashes or discards it (`pipeline.process_session` turns every failure of a step into an
   entry in its `Result`, and into `failed:` in the front matter).
+- **A failure costs one sentence, not the recording.** If Whisper fails twice on a sentence, a line
+  `[t] (not transcribed, N s)` takes its place and its sound is kept in memory for another try at the
+  end. Three in a row end the recording. A lost microphone is opened again for about 10 seconds, and
+  the gap is marked too. These lines stay in the polished text (`writer.keep_gaps`).
+- **An edit made during the recording is kept**, a `sensitive: true` above all. `finalize` then only
+  adds the duration and lines that aren't in the file yet.
 - **An edit made while a model works is never overwritten.** Before saving, the file is read again.
   Tags and a summary are added to what is there now. Polish replaces the text, so if the file changed
   it fails and says why.
 - **Raw text is replaced only after a successful polish, and kept.** The original goes to
   `<name>.raw.md` first (`writer.keep_raw`, never overwritten; `--no-keep-raw` skips it), and a
-  re-run of `polish` starts from it. `write_final`/`finalize` only replace the raw body with the polished text when `polished` is truthy;
+  re-run of `polish` starts from it. `write_final` only replaces the raw body with the polished text when `polished` is truthy;
   otherwise the raw text (with a synthesized `# Transcript …` heading) becomes the
   final content.
 - **Atomic rewrites everywhere a file is finalized or rebuilt.** Every place that

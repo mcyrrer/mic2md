@@ -27,7 +27,7 @@ No microphone, downloaded Whisper model, or running Ollama instance is required.
   largest file (429 lines), covers file naming, front matter, tagging, importing.
 - **`test_engine.py`** — recordings with synthetic sound from a fake mic and a fake Whisper: stopping
   at every moment, Ctrl+C as a real signal, notes from several threads, and a mic, Whisper or disk
-  that fails.
+  that fails or comes back.
 - **`test_pipeline.py`** — the whole LLM chain on real files with only `llm.chat` faked: failures,
   consent, cancelling, and files that are edited or deleted while the model works.
 - **`test_locks.py`** — file locks between threads and between two real processes.
