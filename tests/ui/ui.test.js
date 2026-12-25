@@ -51,6 +51,10 @@ const shot = async (page, name) => {
   await page.evaluate(() => document.fonts.ready);
   await page.screenshot({ path: path.join(process.env.SHOTS, `${name}.png`), fullPage: true });
 };
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const refocus = (page) => page.evaluate(() => dispatchEvent(new Event("focus")));
+const sentNotes = async () => (await calls("POST", "/api/recordings/current/notes")).map((r) => r.body.text);
+const CLOUD = { status: { cloud: true, backend: "claude", model: "sonnet" } };
 async function startRecording(page, title = "Provmöte") {
   await open(page, "#spela-in");
   await page.fill("#f-title", title);
@@ -81,7 +85,7 @@ test("a failed run can be retried", async (page) => {
   await row.locator("button").click();
   await see(page, `[data-id="${BUDGET}"]`, "Bearbetar texten");
   const [call] = await calls("POST", `/api/sessions/${BUDGET}/process`);
-  assert.deepEqual(call.body, { steps: ["polish", "tags", "summary"], allow_cloud: false });
+  assert.deepEqual(call.body, { steps: ["polish", "tags", "summary"], allow_cloud: false, cloud_shown: false });
   await eventually(async () => assert.equal(await cmd("jobs"), 1));
   await cmd("job", { status: "done" });
   await eventually(async () => assert.ok(!(await row.innerText()).includes("misslyckades")));
@@ -104,7 +108,7 @@ test("empty, loading, error and signed-out states", async (page) => {
   await open(page);
   await see(page, "main", "Laddar");
   await see(page, "main", "Inga inspelningar än");
-  await cmd("fail", { "GET /api/sessions": { status: 500, code: "internal", message: "Disken är full" } });
+  await cmd("fail", { "GET /api/sessions": { status: 500, code: "disk_full", message: "Disken är full" } });
   await page.reload();
   await see(page, "main", "Disken är full");
   await cmd("fail", {});
@@ -238,7 +242,7 @@ test("record, take notes, stop and land on the session", async (page) => {
   const [call] = await calls("POST", "/api/recordings");
   assert.deepEqual(call.body, {
     title: "Planering av release 2.4", participants: ["Anna Berg", "Lund, Erik"], type: "meeting", language: "sv",
-    device: 3, tags: ["kund"], sensitive: false, allow_cloud: false,
+    device: 3, tags: ["kund"], sensitive: false, allow_cloud: false, use_llm: true, cloud_shown: false,
   });
   await see(page, "#recbtn", "Inspelning pågår");
   await eventually(async () => assert.equal(await cmd("streams"), 1));
@@ -341,7 +345,7 @@ test("the clock runs and the text follows the bottom", async (page) => {
 
 test("a failed recording shows its error and the way to what was saved", async (page) => {
   await startRecording(page);
-  await emit("error", { message: "Mikrofonen kopplades från" });
+  await emit("problem", { code: "mic_lost", message: "Mikrofonen kopplades från" });
   await see(page, "main", "Mikrofonen kopplades från");
   await cmd("state", { state: "failed", error: "Mikrofonen kopplades från" });
   await see(page, "h1", "Inspelningen avbröts");
@@ -355,11 +359,11 @@ test("a failed recording shows its error and the way to what was saved", async (
 });
 
 test("start errors are shown and the form is kept", async (page) => {
-  await cmd("fail", { "POST /api/recordings": { status: 422, code: "invalid", message: "Titeln är för lång" } });
+  await cmd("fail", { "POST /api/recordings": { status: 422, code: "invalid", message: "title: too long" } });
   await open(page, "#spela-in");
   await page.fill("#f-title", "Min titel");
   await page.click("#start");
-  await see(page, "#recform [role=alert]", "Titeln är för lång");
+  await see(page, "#recform [role=alert]", "Servern godtog inte uppgifterna");
   assert.equal(await page.inputValue("#f-title"), "Min titel");
   await cmd("fail", { "POST /api/recordings": { status: 409, code: "already_recording" } });
   await page.click("#start");
@@ -422,6 +426,291 @@ test("several meetings give a choice; thoughts skip the calendar", async (page) 
   await see(page, "main", "Ingen mikrofon hittades");
 });
 
+test("a note is kept when the recording is stopped somewhere else", async (page) => {
+  await startRecording(page);
+  await page.fill("#note", "viktig halv anteckning");
+  await cmd("state", { state: "finishing" });
+  await see(page, "h1", "Bearbetar inspelningen");
+  assert.equal(await page.inputValue("#kept textarea"), "viktig halv anteckning");
+  await page.click("#kept-add-0");
+  await see(page, "#kept", "Den kan inte läggas till härifrån än");
+  await page.click("#menu-overview");
+  await see(page, "h1", "Översikt");
+  assert.equal(await page.inputValue("#kept textarea"), "viktig halv anteckning");
+  const { session_id: id } = await (await fetch(`${base}/api/recordings/current`)).json();
+  await cmd("set", { sessions: [{ ...(await (await fetch(`${base}/api/sessions/${BUDGET}`)).json()), id }] });
+  await page.goto(`${base}/#mote-${id}/anteckningar`);
+  await see(page, ".panel", "Inga egna anteckningar");
+  await page.click("#kept-add-0");
+  await see(page, ".panel", "viktig halv anteckning");
+  assert.equal(await page.isVisible("#kept"), false);
+}, { noise: ["404"] });
+
+test("notes that fail while stopping, or are typed meanwhile, are kept", async (page) => {
+  await startRecording(page);
+  const url = "POST /api/recordings/current/notes";
+  await cmd("fail", { [url]: { status: 500, code: "internal", delay: 0.3 } });
+  await page.fill("#note", "ett");
+  await page.click("#stop");
+  await page.fill("#note", "två"); // while the first is on its way
+  await see(page, "h1", "Bearbetar inspelningen");
+  assert.deepEqual(await page.locator("#kept textarea").evaluateAll((els) => els.map((el) => el.value)), ["ett", "två"]);
+  await cmd("state", { state: "done", session_id: RELEASE });
+  await see(page, "#toast", "Inspelningen är klar"); // an ordinary message leaves the box alone
+  assert.equal(await page.locator("#kept textarea").count(), 2);
+  await page.click("#kept-discard-0");
+  assert.equal(await page.inputValue("#kept textarea"), "två");
+}, { noise: ["500"] });
+
+test("a note is sent once, and typing goes on while it is saved", async (page) => {
+  await startRecording(page);
+  await cmd("fail", { "POST /api/recordings/current/notes": { delay: 0.3 } });
+  await page.fill("#note", "hej");
+  await page.press("#note", "Enter");
+  await page.press("#note", "Enter");
+  await page.keyboard.type("mer");
+  await see(page, "#notes", "hej");
+  assert.equal(await page.inputValue("#note"), "mer");
+  await page.press("#note", "Enter");
+  await page.click("#stop");
+  await see(page, "h1", "Bearbetar inspelningen");
+  assert.deepEqual(await sentNotes(), ["hej", "mer"]);
+  assert.equal(await page.isVisible("#kept"), false);
+});
+
+test("a long kept note can be read and dismissed on a phone", async (page) => {
+  await startRecording(page);
+  await cmd("fail", { "POST /api/recordings/current/notes": { status: 500 } });
+  await page.fill("#note", "ord ".repeat(480));
+  await page.click("#stop");
+  await see(page, "h1", "Bearbetar inspelningen");
+  const box = await page.locator("#kept textarea").boundingBox();
+  assert.ok(box.height < 300 && box.x >= 0 && box.x + box.width <= 380);
+  await shot(page, "kept-dark-380");
+  await page.click("#kept-discard-0");
+  assert.equal(await page.isVisible("#kept"), false);
+  // The same for a long ordinary message.
+  await page.evaluate(async () => (await import("/js/shell.js")).toast("lång text ".repeat(400)));
+  const close = await page.locator("#toast button").boundingBox();
+  assert.ok(close.y >= 0 && close.y + close.height <= 800);
+}, { viewport: { width: 380, height: 800 }, colorScheme: "dark", noise: ["500"] });
+
+test("the form gives way to a recording started elsewhere", async (page) => {
+  await open(page, "#spela-in");
+  await page.waitForSelector("#start");
+  const other = await page.context().newPage();
+  await startRecording(other, "Från en annan flik");
+  await other.close();
+  await refocus(page);
+  await see(page, "#stage", "Från en annan flik");
+});
+
+for (const [how, leave] of [
+  ["language switch", (page) => page.click("#lang")],
+  ["navigation", async (page) => { await page.click("#menu-overview"); await page.click("#recbtn"); }],
+]) {
+  test(`${how} while starting ends up in the recording`, async (page) => {
+    await open(page, "#spela-in");
+    await page.fill("#f-title", "Min titel");
+    await cmd("fail", { "POST /api/recordings": { delay: 0.6 } });
+    await page.click("#start");
+    await leave(page);
+    await see(page, "#stage", "Min titel");
+    assert.equal((await calls("POST", "/api/recordings")).length, 1);
+  });
+}
+
+test("the menu link for the current page shows it anew", async (page) => {
+  await open(page, "#spela-in");
+  await page.waitForSelector("#start");
+  await page.evaluate(() => { document.querySelector("#start").dataset.old = "1"; });
+  await page.click("#recbtn");
+  await eventually(async () => assert.equal(await page.locator("#start:not([data-old])").count(), 1));
+});
+
+test("refreshing leaves the menu's elements alone", async (page) => {
+  await open(page);
+  await page.waitForSelector("#mode");
+  await page.focus(".logo");
+  await cmd("set", CLOUD);
+  const box = await page.locator("#recbtn").boundingBox();
+  await page.mouse.move(box.x + 20, box.y + 20);
+  await refocus(page);
+  await page.mouse.down();
+  await see(page, "#mode.cloud", "Claude (moln), sonnet");
+  await page.mouse.up(); // a click needs the same element for both
+  await see(page, "h1", "Ny inspelning");
+  await page.focus(".logo");
+  await refocus(page);
+  await wait(200);
+  assert.ok(await page.evaluate(() => document.activeElement.className === "logo"));
+});
+
+test("a cloud state that changed needs a new click", async (page) => {
+  await open(page, "#spela-in");
+  await see(page, "#where", "Texten bearbetas på den här datorn.");
+  await cmd("set", CLOUD);
+  await page.click("#start");
+  await see(page, "#recform [role=alert]", "Det har ändrats om texten lämnar datorn");
+  await see(page, "#where", "Texten skickas till Claude (moln), sonnet");
+  await see(page, "#mode.cloud", "Claude");
+  assert.equal(await page.locator("#stage").count(), 0);
+  await page.click("#start");
+  await page.waitForSelector("#stage");
+  assert.deepEqual((await calls("POST", "/api/recordings")).map((r) => r.body.cloud_shown), [false, true]);
+}, { noise: ["409"] });
+
+test("the line about the cloud follows the status", async (page) => {
+  await open(page, "#spela-in");
+  await see(page, "#where", "på den här datorn");
+  await cmd("set", CLOUD);
+  await refocus(page);
+  await see(page, "#where", "Claude (moln)");
+});
+
+test("nothing is sent while the status can't be read", async (page) => {
+  await cmd("fail", { "GET /api/status": { status: 500 } });
+  await open(page, "#spela-in");
+  await see(page, "#mode", "Okänt om texten lämnar datorn");
+  await page.click("#start");
+  await see(page, "#recform [role=alert]", "Inget skickas förrän det går");
+  await cmd("set", CLOUD);
+  await cmd("fail", {});
+  await page.click("#start");
+  await see(page, "#recform [role=alert]", "Läs raden om det");
+  assert.equal((await calls("POST", "/api/recordings")).length, 0);
+  await page.click("#start");
+  await page.waitForSelector("#stage");
+}, { noise: ["500"] });
+
+test("Ollama in the cloud is not called this computer, and AI can be left out", async (page) => {
+  await cmd("set", { status: { cloud: true, backend: "ollama", model: "gpt-oss:120b-cloud" } });
+  await open(page, "#spela-in");
+  await see(page, "#mode", "Ollama, gpt-oss:120b-cloud");
+  await see(page, "#where", "Texten skickas till Ollama, gpt-oss:120b-cloud");
+  await page.check("#f-sensitive");
+  await page.click("#start");
+  await see(page, "dialog", "Hela texten skickas till Ollama, gpt-oss:120b-cloud");
+  assert.ok(!(await page.innerText("body")).includes("den här datorn"));
+  await page.click("dialog button[value=plain]");
+  await page.waitForSelector("#stage");
+  const [{ body }] = await calls("POST", "/api/recordings");
+  assert.deepEqual([body.use_llm, body.allow_cloud, body.cloud_shown], [false, false, true]);
+});
+
+test("a calendar choice leaves typed text alone", async (page) => {
+  const event = (title, participants) => ({ title, participants, start: "2026-12-25T10:00:00", end: "2026-12-25T11:00:00" });
+  await cmd("set", { calendar: { items: [event("Möte A", ["Anna"]), event("Möte B", ["Bo"])] } });
+  await open(page, "#spela-in");
+  await page.waitForSelector("fieldset");
+  await page.fill("#f-title", "Min egen titel");
+  await page.check("text=Möte A");
+  await page.check("text=Inget av dem");
+  assert.equal(await page.inputValue("#f-title"), "Min egen titel");
+  assert.equal(await page.inputValue("#f-people"), "");
+  await page.click("#menu-overview");
+  await see(page, "h1", "Översikt");
+  await page.click("#recbtn");
+  await page.waitForSelector("fieldset");
+  assert.ok(await page.isChecked("text=Inget av dem"));
+});
+
+test("tag field: ninth tag, held Backspace, pasted lines, half a tag and Safari's Enter", async (page) => {
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await open(page, "#spela-in");
+  const input = page.locator("[role=combobox]");
+  await input.fill("a1,a2,a3,a4,a5,a6,a7,a8,a9");
+  await page.click("#start");
+  await see(page, "#recform [role=alert]", "Högst åtta taggar");
+  assert.equal(await focused(page), await input.getAttribute("id"));
+  assert.equal((await calls("POST", "/api/recordings")).length, 0);
+  for (let i = 0; i < 6; i++) await page.keyboard.down("Backspace");
+  await page.keyboard.up("Backspace");
+  assert.equal((await chips(page)).length, 8);
+  for (let i = 0; i < 8; i++) await page.keyboard.press("Backspace");
+  assert.equal((await chips(page)).length, 0);
+  await page.evaluate(() => navigator.clipboard.writeText("Budget\nkund\r\nnytt namn\n"));
+  await page.keyboard.press("Control+v");
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await chips(page), ["budget", "kund", "nytt-namn"]);
+  await input.fill("日本");
+  await input.evaluate((el) => el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true })));
+  assert.equal(await input.inputValue(), "日本");
+  await page.click("#lang");
+  await see(page, "h1", "New recording");
+  assert.equal(await input.inputValue(), "日本");
+  const size = await page.locator(".chips button").first().boundingBox();
+  assert.ok(size.width >= 44 && size.height >= 44);
+});
+
+test("an old answer does not bring a finished recording back", async (page) => {
+  await startRecording(page);
+  await cmd("fail", { "GET /api/status": { delay: 0.8 } });
+  await refocus(page);
+  await wait(200);
+  await cmd("state", { state: "failed", error: "Fel" });
+  await see(page, "h1", "Inspelningen avbröts");
+  for (let i = 0; i < 12; i++) {
+    assert.equal(await page.innerText("#recbtn"), "Spela in");
+    await wait(100);
+  }
+  // And the recording is shown at once, although the status is slow.
+  await page.click("#menu-overview");
+  await cmd("state", { state: "recording" });
+  await refocus(page);
+  await eventually(async () => assert.equal(await page.innerText("#recbtn"), "Inspelning pågår"), 500);
+});
+
+test("the keyboard focus survives start and stop", async (page) => {
+  await open(page, "#spela-in");
+  await page.waitForSelector("#start");
+  await cmd("fail", { "POST /api/recordings": { status: 500, delay: 0.3, times: 1 } });
+  await page.focus("#start");
+  await page.keyboard.press("Enter");
+  await see(page, "#recform [role=alert]", "fel");
+  assert.equal(await focused(page), "start");
+  await cmd("fail", { "POST /api/recordings": { delay: 0.3 }, "POST /api/recordings/current/stop": { delay: 0.3 } });
+  await page.keyboard.press("Enter");
+  await page.waitForSelector("#stage");
+  assert.equal(await focused(page), "H1");
+  await page.focus("#stop");
+  await page.keyboard.press("Enter");
+  await see(page, "h1", "Bearbetar inspelningen");
+  assert.equal(await focused(page), "H1");
+}, { noise: ["500"] });
+
+test("a hidden tab closes its stream and catches up when it is shown", async (page) => {
+  await startRecording(page);
+  const show = (hidden) => page.evaluate((value) => {
+    Object.defineProperty(document, "hidden", { value, configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+  await show(true);
+  await eventually(async () => assert.equal(await cmd("streams"), 0));
+  await emit("line", { id: 1, at: 1, text: "Sagt i skymundan.", uncertain: [] });
+  await wait(200);
+  assert.ok(!(await page.innerText("#live")).includes("skymundan"));
+  await show(false);
+  await see(page, "#live", "Sagt i skymundan.");
+  await eventually(async () => assert.equal(await cmd("streams"), 1));
+});
+
+test("the place in the text is kept when the stream starts over, and 2.4 is one word", async (page) => {
+  await startRecording(page);
+  await emit("line", { id: 0, at: 0, text: "Vi släpper 2.4 på fredag, Erik.", uncertain: ["24", "erik"] });
+  for (let id = 1; id <= 50; id++) await emit("line", { id, at: id, text: `Rad ${id}`, uncertain: [] });
+  await see(page, "#live", "Rad 50");
+  assert.deepEqual(await page.locator("#live .unsure").evaluateAll((els) => els.map((el) => el.firstChild.data)), ["2.4", "Erik"]);
+  await page.locator("#live").evaluate((el) => { el.scrollTop = 100; });
+  await cmd("fail", { "GET /api/recordings/current/events": { status: 503, times: 1 } });
+  await cmd("drop");
+  await emit("line", { id: 51, at: 51, text: "Rad 51", uncertain: [] });
+  await see(page, "#live", "Rad 51");
+  await eventually(async () => assert.equal(await cmd("streams"), 1));
+  await wait(100);
+  assert.equal(await page.locator("#live").evaluate((el) => el.scrollTop), 100);
+}, { noise: ["503"] });
+
 // ---------------------------------------------------------------- session
 
 test("session page: tabs, uncertain words and times that lead to the original", async (page) => {
@@ -461,7 +750,7 @@ test("sessions without actions, summary or original", async (page) => {
   await see(page, "h1", "Lönesamtal med Erik");
   await see(page, ".head", "Känslig, neutral titel i listor");
   assert.equal(await page.title(), "Enskilt samtal – mic2md");
-  await open(page, "#mote-finns-inte");
+  await open(page, "#mote-2020-01-01T10-00-00");
   await see(page, "h1", "Inspelningen finns inte");
 }, { noise: ["404"] });
 
@@ -499,6 +788,88 @@ test("hostile text runs nothing", async (page) => {
   await see(page, "#notes", "<script>");
   assert.equal(await page.locator("main :is(img, script)").count(), 0);
   assert.equal(await page.evaluate(() => window.pwned), undefined);
+});
+
+test("a job the server has forgotten, one that fails and one that is cancelled", async (page) => {
+  await open(page, `#mote-${BUDGET}`);
+  await cmd("fail", { "GET /api/jobs/1": { status: 404, code: "not_found" } });
+  await page.click("#retry");
+  await see(page, ".note", "Servern har startats om");
+  assert.equal(await page.locator("#retry").count(), 1);
+  await page.reload(); // the session still says that the job is running
+  await see(page, ".note", "Servern har startats om");
+  await wait(1500);
+  assert.equal(await page.locator("#retry").count(), 1);
+  await cmd("fail", {});
+  await page.click("#retry");
+  await eventually(async () => assert.equal(await cmd("jobs"), 2));
+  await cmd("job", { status: "failed", error: "Modellen finns inte." });
+  await see(page, ".note", "Bearbetningen misslyckades. Modellen finns inte.");
+  await page.click("#retry");
+  await eventually(async () => assert.equal(await cmd("jobs"), 3));
+  await cmd("job", { status: "cancelled" });
+  await see(page, ".note", "Bearbetningen avbröts.");
+}, { noise: ["404"] });
+
+test("a sensitive session's tags are not links, and lists show no people", async (page) => {
+  await open(page, `#mote-${SECRET}`);
+  await see(page, ".head", "lön");
+  assert.equal(await page.locator(".head a").count(), 0);
+  await open(page);
+  assert.ok(!(await page.innerText(`[data-id="${SECRET}"]`)).includes("Erik"));
+});
+
+test("Back from a time in the original returns to the link", async (page) => {
+  await open(page, `#mote-${RELEASE}/putsad`);
+  await page.click(".prose h3 >> text=00:16:20");
+  await see(page, ".tr.on", "fjortonde januari");
+  await page.goBack();
+  await see(page, "[aria-selected=true]", "Putsad text");
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), "00:16:20");
+});
+
+test("two files with the same name are explained", async (page) => {
+  const twin = { ...(await (await fetch(`${base}/api/sessions/${RELEASE}`)).json()), duplicate: true };
+  await cmd("set", { sessions: [twin, { ...twin, title: "Kopian" }] });
+  await open(page);
+  await see(page, ".line", "Kopian");
+  assert.equal(await page.locator(".line li").count(), 2);
+  assert.equal(await page.locator(".line a").count(), 0);
+  await see(page, ".line", `Två filer heter ${RELEASE}.md`);
+  await shot(page, "duplicate-light");
+  await open(page, `#mote-${RELEASE}`);
+  await see(page, "h1", "Två inspelningar har samma namn");
+  await see(page, "main", "mic2md reindex");
+}, { noise: ["409"] });
+
+test("a filter that fails does not leave the old list", async (page) => {
+  await open(page);
+  await see(page, ".line", "Releaseplanering");
+  await cmd("fail", { "GET /api/sessions": { status: 500, code: "internal", message: "Internal error" } });
+  await page.selectOption("#filter-type", "thoughts");
+  await see(page, "main", "Något gick fel i servern");
+  assert.equal(await page.locator(".line li").count(), 0);
+  assert.ok(!(await page.innerText("main")).includes("Internal"));
+  await cmd("fail", {});
+  await page.click("#reload");
+  await eventually(async () => assert.equal(await page.locator(".line li").count(), 1));
+  await page.goto(`${base}/#mote-../original`);
+  await see(page, "h1", "Sidan finns inte");
+}, { noise: ["500"] });
+
+test("active content in the server's HTML is taken out", async (page) => {
+  const bad = ["script", "style", "iframe", "object", "embed", "form", "meta", "base", "link", "img", "svg"];
+  const session = await (await fetch(`${base}/api/sessions/${RELEASE}`)).json();
+  await cmd("set", { sessions: [{ ...session, body_html: `<p>kvar</p>${bad.map((tag) => `<${tag}></${tag}>`).join("")}` }] });
+  await open(page, `#mote-${RELEASE}/putsad`);
+  await see(page, ".prose", "kvar");
+  assert.equal(await page.locator(bad.map((tag) => `.prose ${tag}`).join()).count(), 0);
+});
+
+test("the fake server refuses other hosts and unknown names", async () => {
+  const evil = await fetch(`${base}/__test/set`, { method: "POST", body: "{}", headers: { Origin: "https://evil.example" } });
+  assert.equal(evil.status, 403);
+  assert.equal((await fetch(`${base}/__test/set`, { method: "POST", body: '{"lock": 1}' })).status, 422);
 });
 
 // ---------------------------------------------------------------- looks

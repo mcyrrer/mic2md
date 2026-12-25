@@ -105,6 +105,11 @@ export class Router {
     if (focus && (lost || !this.el.contains(document.activeElement))) focusHeading(this.el);
   }
 
+  /** Show the current page from the start again. */
+  again(options) {
+    return this.go({ ...options, force: true });
+  }
+
   /** Change the address without a new history entry. */
   replace(hash) {
     history.replaceState(null, "", hash);

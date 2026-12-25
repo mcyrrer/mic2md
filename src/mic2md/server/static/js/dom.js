@@ -6,7 +6,7 @@ export function h(tag, attrs, ...children) {
   for (const [name, value] of Object.entries(attrs ?? {})) {
     if (value === null || value === undefined || value === false) continue;
     if (name.startsWith("on")) el.addEventListener(name.slice(2), value);
-    else if (["value", "checked", "disabled", "hidden"].includes(name)) el[name] = value;
+    else if (["value", "checked", "hidden"].includes(name)) el[name] = value;
     else el.setAttribute(name, value === true ? "" : value);
   }
   el.append(...nodes(children));
@@ -47,6 +47,7 @@ export function icon(name) {
   return svg;
 }
 
+const UNWANTED = "script, style, iframe, object, embed, form, meta, base, link, img, svg";
 const LEVEL_DOWN = { H1: "h2", H2: "h3", H3: "h4", H4: "h5", H5: "h6", H6: "h6" };
 
 /**
@@ -57,6 +58,8 @@ const LEVEL_DOWN = { H1: "h2", H2: "h3", H3: "h4", H4: "h5", H5: "h6", H6: "h6" 
 export function serverHtml(html, { lang, timeLink } = {}) {
   const template = document.createElement("template");
   template.innerHTML = html ?? "";
+  // The server lets none of these through. Should one slip past it, it stops here.
+  template.content.querySelectorAll(UNWANTED).forEach((el) => el.remove());
   const root = h("div", { class: "prose", lang });
   root.append(template.content);
 

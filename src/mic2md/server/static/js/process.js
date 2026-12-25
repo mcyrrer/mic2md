@@ -1,50 +1,34 @@
 // Consent for the cloud, and running LLM steps on a saved session.
 import { get, post, sessionPath } from "./api.js";
 import { h } from "./dom.js";
-import { backendName } from "./format.js";
+import { destination } from "./format.js";
 import { t } from "./i18n.js";
+import { currentStatus, refreshStatus } from "./shell.js";
 
-/** Ask before a sensitive text is sent to a cloud service. Resolves to true or false. */
-export function askCloudConsent(status) {
+/**
+ * Ask before a sensitive text is sent to a cloud service. Resolves to "yes", "no" or, if `plain`
+ * is offered, "plain": go on without the LLM.
+ */
+export function askCloudConsent(status, { plain = false } = {}) {
   return new Promise((resolve) => {
+    const button = (value, text, look) => h("button", { value, class: look }, text);
     const dialog = h("dialog", { "aria-labelledby": "consent-title" },
       h("form", { method: "dialog", class: "stack" },
         h("h2", { id: "consent-title" }, t("consent_title")),
-        h("p", null, t("consent_text", { backend: backendName(status) })),
-        h("div", { class: "row" },
-          h("button", { value: "no", class: "pri" }, t("cancel")),
-          h("button", { value: "yes" }, t("consent_yes")))));
+        h("p", null, t("consent_text", { backend: destination({ ...status, cloud: true }) })),
+        plain && h("p", null, t("consent_plain_help")),
+        h("div", { class: "row" }, button("no", t("cancel"), "pri"),
+          plain && button("plain", t("consent_plain")), button("yes", t("consent_yes")))));
     dialog.addEventListener("close", () => {
       dialog.remove();
-      resolve(dialog.returnValue === "yes");
+      resolve(dialog.returnValue || "no");
     });
     document.body.append(dialog);
     dialog.showModal();
   });
 }
 
-/**
- * Run `send(allowCloud)`. If the server wants consent for a sensitive text, ask and send again.
- * Resolves to null when the user says no.
- */
-export async function withConsent(send) {
-  try {
-    return await send(false);
-  } catch (error) {
-    if (error.code !== "cloud_consent_required") throw error;
-    const status = await get("/api/status").catch(() => null);
-    return (await askCloudConsent(status)) ? send(true) : null;
-  }
-}
-
-/** The steps to run again. After a failed polish the summary was never tried, so it is included. */
-export function stepsToRetry(session) {
-  const wanted = new Set(session.failed_steps);
-  if (wanted.has("polish") && !session.has_summary) wanted.add("tags").add("summary");
-  return ["polish", "tags", "actions", "summary"].filter((step) => wanted.has(step));
-}
-
-/** Follow a job until it stops. */
+/** Follow a job until it stops. One the server no longer knows (it was restarted) is "lost". */
 export async function followJob(ctx, job) {
   let misses = 0;
   while (job.status === "running") {
@@ -53,26 +37,43 @@ export async function followJob(ctx, job) {
       job = await get(`/api/jobs/${encodeURIComponent(job.id)}`, { signal: ctx.signal });
       misses = 0;
     } catch (error) {
+      if (error.status === 404) return { status: "lost" };
       if (ctx.left || error.status || ++misses > 5) throw error;
     }
   }
   return job;
 }
 
-/**
- * Run the failed steps again and wait. Resolves to {ok, message, tone}, or null if the user said no
- * to the cloud.
- */
-export async function retrySession(ctx, session) {
+/** What to say about a job that has stopped. */
+export const jobMessage = ({ status, error }) =>
+  status === "failed" && error ? `${t("process_failed")} ${error}` : t(`process_${status}`);
+
+/** Start the failed steps again. Resolves to a Job, a message (string), or null for "no". */
+async function startSteps(session) {
+  const status = currentStatus() ?? (await refreshStatus());
+  if (!status) return t("status_unknown");
+  const send = (allow_cloud) => post(sessionPath(session.id, "/process"),
+    { steps: session.failed_steps, allow_cloud, cloud_shown: status.cloud });
   try {
-    const steps = stepsToRetry(session);
-    const job = await withConsent((allow_cloud) => post(sessionPath(session.id, "/process"), { steps, allow_cloud }));
-    if (!job || ctx.left) return null;
-    const { status } = await followJob(ctx, job);
-    return status === "done" ? { ok: true, message: t("process_done") } : { ok: false, message: t("process_failed") };
+    return await send(false).catch(async (error) => {
+      if (error.code !== "cloud_consent_required") throw error;
+      return (await askCloudConsent(status)) === "yes" ? send(true) : null;
+    });
   } catch (error) {
-    if ([404, 405, 501].includes(error.status)) return { ok: false, message: t("process_unavailable") };
-    if (error.name === "AbortError") return null;
-    return { ok: false, message: error.message };
+    if (error.code === "cloud_changed") await refreshStatus();
+    return [404, 405, 501].includes(error.status) ? t("process_unavailable") : error.message;
+  }
+}
+
+/** Run the failed steps again and wait. Resolves to {id, status, message}, or null if nothing ran. */
+export async function retrySession(ctx, session) {
+  const job = await startSteps(session);
+  if (!job || ctx.left) return null;
+  if (typeof job === "string") return { status: "refused", message: job };
+  try {
+    const last = await followJob(ctx, job);
+    return { id: job.id, status: last.status, message: jobMessage(last) };
+  } catch (error) {
+    return ctx.left ? null : { status: "unknown", message: error.message };
   }
 }
