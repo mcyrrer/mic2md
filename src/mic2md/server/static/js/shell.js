@@ -177,10 +177,10 @@ export function navigated(newRoute) {
   refresh();
 }
 
-/** Stop asking, and hide private text, for when the browser is not signed in. */
+/** Stop asking, for when the browser is not signed in. */
 export function pause() {
   paused = true;
   clearInterval(pollTimer);
   clearTimeout(statusTimer);
-  document.getElementById("kept").hidden = true;
+  notes.signedOut();
 }

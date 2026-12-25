@@ -74,6 +74,14 @@ export function follow(rec, live) {
   recording = { id: rec.session_id, live, elapsed: at };
 }
 
+/** The browser was signed out, so the note field is gone: put the draft in the box. */
+export function signedOut() {
+  const { id = null, elapsed = null } = recording ?? {};
+  recording = null; // unknown until the next answer
+  if (draft.trim()) keep({ id, at: elapsed, text: draft.trim(), message: "" });
+  setDraft("");
+}
+
 function keep(note) {
   kept.push(note);
   draw();

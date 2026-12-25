@@ -114,7 +114,7 @@ test("empty, loading, error and signed-out states", async (page) => {
   await cmd("fail", {});
   await cmd("set", { signed_in: false });
   await page.click("#reload");
-  await see(page, "main", "Öppna sidan från terminalen med mic2md web");
+  await see(page, "main", "Kör mic2md web i terminalen igen");
   await cmd("set", { signed_in: true });
   await page.click("main button");
   await see(page, "h1", "Översikt");
@@ -461,6 +461,32 @@ test("notes that fail while stopping, or are typed meanwhile, are kept", async (
   await page.click("#kept-discard-0");
   assert.equal(await page.inputValue("#kept textarea"), "två");
 }, { noise: ["500"] });
+
+test("notes stay when a restarted server has signed the browser out", async (page) => {
+  await startRecording(page);
+  await cmd("set", { signed_in: false });
+  await page.fill("#note", "ett");
+  await page.press("#note", "Enter");
+  await see(page, "h1", "Du är inte inloggad");
+  await see(page, "#view", "Webbläsaren loggas ut när servern startas om");
+  assert.equal(await page.inputValue("#kept textarea"), "ett");
+  await cmd("set", { signed_in: true });
+  await page.click("#view button");
+  await page.waitForSelector("#stage");
+  await page.fill("#note", "två");
+  await cmd("set", { signed_in: false });
+  await refocus(page);
+  await see(page, "h1", "Du är inte inloggad");
+  assert.deepEqual(await page.locator("#kept textarea").evaluateAll((els) => els.map((el) => el.value)), ["ett", "två"]);
+  await cmd("set", { signed_in: true });
+  await page.click("#view button");
+  await page.waitForSelector("#stage");
+  await page.click("#kept-add-0");
+  await see(page, "#notes", "ett");
+  await page.click("#kept-add-0");
+  await see(page, "#notes", "två");
+  assert.equal(await page.isVisible("#kept"), false);
+}, { noise: ["401"] });
 
 test("a note is sent once, and typing goes on while it is saved", async (page) => {
   await startRecording(page);
@@ -839,7 +865,8 @@ test("two files with the same name are explained", async (page) => {
   await shot(page, "duplicate-light");
   await open(page, `#mote-${RELEASE}`);
   await see(page, "h1", "Två inspelningar har samma namn");
-  await see(page, "main", "mic2md reindex");
+  await see(page, "main", "Ta bort eller byt namn på en av dem");
+  assert.ok(!(await page.innerText("body")).includes("reindex"));
 }, { noise: ["409"] });
 
 test("a filter that fails does not leave the old list", async (page) => {

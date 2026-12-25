@@ -14,6 +14,7 @@ const SEPARATORS = new RegExp(`[${SPACE}_/]+`, "g");
 /** Same result as `llm.normalize_tag`; tests/ui/normalize_cases.json is checked against both. */
 export function normalizeTag(tag) {
   return tag
+    .normalize("NFC")
     .replace(TRIM, "")
     .replace(/^#+/, "")
     .toLowerCase()

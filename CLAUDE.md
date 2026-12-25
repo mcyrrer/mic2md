@@ -54,9 +54,10 @@ src/mic2md/
     sessions.py   SessionStore (list with cache, one session) and its router
     schemas.py, errors.py, markdown.py; static/ is the UI
   server/static/  The web UI: index.html, app.css, fonts/ and ES modules in js/. No build step or
-                  libraries. `app.js` has the routes, `shell.js` the menu, `dom.js` builds elements
-                  (`h`; `serverHtml` for `*_html` fields only), `i18n.js` all texts in Swedish and
-                  English, `views/*.js` one file per page
+                  libraries. `app.js` has the routes, `shell.js` the menu and polling, `notes.js`
+                  typed notes until the server has them, `dom.js` builds elements (`h`; `serverHtml`
+                  for `*_html` fields only), `i18n.js` all texts in Swedish and English, `views/*.js`
+                  one file per page
   ui.py           rich LiveView: fullscreen Layout (header, transcript panel, session sidebar
                   ≥100 cols, mic history footer) or inline partial line + status bar
 tests/            pytest; pure-logic tests with synthetic audio and httpx.MockTransport
