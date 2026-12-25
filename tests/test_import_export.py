@@ -819,7 +819,7 @@ def test_plain_text_is_not_markdown_in_the_markdown_export(out, client):
     path.parent.mkdir(parents=True)
     odd = ["# rubrik", "- punkt", "1. ett", "2 * 3 * 4", "<b>x</b> &lt;", "[a](http://b.se)", "C #"]
     front = {"date": started.isoformat(), "meeting": "C #", "llm_model": "m", "language": "en"}
-    write_final(path, front, "x", "# *Own* _title_ #1 #\n\nText", notes=odd)
+    write_final(path, front, "x", "# *Own* \\_title\\_ #1 #\n\nText", notes=odd)
     raw_path(path).write_text("\n\n".join(odd))
     text = _get_export(client, path.stem, notes=1, original=1).text
     tokens = markdown.parse(text)
@@ -829,7 +829,10 @@ def test_plain_text_is_not_markdown_in_the_markdown_export(out, client):
     assert plain == odd * 2
     assert {t.type for t in tokens if t.level > 1} >= {"inline"}
     headings = [tokens[n + 1] for n, t in enumerate(tokens) if t.type == "heading_open"]
-    assert ["".join(c.content for c in h.children) for h in headings][:2] == ["C #", "Own title #1"]
+    assert ["".join(c.content for c in h.children) for h in headings][:2] == [
+        "C #",
+        "Own _title_ #1",
+    ]
     assert not any(c.type in ("em_open", "link_open") for t in tokens for c in t.children or [])
 
 

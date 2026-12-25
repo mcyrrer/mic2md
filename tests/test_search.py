@@ -952,7 +952,7 @@ def test_names_that_are_not_utf8_are_skipped(out, client):
 def test_about_equal_relevance_is_ordered_by_date(out, client):
     # Slightly different lengths give slightly different ranks.
     for day in range(1, 8):
-        _session(out, datetime(2026, 9, day), raw="budget " + "ord " * (300 - day))
+        _session(out, datetime(2026, 9, day), raw="budget " + "ord " * (2000 + day))
     days = [i["session"]["started"][:10] for i in _find(client, "budget")["items"]]
     assert days == sorted(days, reverse=True)
 
