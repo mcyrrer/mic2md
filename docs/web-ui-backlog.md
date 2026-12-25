@@ -152,20 +152,20 @@ reconnects gets the lines it missed.
 
 ### 9. UI: shell and overview (M)
 
-- [ ] Menu, light and dark theme, and a clear sign of whether text stays local or goes to a cloud.
-- [ ] Recent sessions, including failed LLM runs.
-- [ ] Styles and fonts are served from the package. Nothing is loaded from the internet.
+- [x] Menu, light and dark theme, and a clear sign of whether text stays local or goes to a cloud.
+- [x] Recent sessions, including failed LLM runs.
+- [x] Styles and fonts are served from the package. Nothing is loaded from the internet.
 - [ ] Strict content security policy.
 
 **Done when:** it covers what today's `web.py` shows, which is then removed.
 
 ### 10. UI: new recording with tag autocomplete (M)
 
-- [ ] Form filled in from the calendar, with a choice when several meetings overlap.
-- [ ] Tag field: suggests used tags with counts, most used first and prefix matches on top.
+- [x] Form filled in from the calendar, with a choice when several meetings overlap.
+- [x] Tag field: suggests used tags with counts, most used first and prefix matches on top.
   Arrow keys, Enter, comma, Escape and Backspace work. New tags can be created. At most eight.
-- [ ] Tags are normalized exactly as in `llm.normalize_tag`.
-- [ ] Live view with text, level, your own notes, stop, and the progress of each step.
+- [x] Tags are normalized exactly as in `llm.normalize_tag`.
+- [x] Live view with text, level, your own notes, stop, and the progress of each step.
 
 **Done when:** a meeting can be recorded and summarized without a terminal other than the one
 running the server.
@@ -173,8 +173,8 @@ running the server.
 ### 11. UI: session page (M)
 
 - [ ] Summary and polished text as formatted Markdown, with HTML from the files made harmless.
-- [ ] Tabs for polished text, original and notes. Uncertain words are marked in the original.
-- [ ] Section times in the polished text link to that place in the original.
+- [x] Tabs for polished text, original and notes. Uncertain words are marked in the original.
+- [x] Section times in the polished text link to that place in the original.
 
 **Done when:** a file containing `<script>` or a `javascript:` link runs nothing.
 
