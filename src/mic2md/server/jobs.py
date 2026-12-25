@@ -12,6 +12,8 @@ from pathlib import Path
 from fastapi import APIRouter
 
 from mic2md import pipeline
+from mic2md.content import decode
+from mic2md.edit import BODY_EDITED, SUMMARY_EDITED, flagged
 from mic2md.locks import file_lock
 from mic2md.server.cloud import CloudGuard, Consent, Refused
 from mic2md.server.errors import ApiError, llm_problem
@@ -25,6 +27,7 @@ from mic2md.server.schemas import (
     StepName,
 )
 from mic2md.server.sessions import ACTIVE, SessionStore
+from mic2md.writer import split_front_matter
 
 KEEP_FINISHED = 200
 LOOK_AGAIN_S = 0.5  # for a file that another process works on
@@ -122,6 +125,15 @@ class JobManager:
         if unstarted:
             self._end_unstarted(entry)
         return self.get(job_id)
+
+    def cancel_session(self, session_id: str, timeout: float) -> bool:
+        """Cancel the session's job, if there is one; whether it ended within ``timeout``."""
+        with self._lock:
+            entries = [e for e in self._active() if e.job.session_id == session_id]
+        for entry in entries:
+            self.cancel(entry.job.id)
+        end = time.monotonic() + timeout
+        return all(e.ended.wait(max(0.0, end - time.monotonic())) for e in entries)
 
     def latest(self, session_id: str) -> Job | None:
         """The session's job that runs or waits, or its last one if that didn't work out."""
@@ -284,6 +296,16 @@ def _problem(code: str, message: str) -> ErrorDetail:
     return ErrorDetail(code=code, message=message)
 
 
+def _refuse_edited(data: bytes, body: NewJob) -> None:
+    """ApiError if a step would replace what the user changed, and that wasn't agreed to."""
+    meta = split_front_matter(decode(data))[0]
+    replaces = {"polish": BODY_EDITED, "summary": SUMMARY_EDITED}
+    if not body.replace_edited and any(
+        step in replaces and flagged(meta, replaces[step]) for step in body.steps
+    ):
+        raise ApiError(409, "edited", "The steps would replace text that you have changed.")
+
+
 def create_router(
     store: SessionStore, jobs: JobManager, refuse_unfinished: Callable[[str], None]
 ) -> APIRouter:
@@ -300,12 +322,16 @@ def create_router(
         store.read(session_id)
         refuse_unfinished(session_id)  # may write to the file
         path, data = store.read(session_id)
+        _refuse_edited(data, body)
         consent = jobs.guard.agree(
             shown=body.cloud_shown,
             allow_cloud=body.allow_cloud,
             sensitive=store.is_sensitive(data),
         )
-        return jobs.start(path, body.steps, consent)
+        with store.changing:  # no edit between this look and the start
+            path, data = store.read(session_id)
+            _refuse_edited(data, body)
+            return jobs.start(path, body.steps, consent)
 
     @router.get("/jobs")
     def list_jobs() -> JobList:
