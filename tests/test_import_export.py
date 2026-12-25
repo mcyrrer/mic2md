@@ -1,6 +1,8 @@
 import json
 import re
+import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from io import BytesIO
 
@@ -9,10 +11,11 @@ import pytest
 from docx.oxml.ns import qn
 from fastapi.testclient import TestClient
 
-from mic2md import index
+from mic2md import index, writer
 from mic2md.server import app as server
-from mic2md.server import docx_export, limits
+from mic2md.server import docx_export, export, limits, markdown
 from mic2md.server.auth import Auth
+from mic2md.server.export import content_disposition
 from mic2md.server.markdown import render
 from mic2md.writer import SessionType, raw_path, session_path, split_front_matter, write_final
 
@@ -701,3 +704,199 @@ def test_word_library_is_loaded_only_when_needed():
 
     code = "import sys, mic2md.server.app\nassert not {'docx', 'lxml'} & set(sys.modules)"
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+# --- values as other programs write them ---
+
+
+@pytest.mark.parametrize(
+    ("line", "field", "value"),
+    [
+        ('meeting: "Budget: Q4"', "title", "Budget: Q4"),
+        ("meeting: 'Bo''s möte'", "title", "Bo's möte"),
+        (r'meeting: "Säg \"hej\" \\ hopp"', "title", r'Säg "hej" \ hopp'),
+        ('meeting: "Budget" # x', "title", "Budget"),
+        ("meeting: Möte #4", "title", "Möte #4"),
+        ('meeting: "Q4" och "Q3"', "title", '"Q4" och "Q3"'),
+        ("meeting: \"Q4'", "title", "\"Q4'"),
+        ('participants: "Bo, Åsa"', "participants", ["Bo", "Åsa"]),
+        ("participants: [\"Bo\", 'Åsa']", "participants", ["Bo", "Åsa"]),
+        ('participants:\n  - "Bo"\n  - Åsa', "participants", ["Bo", "Åsa"]),
+        ('language: "sv"', "language", "sv"),
+        ("language: SV # svenska", "language", "sv"),
+        ("type: 'thoughts'", "type", "thoughts"),
+        ("type: Thoughts # x", "type", "thoughts"),
+        ('date: "2026-09-23"', "started", "2026-09-23T00:00:00"),
+        ("date: '2026-09-23T10:00' # x", "started", "2026-09-23T10:00:00"),
+        ("date: 2026-09-23 10:00 # x", "started", "2026-09-23T10:00:00"),
+    ],
+)
+def test_front_matter_from_other_programs(client, line, field, value):
+    found = _import(client, f"---\n{line}\n---\nhej")[field]
+    assert (found[:19] if field == "started" else found) == value
+
+
+@pytest.mark.parametrize("line", ["date: i går", 'date: "23/9 2026"', "date: 1066-10-14"])
+def test_a_date_that_can_not_be_read_is_refused(out, client, line):
+    text = f"---\n{line}\n---\nhej"
+    r = client.post("/api/import", json={"text": text})
+    assert _code(r) == (422, "invalid_date") and "2026-09" not in line + r.json()["error"]["code"]
+    assert "går" not in r.text and not list(out.rglob("*.md"))
+    assert _import(client, text, started="2026-09-23")["started"].startswith("2026-09-23")
+    for empty in ("date:", 'date: ""', "date: # todo"):
+        assert _import(client, f"---\n{empty}\n---\nhej")["started"][:4] >= "2026"
+
+
+def test_language_in_the_request_ignores_case(client):
+    assert _import(client, language=" SV")["language"] == "sv"
+
+
+@pytest.mark.parametrize("body", [b'{"text":"a \\ud800 b"}', b'{"text":"\\udcff"}'])
+def test_half_a_character_is_refused(out, client, body):
+    headers = {"content-type": "application/json"}
+    r = client.post("/api/import", content=body, headers=headers)
+    assert _code(r) == (422, "invalid") and not list(out.rglob("*.md"))
+
+
+def test_a_title_that_does_not_show_is_refused(client):
+    r = client.post("/api/import", json={"text": "a", "title": "\u200b \u2060"})
+    assert _code(r) == (422, "invalid")
+
+
+def test_a_failed_import_leaves_no_folder(out, client, monkeypatch):
+    kept = _file(out, _import(client, started="2026-09-01"))
+
+    def full(*a, **k):
+        raise OSError(28, "full")
+
+    monkeypatch.setattr("mic2md.writer.atomic_write", full)
+    for day in ("2026-09-02", "2026-10-01"):
+        assert client.post("/api/import", json={"text": "a", "started": day}).status_code == 500
+    assert [p.name for p in kept.parent.parent.iterdir()] == ["2026-09"]
+    assert list(kept.parent.iterdir()) == [kept]
+
+
+def test_imports_at_the_same_time_all_get_a_name(out, client, monkeypatch):
+    real = writer.atomic_write
+
+    def slow(path, *a, **k):
+        time.sleep(0.02)  # between finding the name and taking it
+        real(path, *a, **k)
+
+    monkeypatch.setattr(writer, "atomic_write", slow)
+    with ThreadPoolExecutor(8) as pool:
+        texts = [f"text {n}" for n in range(12)]
+        done = list(pool.map(lambda t: _import(client, t, started="2026-09-01T10:00"), texts))
+    assert len({s["id"] for s in done}) == 12
+    assert {client.get(f"/api/sessions/{s['id']}").json()["body_markdown"] for s in done} == {
+        *texts
+    }
+
+
+# --- exports, continued ---
+
+
+def _get_export(client, session_id, **params):
+    r = client.get(f"/api/sessions/{session_id}/export", params=params)
+    assert r.status_code == 200, r.text
+    return r
+
+
+def test_lines_of_a_never_polished_text_stay_apart(client):
+    text = "[00:00:01] Anna: hej\n[00:00:05] Bo: hallå\n\n[00:00:09] Anna: då\nbörjar vi"
+    sid = _import(client, text, title="A")["id"]
+    lines = ["[00:00:01] Anna: hej", "[00:00:05] Bo: hallå", "[00:00:09] Anna: då börjar vi"]
+    word = docx.Document(BytesIO(_get_export(client, sid, format="docx").content))
+    assert [p.text for p in word.paragraphs][-3:] == lines
+    page = _get_export(client, sid, format="html").text
+    assert page.count("<p>[00:00:") == 3
+    assert "hej\n\n[00:00:05] Bo: hallå\n\n[00:00:09]" in _get_export(client, sid).text
+
+
+def test_plain_text_is_not_markdown_in_the_markdown_export(out, client):
+    started = datetime(2026, 9, 1, 10)
+    path = session_path(out, started, "C #", SessionType.meeting)
+    path.parent.mkdir(parents=True)
+    odd = ["# rubrik", "- punkt", "1. ett", "2 * 3 * 4", "<b>x</b> &lt;", "[a](http://b.se)", "C #"]
+    front = {"date": started.isoformat(), "meeting": "C #", "llm_model": "m", "language": "en"}
+    write_final(path, front, "x", "# *Own* _title_ #1 #\n\nText", notes=odd)
+    raw_path(path).write_text("\n\n".join(odd))
+    text = _get_export(client, path.stem, notes=1, original=1).text
+    tokens = markdown.parse(text)
+    plain = [
+        "".join(c.content for c in t.children) for t in tokens if t.type == "inline" and t.level > 1
+    ]
+    assert plain == odd * 2
+    assert {t.type for t in tokens if t.level > 1} >= {"inline"}
+    headings = [tokens[n + 1] for n, t in enumerate(tokens) if t.type == "heading_open"]
+    assert ["".join(c.content for c in h.children) for h in headings][:2] == ["C #", "Own title #1"]
+    assert not any(c.type in ("em_open", "link_open") for t in tokens for c in t.children or [])
+
+
+def test_ascii_file_name_has_no_path_signs():
+    name = "2026 ⁄ a／b：c＂d％e.md"
+    ascii_name = content_disposition("attachment", name).split('"')[1]
+    assert not set('/\\:"%') & set(ascii_name)
+
+
+def test_wide_words_do_not_squeeze_table_columns():
+    rules = re.findall(r"th, td \{[^}]*\}", export._CSS)
+    assert any("overflow-wrap: break-word" in rule for rule in rules)
+
+
+# --- hostile text, near the 2 MB that an import may be ---
+
+_MB2 = 2_000_000
+_HOSTILE = {
+    "heading": "# " + "#" * _MB2 + "x",
+    "heading spaces": "# " + "# " * (_MB2 // 2) + "x",
+    "brackets": "[" * _MB2,
+    "links": "[a][b" * (_MB2 // 5),
+    "distinct links": "".join(f"[a](http://b.se/{n}) " for n in range(8000)),
+    "tables": ("|" + "a|" * 300 + "\n|" + "-|" * 300 + "\n" + "|\n" * 200 + "\n") * 900,
+    "lists": "- a\n" * (_MB2 // 4),
+    "short lines": "a\n" * (_MB2 // 2),
+    "stars": "*a **b " * (_MB2 // 7),
+    "stamps": "[00:00:01] a\n" * (_MB2 // 13),
+}
+
+
+@pytest.mark.parametrize("kind", _HOSTILE)
+def test_hostile_text_is_shown_and_exported_in_bounded_time(out, client, kind):
+    path = out / "transcripts" / "meeting" / "2026-09" / "2026-09-01T10-00-00.md"
+    path.parent.mkdir(parents=True)
+    path.write_text("---\n" + "language: sv\n---\n" + _HOSTILE[kind])
+    slowest = {}
+    for name, url in {
+        "show": f"/api/sessions/{path.stem}",
+        **{f: f"/api/sessions/{path.stem}/export?format={f}" for f in ("html", "docx")},
+    }.items():
+        started = time.monotonic()
+        assert client.get(url).status_code == 200
+        slowest[name] = round(time.monotonic() - started, 1)
+    assert max(slowest.values()) < 20, slowest
+
+
+def test_a_text_too_long_to_format_says_so(out, client):
+    text = "<b>[" * 300_000
+    sid = _import(client, text, language="sv")["id"]
+    html = client.get(f"/api/sessions/{sid}").json()["body_html"]
+    assert markdown.TOO_COMPLEX["sv"] in html and "&lt;b&gt;[" in html and "<b>" not in html
+    assert markdown.TOO_COMPLEX["sv"] in _get_export(client, sid, format="html").text
+    word = docx.Document(BytesIO(_get_export(client, sid, format="docx").content))
+    assert [p.text for p in word.paragraphs][-2:] == [markdown.TOO_COMPLEX["sv"], text]
+
+
+def test_a_very_long_ordinary_text_is_formatted():
+    part = (
+        "## Avsnitt (00:10:00)\n\n" + "Vi pratade om **budgeten** och [en länk](http://a.se). " * 9
+    )
+    text = (part + "\n\n- en punkt\n- en till\n\n") * 800  # over 400 000 characters
+    assert "<pre>" not in render(text) and render(text).count("<h2>") == 800
+
+
+def test_every_line_is_in_the_word_file():
+    writer_ = docx_export._Writer("en")
+    writer_.lines([(None, f"rad {n}") for n in range(docx_export._MAX_PARAGRAPHS + 5)])
+    text = "\n".join(p.text for p in writer_.document.paragraphs[-2:])
+    assert f"rad {docx_export._MAX_PARAGRAPHS + 4}" in text

@@ -28,6 +28,7 @@ from mic2md.writer import (
     split_front_matter,
     user_tags,
 )
+from mic2md.yaml_values import read_values
 
 DEFAULT_LANGUAGE = "en"
 _MAX_SOURCE = 100
@@ -50,6 +51,11 @@ def one_line(text: str) -> str:
     return "".join(
         c for c in " ".join(text.split()) if unicodedata.category(c) != "Cc" and c not in _DIRECTION
     )
+
+
+def _is_blank(text: str) -> bool:
+    """Whether nothing in it shows, e.g. only zero-width spaces."""
+    return all(unicodedata.category(c) in ("Cf", "Zs") for c in text)
 
 
 def _file_name(source_name: str) -> str:
@@ -75,13 +81,25 @@ def import_text(output_dir: Path, request: ImportRequest) -> Path:
     """
     text = request.text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     meta, body = split_front_matter(text)
+    meta = read_values(meta)
     if not body.strip("\ufeff \t\n"):
         raise ApiError(422, "invalid", "text: There is no text.")
-    if not request.started.strip():
-        when = _when(meta.get("date", "")) or datetime.now().astimezone()
-    elif (when := _when(request.started)) is None:
-        raise ApiError(422, "invalid", "started: Use ISO 8601, e.g. 2026-09-23T20:15.")
-    language = request.language or meta.get("language", "")
+    if request.started.strip():
+        if (when := _when(request.started)) is None:
+            raise ApiError(422, "invalid", "started: Use ISO 8601, e.g. 2026-09-23T20:15.")
+    elif not meta.get("date"):
+        when = datetime.now().astimezone()
+    elif (when := _when(meta["date"])) is None:  # saying "now" instead would be a lie
+        raise ApiError(
+            422,
+            "invalid_date",
+            "The date in the text's front matter can't be read. Give the date in `started`, or "
+            "write it as ISO 8601, e.g. 2026-09-23T20:15.",
+        )
+    title = one_line(request.title)
+    if title and _is_blank(title):
+        raise ApiError(422, "invalid", "title: There is nothing to see in it.")
+    language = request.language.strip().lower() or meta.get("language", "")
     if language not in LANGUAGE_NAMES:
         if request.language:
             raise ApiError(422, "invalid", f"language: Use {' or '.join(LANGUAGE_NAMES)}.")
@@ -98,7 +116,7 @@ def import_text(output_dir: Path, request: ImportRequest) -> Path:
         "date": when.isoformat(timespec="seconds"),
         "language": language,
         "type": (request.type or session_type(meta)).value,
-        "meeting": one_line(request.title) or meta.get("meeting", ""),
+        "meeting": title or meta.get("meeting", ""),
         "participants": ", ".join(people) or meta.get("participants", ""),
         "source": f"imported ({source})" if source else "imported",
     }

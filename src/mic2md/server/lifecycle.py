@@ -16,12 +16,25 @@ log = logging.getLogger("mic2md.server")
 
 class Lifecycle:
     """On the first Ctrl+C: ``stopping`` becomes true, the hooks run (streams are still open, so
-    clients can follow along), then the streams end. A second Ctrl+C doesn't wait for the hooks."""
+    clients can follow along), then the streams end. A second Ctrl+C doesn't wait for the hooks.
+    """
 
     def __init__(self) -> None:
         self.stopping = False
         self._hooks: list[Callable[[], Awaitable[None]]] = []
+        self._start_hooks: list[Callable[[], None]] = []
         self._streams_end = asyncio.Event()
+
+    def on_start(self, hook: Callable[[], None]) -> None:
+        """Run ``hook`` when the server starts, e.g. to start a thread. It must be quick."""
+        self._start_hooks.append(hook)
+
+    def start(self) -> None:
+        for hook in self._start_hooks:
+            try:
+                hook()
+            except Exception:  # the server works without it
+                log.exception("Starting: a step failed")
 
     def on_stop(self, hook: Callable[[], Awaitable[None]]) -> None:
         """Run ``hook`` when the server stops, e.g. to save a recording. It runs in the event loop,
@@ -81,6 +94,11 @@ class Server(uvicorn.Server):
         # uvicorn raises every signal again at the end; a second KeyboardInterrupt would come in
         # the middle of handling the first and print a traceback.
         del self._captured_signals[1:]
+
+    async def startup(self, sockets=None) -> None:
+        await super().startup(sockets)
+        if self.started:
+            self.lifecycle.start()
 
     async def shutdown(self, sockets=None) -> None:
         await self.lifecycle.stop(impatient=lambda: self.force_exit)

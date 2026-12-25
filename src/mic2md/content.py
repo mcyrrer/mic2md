@@ -12,9 +12,10 @@ def decode(data: bytes) -> str:
     return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
-def original_text(output_dir: Path, path: Path, text: str) -> str | None:
+def original_text(output_dir: Path, path: Path, text: str, limit: int = -1) -> str | None:
     """What was said, chosen as in ``writer.polish_source``: the session's own text if it was
-    never polished, else the kept ``.raw.md`` or the raw section of an old file."""
+    never polished, else the kept ``.raw.md`` (at most ``limit`` bytes) or the raw section of an old
+    file."""
     own, is_original = own_transcript(text)
     if own and not split_front_matter(text)[0].get("llm_model"):
         return own
@@ -22,12 +23,11 @@ def original_text(output_dir: Path, path: Path, text: str) -> str | None:
     root = (output_dir / TRANSCRIPTS_DIR).resolve()
     try:
         # is_file: opening a pipe would wait forever.
-        if (
-            raw.is_file()
-            and raw.resolve().is_relative_to(root)
-            and (kept := decode(raw.read_bytes()).strip())
-        ):
-            return kept
+        if raw.is_file() and raw.resolve().is_relative_to(root):
+            with raw.open("rb") as fh:
+                kept = decode(fh.read(limit)).strip()
+            if kept:
+                return kept
     except OSError:
         pass
     return own if is_original else None

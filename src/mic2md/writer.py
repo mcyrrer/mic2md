@@ -581,8 +581,15 @@ def import_document(output_dir: Path, started: datetime, meta: dict[str, str], b
     free second is taken so the file name keeps the session pattern (and shows up in the index).
     """
     path = free_session_path(output_dir, started, _file_title(meta), session_type(meta))
+    new_folder = not path.parent.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write(path, render_front_matter(meta) + "\n" + body.strip() + "\n")
+    try:
+        atomic_write(path, render_front_matter(meta) + "\n" + body.strip() + "\n")
+    except BaseException:
+        if new_folder:
+            with contextlib.suppress(OSError):  # e.g. not empty after all
+                path.parent.rmdir()
+        raise
     return path
 
 

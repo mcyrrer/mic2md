@@ -48,7 +48,9 @@ _LABELS = {
         "thoughts": "Tankar",
     },
 }
-_FIRST_HEADING = re.compile(r"\A\s*# +(.+?)[ \t#]*(?:\n|\Z)")
+_FIRST_HEADING = re.compile(r"\A\s*# +([^\n]+)(?:\n|\Z)")
+# A line of what was said, right below another one: Markdown would join them.
+_NEXT_LINE = re.compile(r"(?<!\n)\n(?=\[[0-9]{1,3}:[0-9]{2}:[0-9]{2}\] )")
 _MARKER = re.compile(r"^[ \t]*<!-- /?(?:mic2md|voice2text):[a-z]+ -->[ \t]*\n?", re.M)
 
 _CSS = """
@@ -66,7 +68,8 @@ dt { font-weight: 600; }
 dt::after { content: ":"; }
 dd { margin: 0; }
 table { border-collapse: collapse; width: 100%; margin: .8em 0; }
-th, td { border: 1px solid #999; padding: .3em .5em; text-align: left; vertical-align: top; }
+th, td { border: 1px solid #999; padding: .3em .5em; text-align: left; vertical-align: top;
+  overflow-wrap: break-word; } /* "anywhere" lets a wide column squeeze the others to a letter */
 tr { break-inside: avoid; }
 thead { display: table-header-group; }
 .ta-center { text-align: center; }
@@ -112,7 +115,10 @@ class Document:
 
 def _plain(text: str) -> str:
     """A heading's Markdown as plain text."""
-    tokens = markdown.parse(text)
+    try:
+        tokens = markdown.parse(text)
+    except markdown.TooComplex:
+        return text
     return "".join(
         c.content or " " * (c.type in ("softbreak", "hardbreak"))
         for t in tokens
@@ -130,10 +136,10 @@ def build(session: Session, *, notes: bool = False, original: bool = False) -> D
     label = _LABELS[language]
     body = _MARKER.sub("", session.body_markdown).strip()
     if not session.polished:
-        body = split_uncertain(body)[0]
+        body = _NEXT_LINE.sub("\n\n", split_uncertain(body)[0])
     own_title = ""
     if m := _FIRST_HEADING.match(body):
-        own_title, body = _plain(m[1]), body[m.end() :].strip()
+        own_title, body = _plain(m[1].rstrip(" \t#") or m[1][0]), body[m.end() :].strip()
     title = one_line(session.title) or own_title or label[session.type.value]
     sections = []
     if session.summary:
@@ -158,8 +164,15 @@ def clock(seconds: int) -> str:
     return format_duration(timedelta(seconds=seconds))
 
 
+# Signs that mean something in Markdown: anywhere, first in a word, as "&lt;", or first in a line.
+_SIGNS = re.compile(
+    r"[\\`*_\[\]<>~]|(?<!\S)#|&(?=#?[0-9A-Za-z]{1,32};)|(?<![^\n])[-+=|]"
+    r"|(?<![^\n])[0-9]{1,9}(?=[.)](?:\s|\Z))"
+)
+
+
 def _escape_markdown(text: str) -> str:
-    return re.sub(r"([\\`*_\[\]<>])", r"\\\1", text)
+    return _SIGNS.sub(lambda m: m[0] + "\\" if m[0].isdigit() else "\\" + m[0], text)
 
 
 def to_markdown(doc: Document) -> str:
@@ -173,7 +186,7 @@ def to_markdown(doc: Document) -> str:
         if section.lines:
             parts.append(
                 "\n".join(
-                    "- " + (f"**{clock(at)}** " if at is not None else "") + text
+                    "- " + (f"**{clock(at)}** " if at is not None else "") + _escape_markdown(text)
                     for at, text in section.lines
                 )
             )
@@ -190,7 +203,7 @@ def to_html(doc: Document) -> str:
     facts = "".join(f"<div><dt>{escape(n)}</dt><dd>{escape(v)}</dd></div>\n" for n, v in doc.facts)
     sections = "".join(
         f"<section>\n<h1>{escape(s.heading)}</h1>\n"
-        + (markdown.render(s.markdown) if s.markdown else "")
+        + (markdown.render(s.markdown, doc.language) if s.markdown else "")
         + (f'<ul class="lines">\n{"".join(line(*i) for i in s.lines)}</ul>\n' if s.lines else "")
         + "</section>\n"
         for s in doc.sections
@@ -214,7 +227,7 @@ def file_name(doc: Document, started: str, suffix: str) -> str:
 def content_disposition(kind: Literal["inline", "attachment"], name: str) -> str:
     """The name for old programs in ASCII, and as it is (RFC 5987)."""
     ascii_name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
-    ascii_name = re.sub(r'["\\%]', "_", ascii_name)
+    ascii_name = re.sub(r'["\\%/:]', "_", ascii_name)  # "／" becomes "/" above
     return f"{kind}; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name, safe='')}"
 
 

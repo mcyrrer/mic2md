@@ -50,6 +50,7 @@ from mic2md.writer import (
     write_final,
 )
 from mic2md.writer import keep_raw as save_original
+from mic2md.yaml_values import read_values
 
 # The UI goes to stderr so stdout can be piped (e.g. `mic2md | pbcopy`).
 console = Console(stderr=True)
@@ -1345,7 +1346,15 @@ def _import_text(
     """Save a text from elsewhere as a session. Front matter it already has is kept and gives the
     defaults; the options (``--type``, ``--lang``, ``--sensitive``, ``--tags``) come first."""
     meta, body = split_front_matter(text)
-    default_when = _parse_when(meta.get("date", "")) or default_when
+    meta = read_values(meta)
+    if date := meta.get("date"):
+        if from_text := _parse_when(date):
+            default_when = from_text
+        else:
+            console.print(
+                "[yellow]⚠ Can't read the date in the front matter;[/] "
+                f"using {default_when:%Y-%m-%d %H:%M}."
+            )
     default_lang = lang.value if lang else meta.get("language", "en")
     if default_lang not in Lang.__members__:
         default_lang = "en"

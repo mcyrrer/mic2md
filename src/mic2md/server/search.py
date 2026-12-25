@@ -8,8 +8,9 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query
 
-from mic2md.search import SearchIndex
-from mic2md.server.schemas import SearchHit, SearchItem, SearchResult
+from mic2md.search import Busy, SearchIndex
+from mic2md.server.errors import ApiError
+from mic2md.server.schemas import ErrorBody, Indexing, SearchHit, SearchItem, SearchResult
 from mic2md.server.sessions import SessionStore
 from mic2md.writer import SessionType, normalize_tag
 
@@ -23,7 +24,7 @@ def _fold(text: str) -> str:
 def create_router(store: SessionStore, index: SearchIndex) -> APIRouter:
     router = APIRouter(prefix="/api")
 
-    @router.get("/search")
+    @router.get("/search", responses={503: {"model": ErrorBody}})
     def search(
         q: Annotated[str, Query(max_length=MAX_QUERY)] = "",
         type: SessionType | Literal[""] = "",
@@ -37,7 +38,15 @@ def create_router(store: SessionStore, index: SearchIndex) -> APIRouter:
         """Sessions with every word of ``q``, most relevant first, and the best places in each.
 
         A sensitive session is found by its text, but not by tag or person, and has no ``hits``:
-        its text is only shown in the session itself."""
+        its text is only shown in the session itself. While `indexing` is set, the index is being
+        built and sessions are missing."""
+        try:
+            with index.slot():
+                return answer(q, type, tag, person, from_, to, limit, offset)
+        except Busy:
+            raise ApiError(503, "busy", "The search is busy. Try again in a moment.") from None
+
+    def answer(q, type, tag, person, from_, to, limit, offset) -> SearchResult:
         wanted, who = normalize_tag(tag), _fold(person)
         sessions = {
             path: item
@@ -48,12 +57,13 @@ def create_router(store: SessionStore, index: SearchIndex) -> APIRouter:
             and (not from_ or item.started[:10] >= from_.isoformat())
             and (not to or item.started[:10] <= to.isoformat())
         }
-        total, found = index.search(q, list(sessions), limit, offset)
+        found = index.search(q, list(sessions), limit, offset)
         items = []
-        for f in found:
+        for f in found.items:
             item = sessions[f.path]
             hits = [] if item.sensitive else [SearchHit(**vars(h)) for h in f.hits]
             items.append(SearchItem(session=item, hits=hits))
-        return SearchResult(total=total, items=items)
+        left = found.indexing and Indexing(**vars(found.indexing))
+        return SearchResult(total=found.total, items=items, indexing=left)
 
     return router

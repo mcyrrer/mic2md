@@ -137,6 +137,8 @@ class SessionStore:
             try:
                 with os.scandir(folders.pop()) as entries:
                     for entry in entries:
+                        if not index.is_text(entry.name):
+                            continue
                         if entry.is_dir(follow_symlinks=False):
                             folders.append(entry.path)
                         elif (
@@ -223,6 +225,7 @@ class SessionStore:
         if described is None:
             raise ApiError(404, "not_found", "There is no such session.")
         meta, _ = split_front_matter(text)
+        language = meta.get("language", "")
         summary = extract_summary(text) or None
         body = readable_body(text)
         original = original_text(self.output_dir, path, text)
@@ -231,8 +234,8 @@ class SessionStore:
             user_tags=normalize_tags(user_tags(meta)),
             revision=hashlib.sha256(data).hexdigest(),
             summary=summary,
-            summary_html=markdown.render(summary) if summary else None,
-            body_html=markdown.render(body),
+            summary_html=markdown.render(summary, language) if summary else None,
+            body_html=markdown.render(body, language),
             body_markdown=body,
             original=None
             if original is None

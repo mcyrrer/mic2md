@@ -1,6 +1,9 @@
+import asyncio
+import contextlib
 import json
 import os
 import random
+import re
 import sqlite3
 import stat
 import threading
@@ -41,6 +44,18 @@ def cache(tmp_path, monkeypatch):
     folder = tmp_path / "cache"
     monkeypatch.setenv("MIC2MD_CACHE_DIR", str(folder))
     return folder
+
+
+@pytest.fixture(autouse=True)
+def stop_threads(monkeypatch):
+    """Also those that a search starts."""
+    made, real = [], SearchIndex.__init__
+    monkeypatch.setattr(
+        SearchIndex, "__init__", lambda self, *a: (made.append(self), real(self, *a))[1]
+    )
+    yield
+    for ix in made:
+        ix.stop()
 
 
 @pytest.fixture
@@ -121,7 +136,11 @@ def test_all_words_and_the_beginning_of_the_last(out, client):
     _session(out, datetime(2026, 9, 1), "A", raw="budget för release", participants="Erik")
     assert _titles(client, "release budget") == ["A"]
     assert _titles(client, "budget rel") == ["A"]
-    assert _titles(client, "bud release") == []
+    assert _titles(client, "bud release") == ["A"]  # Swedish puts endings on every word
+    assert _titles(client, "bu release") == []  # too short for that, unless it is the last
+    assert (
+        _titles(client, "udget") == _titles(client, "udget release") == []
+    )  # nor an end of a word
     assert _titles(client, "erik budget") == ["A"]  # in different fields
     assert _titles(client, "budget saknas") == []
     assert _titles(client, "r") == []  # one letter is a word, not a beginning
@@ -294,7 +313,7 @@ def test_sensitive_session_is_found_but_shows_nothing(out, client):
         assert "Uppsägning" not in json.dumps(found, ensure_ascii=False)
     assert _titles(client, "budget", tag="hr") == _titles(client, "budget", person="erik") == []
     # The mark is also in the index, so a list read just before it was set shows no text.
-    _, (found,) = SearchIndex(out).search("budget", [str(path)])
+    (found,) = SearchIndex(out).search("budget", [str(path)]).items
     assert found.hits == []
 
 
@@ -412,10 +431,12 @@ def test_deleted_text_leaves_the_database_file(out, monkeypatch, secure_delete):
     assert b"zqhemlighet" in _db(out).read_bytes() and b"Zqtitel" in _db(out).read_bytes()
     path.unlink()
     ix.refresh()
+    if not secure_delete:
+        ix.update()  # what the thread does soon after
     left = b"".join(p.read_bytes() for p in _db(out).parent.iterdir())
     for part in (b"zqhem", b"Zqtitel", b"zqtitel", path.name.encode()):
         assert part not in left
-    assert ix.search("annat", [str(p) for p in out.rglob("*.md")])[0] == 1
+    assert ix.search("annat", [str(p) for p in out.rglob("*.md")]).total == 1
 
 
 def _break(db, how):
@@ -450,34 +471,32 @@ def test_broken_database_is_rebuilt(out, client, how):
         assert c.execute("PRAGMA user_version").fetchone()[0] == search.SCHEMA
 
 
-def test_locked_database_falls_back_to_memory(out, client, monkeypatch, caplog):
+def test_a_locked_database_is_busy_and_never_built_again(out, client, monkeypatch, caplog):
     _session(out, datetime(2026, 9, 1), "A", raw="budget")
     _find(client, "budget")
     _session(out, datetime(2026, 9, 2), "B", raw="budget")
     other = sqlite3.connect(_db(out), isolation_level=None)
     other.execute("BEGIN EXCLUSIVE")
-    assert _titles(client, "budget") == ["B", "A"]
-    assert "using memory" in caplog.text
-    _session(out, datetime(2026, 9, 3), "C", raw="budget")
-    started = time.monotonic()
-    assert _titles(client, "budget") == ["C", "B", "A"]  # memory follows the files too
-    assert time.monotonic() - started < 0.9  # and doesn't wait for the lock again
+    r = client.get("/api/search?q=budget")
+    assert r.status_code == 503 and r.json()["error"]["code"] == "busy"
     other.execute("ROLLBACK")
-    later = time.monotonic() + 100
-    monkeypatch.setattr(search.time, "monotonic", lambda: later)
-    assert _titles(client, "budget") == ["C", "B", "A"]
-    assert other.execute("SELECT count(*) FROM files").fetchone()[0] == 3
+    assert _titles(client, "budget") == ["B", "A"]
+    assert "using memory" not in caplog.text
 
 
-def test_another_process_that_keeps_the_index(out, client, monkeypatch):
+def test_another_process_that_keeps_the_index(out, client, monkeypatch, caplog):
     monkeypatch.setattr(search, "_LOCK_WAIT_S", 0.05)
     _session(out, datetime(2026, 9, 1), "A", raw="budget")
-    search._private_folder(out)
+    assert _titles(client, "budget") == ["A"]
     with search._locked(_db(out)):
-        assert _titles(client, "budget") == ["A"]
-        _db(out).write_bytes(b"")
-        with pytest.raises(OSError):
+        assert _titles(client, "budget") == ["A"]  # what is saved can still be read
+        _session(out, datetime(2026, 9, 2), "B", raw="budget")
+        found = _find(client, "budget")
+        assert found["indexing"] == {"done": 1, "total": 2} and found["total"] == 1
+        with pytest.raises(OSError, match="Stop `mic2md web`"):
             search.clear(out)
+    assert "using memory" not in caplog.text
+    assert _titles(client, "budget") == ["B", "A"]
 
 
 @pytest.mark.parametrize("how", ["file", "link", "read-only"])
@@ -490,13 +509,13 @@ def test_unusable_cache_folder(out, client, cache, tmp_path, monkeypatch, how):
         (tmp_path / "elsewhere").mkdir()
         (cache / "search").symlink_to(tmp_path / "elsewhere")
     else:
-        real = search._open
+        real = search._connect
 
-        def read_only(db):
-            real(db).close()
-            return sqlite3.connect(f"file:{db}?mode=ro", uri=True, isolation_level=None)
+        def read_only(db, mode):
+            real(db, mode).close()
+            return real(db, "ro")
 
-        monkeypatch.setattr(search, "_open", read_only)
+        monkeypatch.setattr(search, "_connect", read_only)
     assert _titles(client, "budget") == ["A"]
     assert not list((tmp_path / "elsewhere").glob("*"))
 
@@ -512,7 +531,7 @@ def test_threads_and_two_servers(out):
             for i in range(10):
                 if n == 0:
                     _session(out, datetime(2026, 9, 1), "A", raw=f"budget {i}")
-                assert servers[n % 2].search("budget", paths)[0] >= 18
+                assert servers[n % 2].search("budget", paths).total >= 18
         except BaseException as e:
             failed.append(e)
 
@@ -527,8 +546,8 @@ def test_threads_and_two_servers(out):
 def test_folders_have_their_own_index(out, tmp_path):
     other = tmp_path / "other"
     a, b = _session(out, datetime(2026, 9, 1), raw="ett"), _session(other, datetime(2026, 9, 1))
-    assert SearchIndex(out).search("ett", [str(a)])[0] == 1
-    assert SearchIndex(other).search("ett", [str(b)])[0] == 0
+    assert SearchIndex(out).search("ett", [str(a)]).total == 1
+    assert SearchIndex(other).search("ett", [str(b)]).total == 0
     assert _db(out) != _db(other)
 
 
@@ -562,7 +581,7 @@ def test_many_sessions_are_fast(out):
     ix, paths = SearchIndex(out), list(SessionStore(out).by_path())
     ix.search("budget", paths)
     started = time.perf_counter()
-    assert ix.search("saknas", paths)[0] == 0
+    assert ix.search("saknas", paths).total == 0
     assert time.perf_counter() - started < 0.5  # generous, for a slow test machine
 
 
@@ -572,3 +591,383 @@ def test_fields_match_the_api():
     from mic2md.server.schemas import SearchHit
 
     assert get_args(SearchHit.model_fields["field"].annotation) == tuple(FIELDS)
+
+
+# --- building it in the background ---
+
+
+def _many(out, count, raw="budget"):
+    first = datetime(2026, 1, 1)
+    return [_session(out, first + timedelta(hours=n), raw=raw) for n in range(count)]
+
+
+def _wait(condition, seconds=20):
+    until = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < until
+        time.sleep(0.01)
+
+
+def _count(out):
+    if not _db(out).exists():
+        return 0
+    with contextlib.closing(sqlite3.connect(_db(out))) as c:
+        return c.execute("SELECT count(*) FROM files").fetchone()[0]
+
+
+@pytest.fixture
+def gate(monkeypatch):
+    """Lets the thread, and only it, read as many files as the test releases."""
+    allowed, real = threading.Semaphore(0), SearchIndex._read_file
+
+    def read(self, name, file):
+        while threading.current_thread().name == "search index":
+            if allowed.acquire(timeout=0.02) or self._stop.is_set():
+                break
+        return real(self, name, file)
+
+    monkeypatch.setattr(SearchIndex, "_read_file", read)
+    return allowed
+
+
+def test_a_search_does_not_wait_for_the_build(out, client, gate, monkeypatch):
+    monkeypatch.setattr(search, "_BATCH", 10)
+    _many(out, 60)
+    started = time.monotonic()
+    found = _find(client, "budget")
+    assert time.monotonic() - started < 2
+    assert found == {"total": 0, "items": [], "indexing": {"done": 0, "total": 60}}
+    gate.release(10)
+    _wait(lambda: _count(out) == 10)
+    found = _find(client, "budget", limit=100)
+    assert found["indexing"] == {"done": 10, "total": 60} and found["total"] == 10
+    days = [i["session"]["started"] for i in found["items"]]
+    assert min(days) == (datetime(2026, 1, 1) + timedelta(hours=50)).astimezone().isoformat()
+    gate.release(1000)
+    _wait(lambda: _find(client, "budget")["indexing"] is None)
+    assert _find(client, "budget")["total"] == 60
+
+
+def test_the_build_goes_on_where_it_stopped(out, gate, monkeypatch):
+    monkeypatch.setattr(search, "_BATCH", 10)
+    _many(out, 40)
+    first = SearchIndex(out)
+    first.start()
+    gate.release(20)
+    _wait(lambda: _count(out) == 20)
+    started = time.monotonic()
+    first.stop()
+    assert not first._thread.is_alive() and time.monotonic() - started < 2
+    first.start()  # it is stopped for good
+    assert not first._thread.is_alive()
+    done, read, real = _count(out), [], search._read
+    assert 20 <= done < 40
+    monkeypatch.setattr(search, "_read", lambda *a: (read.append(a), real(*a))[1])
+    SearchIndex(out).update()
+    assert len(read) == 40 - done and _count(out) == 40
+
+
+def test_a_deleted_session_is_forgotten_during_the_build(out, gate, monkeypatch):
+    monkeypatch.setattr(search, "_BATCH", 10)
+    paths = _many(out, 60, raw="zqhemligt")
+    ix = SearchIndex(out)
+    ix.start()
+    gate.release(10)
+    _wait(lambda: _count(out) == 10)
+    paths[-1].unlink()
+    ix.refresh()
+    assert _count(out) == 9
+
+
+def test_reindex_during_the_build(out, gate, monkeypatch):
+    monkeypatch.setattr(search, "_BATCH", 10)
+    _many(out, 40)
+    ix = SearchIndex(out)
+    ix.start()
+    gate.release(15)
+    _wait(lambda: _count(out) == 10)
+    assert search.clear(out)
+    gate.release(1000)
+    _wait(lambda: _count(out) == 40)
+
+
+@pytest.mark.parametrize("size", [10, search._BIG + 1])
+def test_one_bad_file_does_not_stop_the_build(out, monkeypatch, size):
+    """Neither one that raises, nor one that ends the program every time it is read."""
+    _many(out, 30)
+    bad = _session(out, datetime(2026, 5, 1), raw="x" * size)
+    real = search._document
+
+    class Killed(BaseException):
+        pass
+
+    def document(output_dir, path, text):
+        if path == bad:
+            raise Killed if size > 10 else ValueError
+        return real(output_dir, path, text)
+
+    monkeypatch.setattr(search, "_document", document)
+    runs = 0
+    while _count(out) < 31:
+        runs += 1
+        assert runs < 6
+        with contextlib.suppress(Killed):
+            SearchIndex(out).update()
+        assert _count(out) >= 30
+    monkeypatch.setattr(search, "_document", lambda *a: pytest.fail("read again"))
+    SearchIndex(out).update()
+
+
+def test_an_unreadable_file_is_not_read_at_every_search(out, client, monkeypatch):
+    bad = _session(out, datetime(2026, 9, 1), "A", raw="budget")
+    _session(out, datetime(2026, 9, 2), "B", raw="budget")
+    assert _titles(client, "budget") == ["B", "A"]
+    tries, real = [], search._read
+
+    def refuse(output_dir, path):
+        if path == bad:
+            tries.append(path)
+            raise PermissionError
+        return real(output_dir, path)
+
+    with monkeypatch.context() as m:
+        m.setattr(search, "_read", refuse)
+        bad.touch()
+        for _ in range(3):
+            assert _titles(client, "budget") == ["B"]
+        assert len(tries) == 1
+        later = time.monotonic() + search._RETRY_FILE_S
+        m.setattr(search.time, "monotonic", lambda: later)
+        assert _titles(client, "budget") == ["B"] and len(tries) == 2
+    client.app.state.search._unreadable.clear()
+    assert _titles(client, "budget") == ["B", "A"]
+
+
+def test_too_many_searches_are_refused_at_once(out, client):
+    _session(out, datetime(2026, 9, 1), "A", raw="budget")
+    ix = client.app.state.search
+    with contextlib.ExitStack() as stack:
+        for _ in range(search.MAX_SEARCHES):
+            stack.enter_context(ix.slot())
+        started = time.monotonic()
+        r = client.get("/api/search?q=budget")
+        assert r.status_code == 503 and r.json()["error"]["code"] == "busy"
+        assert time.monotonic() - started < 0.5
+    assert _titles(client, "budget") == ["A"]
+
+
+def test_the_server_starts_and_stops_the_build(out, tmp_path):
+    _many(out, 3)
+    deps = server.Deps(auth=Auth(KEY), static_dir=tmp_path, check_llm=lambda *a, **k: None)
+    app = server.create_app(out, port=8765, deps=deps)
+    app.state.lifecycle.start()
+    _wait(lambda: _count(out) == 3)
+    asyncio.run(app.state.lifecycle.stop())
+    assert not app.state.search._thread.is_alive()
+
+
+# --- forgetting ---
+
+
+@pytest.mark.parametrize("how", ["deleted", "sensitive"])
+def test_nothing_is_left_of_a_deleted_session(out, how):
+    """FTS5's secure-delete leaves a few whole words; with these numbers one (SQLite 3.55)."""
+    folder = out / "transcripts" / "meeting" / "2026-01"
+    folder.mkdir(parents=True)
+    rnd, files = random.Random(2), []
+    for n in range(40):
+        path = folder / f"2026-01-01T10-00-{n:02d}.md"
+        numbers = [f"070{rnd.randint(1200000, 1230000)}" for _ in range(400)]
+        path.write_text("---\nllm_model: x\n---\n" + "\n".join(numbers))
+        files.append((path, numbers))
+    ix = SearchIndex(out)
+    ix.update()
+    for path, _ in files[:30]:
+        if how == "deleted":
+            path.unlink()
+        else:
+            path.write_text("---\nsensitive: true\n---\nnew")
+        ix.refresh()
+    before = _db(out).stat().st_ino
+    ix.update()
+    live = {w for _, numbers in files[30:] for w in numbers}
+    left = set(
+        re.findall(rb"070\d{7}", b"".join(p.read_bytes() for p in _db(out).parent.iterdir()))
+    )
+    assert {w.decode() for w in left} <= live
+    assert ix.search(files[30][1][0], [str(files[30][0])]).total == 1
+    assert _count(out) == (10 if how == "deleted" else 40)
+    after = _db(out).stat().st_ino
+    ix.update()  # nothing more to do
+    assert before != after == _db(out).stat().st_ino
+
+
+def _is_left(out, word):
+    return any(word in p.read_bytes() for p in _db(out).parent.iterdir())
+
+
+def test_a_session_deleted_while_the_index_is_in_use(out, monkeypatch):
+    monkeypatch.setattr(search, "_LOCK_WAIT_S", 0.05)
+    monkeypatch.setattr(search, "_RETRY_S", 0.1)
+    monkeypatch.setattr(search, "_PURGE_DELAY_S", 0.05)
+    _session(out, datetime(2026, 9, 1), raw="budget")
+    path = _session(out, datetime(2026, 9, 2), raw="zqhemligt")
+    ix = SearchIndex(out)
+    ix.update()
+    with search._locked(_db(out)):
+        path.unlink()
+        ix.refresh()  # doesn't raise
+        assert _is_left(out, b"zqhemligt")
+    _wait(lambda: not _is_left(out, b"zqhemligt"))
+
+
+def test_a_deletion_during_the_purge_is_not_undone(out, monkeypatch):
+    paths = _many(out, 120, raw="budget")
+    ix = SearchIndex(out)
+    ix.update()
+    paths[0].unlink()
+    ix.refresh()
+    real, once = search._insert_rows, []
+
+    def insert(db, rows):
+        real(db, rows)
+        if not once:
+            once.append(1)
+            paths[-1].unlink()  # copied already, or not yet
+            paths[1].unlink()
+            _session(out, datetime(2026, 9, 1), raw="budget")
+            ix.refresh()
+
+    monkeypatch.setattr(search, "_insert_rows", insert)
+    ix.update()
+    ix.update()
+    assert _count(out) == 118
+    assert ix.search("budget", [str(p) for p in out.rglob("*.md")]).total == 118
+
+
+def test_clear_removes_every_file(out):
+    _session(out, datetime(2026, 9, 1), raw="budget")
+    SearchIndex(out).update()
+    db = _db(out)
+    for left in ("-journal", ".new", ".new-journal"):
+        db.with_name(db.name + left).write_text("budget")
+        db.unlink(missing_ok=True)
+        assert search.clear(out)
+        assert [p.suffix for p in db.parent.iterdir()] == [".lock"]
+    assert not search.clear(out)
+
+
+# --- hostile text, near the 2 MB that an import may be ---
+
+_MB2 = 2_000_000
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "-" * _MB2 + "x",
+        "# " + "#" * _MB2 + "x",
+        "# " + "# " * (_MB2 // 2) + "x",
+        "# a (00:00:0" * (_MB2 // 12),
+        ("# " + "(00:00:01)" * 20 + " ") * (_MB2 // 200),
+        "|" * _MB2,
+        "[a" * (_MB2 // 2),
+        "[a](" * (_MB2 // 4),
+        "`*" * (_MB2 // 2),
+        "a " * (_MB2 // 2),
+        "a\n\n" * (_MB2 // 3),
+        "budget " * (_MB2 // 7),
+        "xbudget " * (_MB2 // 8),
+        "a-" * (_MB2 // 2),
+        "budget",
+    ],
+    ids=lambda t: repr(t[:12]),
+)
+def test_hostile_text_is_indexed_and_searched_in_linear_time(out, text):
+    path = _session(out, datetime(2026, 9, 1), polished="x")
+    path.write_text("---\nllm_model: m\n---\n" + text)
+    ix = SearchIndex(out)
+    started = time.monotonic()
+    ix.update()
+    for q in ("a", "budget", "a budget x", "a a-a-a-a-b a-", "x-budget a"):
+        ix.search(q, [str(path)])
+    assert time.monotonic() - started < 15
+
+
+def test_matches_looked_at_are_limited(out, client):
+    _session(out, datetime(2026, 9, 1), raw="budget\n\n" * 2000 + "release")
+    terms = search._terms("budget")
+    looks = search._Looks()
+    text = "budget\n" * 2000
+    assert len(search._spans(text, terms, looks)) == search._MAX_SPANS
+    assert search._MAX_LOOKS - looks.left == search._MAX_SPANS
+    looks.left = 3
+    assert len(search._spans(text, terms, looks)) == 3 and looks.left == 0
+    # A common word doesn't hide the others.
+    assert "release" in {h["match"] for h in _hits(client, "budget release")}
+
+
+def test_spans_are_what_fts_finds():
+    """The own search for the places agrees with FTS5 about what a match is."""
+    db = sqlite3.connect(":memory:", isolation_level=None)
+    search._prepare(db)
+    words = ["budget", "Budgeten", "xbudget", "Å", "åtgärd", "q4", "q4-budget", "foo_bar", "10:30"]
+    rnd = random.Random(5)
+    for n in range(300):
+        text = "".join(
+            rnd.choice(words) + rnd.choice([" ", "\n", "-", "_", ", "]) for _ in range(6)
+        )
+        query = " ".join(rnd.sample([*words, "bud", "åt", "BUDGET"], rnd.choice([1, 1, 2])))
+        terms = search._terms(query)
+        search._store(db, [(str(n), "", search._Doc((text, "", "", "", "", ""), ([],) * 6, False))])
+        match = " ".join(t.quoted for t in terms)
+        found = db.execute(
+            "SELECT count(*) FROM docs JOIN files ON files.id = docs.rowid "
+            "WHERE docs MATCH ? AND path = ?",
+            (match, str(n)),
+        ).fetchone()[0]
+        spans = search._spans(search._clean(text), terms, search._Looks())
+        assert bool(found) == ({t.key for t in terms} == {s[2] for s in spans}), (text, query)
+
+
+# --- odd names and small rules ---
+
+
+def test_names_that_are_not_utf8_are_skipped(out, client):
+    path = _session(out, datetime(2026, 9, 1), "A", raw="budget")
+    odd = os.fsencode(path.parent.parent) + b"/caf\xe9"
+    try:
+        os.mkdir(odd)
+    except OSError:
+        pytest.skip("this file system only has UTF-8 names")
+    with open(odd + b"/2026-09-02T10-00-00.md", "w") as fh:
+        fh.write("budget")
+    assert _titles(client, "budget") == ["A"]
+    assert client.get("/api/sessions").json()["total"] == 1
+    assert client.get("/api/sessions/2026-09-02T10-00-00").status_code == 404
+    assert client.post("/api/import", json={"text": "budget"}).status_code == 201
+    assert "caf" not in (out / "index.md").read_text()
+
+
+def test_about_equal_relevance_is_ordered_by_date(out, client):
+    # Slightly different lengths give slightly different ranks.
+    for day in range(1, 8):
+        _session(out, datetime(2026, 9, day), raw="budget " + "ord " * (300 - day))
+    days = [i["session"]["started"][:10] for i in _find(client, "budget")["items"]]
+    assert days == sorted(days, reverse=True)
+
+
+def test_person_filter_ignores_case_and_the_form_of_letters(out, client):
+    _session(out, datetime(2026, 9, 1), "A", raw="budget", participants="A\u030asa Strauß")
+    for who in ("Åsa", "åsa", "a\u030asa", "STRAUSS"):
+        assert _titles(client, "budget", person=who) == ["A"], who
+
+
+def test_a_failed_change_is_undone(out):
+    db = sqlite3.connect(":memory:", isolation_level=None)
+    search._prepare(db)
+    with pytest.raises(ZeroDivisionError), search._transaction(db):
+        search._store(db, [("a", "1", search._Doc())])
+        raise ZeroDivisionError
+    assert not db.in_transaction
+    assert db.execute("SELECT count(*) FROM files").fetchone()[0] == 0

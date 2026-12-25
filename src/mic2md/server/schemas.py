@@ -140,15 +140,24 @@ class SearchItem(BaseModel):
     hits: list[SearchHit]
 
 
+class Indexing(BaseModel):
+    done: int
+    total: int
+
+
 class SearchResult(BaseModel):
     total: int
     items: list[SearchItem]
+    # Set while the index is being built: sessions are still missing from the answer.
+    indexing: Indexing | None
 
 
 class ImportRequest(BaseModel):
     """Everything but the text may be left out or empty."""
 
-    text: str
+    # The size of the body is limited to less. With a limit here, too, pydantic refuses text that
+    # isn't valid Unicode (half a surrogate pair), which can't be saved.
+    text: Annotated[str, Field(max_length=4_000_000)]
     title: Annotated[str, Field(max_length=200)] = ""
     started: Annotated[str, Field(max_length=40)] = ""
     language: Annotated[str, Field(max_length=10)] = ""

@@ -31,6 +31,7 @@ _MAX_LEVEL = 8  # Word has nine list levels
 _NOT_XML = re.compile("[^\t\n\u0020-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
 _URI = re.compile(r"\A(?:[!#$&-;=?-Z\[\]_a-z~]|%[0-9A-Fa-f]{2})+\Z")
 _HOST = re.compile(r"\A(?:[a-z0-9._~-]+|[0-9a-f:.]+)\Z")  # the second is IPv6, checked by urlsplit
+_MAX_PARAGRAPHS = 20_000  # days of speech; Word, too, is slow with more. The rest is run together
 _MAX_URL = 2000  # Word refuses to open a file with longer ones
 
 
@@ -118,6 +119,7 @@ class _Writer:
         self.document = docx.Document()
         self.lists = _Lists(self.document)
         self._links: dict[str, str] = {}
+        self._notice = markdown.TOO_COMPLEX.get(language, markdown.TOO_COMPLEX["en"])
         self._style_ids: dict[str, str] = {}
         self._end = self.document.element.body.sectPr  # the page settings, always last
         tag = {"sv": "sv-SE"}.get(language, "en-GB")
@@ -146,8 +148,10 @@ class _Writer:
     def _link(self, paragraph: Paragraph, url: str, runs: list[Run]) -> None:
         """Move ``runs`` into a link. The only place that adds an external relationship."""
         if url not in self._links:
-            self._links[url] = self.document.part.relate_to(
-                url, RELATIONSHIP_TYPE.HYPERLINK, is_external=True
+            # part.relate_to looks through all the others first.
+            self._links[url] = f"link{len(self._links) + 1}"
+            self.document.part.load_rel(
+                RELATIONSHIP_TYPE.HYPERLINK, url, self._links[url], is_external=True
             )
         link = OxmlElement("w:hyperlink")
         link.set(qn("r:id"), self._links[url])
@@ -190,7 +194,12 @@ class _Writer:
     # --- blocks ---
 
     def markdown(self, text: str) -> None:
-        tokens = markdown.parse(text)
+        try:
+            tokens = markdown.parse(text)
+        except markdown.TooComplex:
+            self._run(self.paragraph(), self._notice, bold=True)
+            self.lines([(None, line) for line in text.split("\n") if line.strip()])
+            return
         # One entry per open list: [its number, whether the item's marker is still to be placed].
         lists: list[list] = []
         quotes = 0
@@ -276,12 +285,15 @@ class _Writer:
         self.paragraph().paragraph_format.space_after = Pt(0)
 
     def lines(self, lines: list[tuple[int | None, str]]) -> None:
-        for at, text in lines:
+        for at, text in lines[:_MAX_PARAGRAPHS]:
             paragraph = self.paragraph()
             paragraph.paragraph_format.space_after = Pt(4)
             if at is not None:
                 self._run(paragraph, clock(at) + "  ", bold=True)
             self._run(paragraph, text)
+        rest = [text if at is None else f"{clock(at)}  {text}" for at, text in lines]
+        for n in range(_MAX_PARAGRAPHS, len(rest), _MAX_PARAGRAPHS):
+            self._run(self.paragraph(), " ¶ ".join(rest[n : n + _MAX_PARAGRAPHS]))
 
 
 def to_docx(doc: Document) -> bytes:

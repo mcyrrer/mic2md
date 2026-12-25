@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import mimetypes
@@ -131,7 +132,7 @@ def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
 
     A new part of the API is a module with ``create_router(...)``, included below. Access is
     checked by the middleware, so a router can't forget it. ``app.state.lifecycle`` is for what
-    has to happen when the server stops, and for every ``StreamingResponse``."""
+    has to happen when the server starts or stops, and for every ``StreamingResponse``."""
     app = FastAPI(
         title="mic2md",
         version=__version__,
@@ -149,6 +150,8 @@ def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
     errors.install(app)
     store = sessions.SessionStore(output_dir)
     app.state.search = SearchIndex(output_dir)  # refresh() it after deleting a session
+    app.state.lifecycle.on_start(app.state.search.start)
+    app.state.lifecycle.on_stop(lambda: asyncio.to_thread(app.state.search.stop))
     # Only for openapi.json: the middleware does the checking.
     documented = [Depends(HTTPBearer(auto_error=False, description="The key in the key file."))]
     for router in (
