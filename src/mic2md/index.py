@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -74,18 +75,24 @@ def _is_session(path: Path, transcripts: Path) -> bool:
     )
 
 
-def find_session(output_dir: Path, session_id: str) -> Path | None:
-    """The file of the session with this id (its file name without ``.md``), or None.
+def find_sessions(output_dir: Path, session_id: str) -> list[Path]:
+    """Every file with this session id (its file name without ``.md``).
 
     Only names in the session format are looked for, so an id can't contain a path, and only
-    files that really are under ``transcripts/`` are returned. If two sessions share the id
-    (possible in folders from older versions) neither is, rather than the wrong one.
+    files that really are under ``transcripts/`` are returned. More than one is possible in
+    folders from older versions.
     """
     name = session_id + ".md"
     if not _SESSION_NAME.match(name):
-        return None
+        return []
     root = output_dir / TRANSCRIPTS_DIR
-    found = [p for p in root.rglob(name) if _is_session(p, root)]
+    return [p for p in root.rglob(name) if _is_session(p, root)]
+
+
+def find_session(output_dir: Path, session_id: str) -> Path | None:
+    """The file of the session with this id, or None. If two sessions share the id neither is
+    returned, rather than the wrong one."""
+    found = find_sessions(output_dir, session_id)
     return found[0] if len(found) == 1 else None
 
 
@@ -179,10 +186,18 @@ def render(entries: list[Entry]) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
+_SWEDISH_ORDER = str.maketrans("åäö", "{|}")  # the characters right after "z"
+
+
+def count_tags(sessions: Iterable[list[str]]) -> list[tuple[str, int]]:
+    """(tag, number of sessions), most used first, then alphabetical with å, ä, ö last."""
+    counts = Counter(t for tags in sessions for t in dict.fromkeys(tags))
+    return sorted(counts.items(), key=lambda c: (-c[1], c[0].translate(_SWEDISH_ORDER)))
+
+
 def tag_counts(output_dir: Path) -> list[tuple[str, int]]:
-    """(tag, number of sessions) for every tag in use, most used first, then alphabetical."""
-    counts = Counter(t for e in collect(output_dir) for t in dict.fromkeys(e.tags))
-    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    """:func:`count_tags` for every session in the output folder."""
+    return count_tags(e.tags for e in collect(output_dir))
 
 
 def known_tags(output_dir: Path, limit: int = 150) -> list[str]:

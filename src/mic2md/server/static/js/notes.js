@@ -1,0 +1,146 @@
+// The note being written and the notes that could not be saved. Nothing the user typed goes away
+// before the server has it or the user says so.
+import { post, sessionPath } from "./api.js";
+import { fill, h } from "./dom.js";
+import { t } from "./i18n.js";
+
+let draft = "";
+let field = null; // {show(text), problem(message)}: the note field, while it is on screen
+let recording = null; // {id, live, elapsed}: the recording the draft belongs to
+let stopping = false;
+let pending = 0; // notes on their way
+let saving = Promise.resolve();
+let kept = []; // {id: session id or null, at, text, message}
+
+export const getDraft = () => draft;
+
+export function setDraft(text) {
+  draft = text;
+  field?.show(text);
+}
+
+/** Connect the note field; returns a function that disconnects it. */
+export function useField(next) {
+  field = next;
+  return () => {
+    if (field === next) field = null;
+  };
+}
+
+/** Take the text out of the field and send it. Notes go one at a time, in order. */
+export function send() {
+  const text = draft.trim();
+  if (!text) return saving;
+  setDraft("");
+  field?.problem("");
+  const { id = null, elapsed = null } = recording ?? {};
+  pending++;
+  saving = saving.then(async () => {
+    try {
+      await post("/api/recordings/current/notes", { text }); // shown when it comes back as an event
+    } catch (error) {
+      const message = `${t("note_failed")} ${error.message}`;
+      if (recording?.live && recording.id === id && !stopping && !draft) {
+        setDraft(text);
+        field?.problem(message);
+      } else keep({ id, at: elapsed, text, message });
+    } finally {
+      pending--;
+    }
+  });
+  return saving;
+}
+
+/** Send everything, then run `stop`. What can't be sent is kept in the box. */
+export async function sendAll(stop) {
+  stopping = true;
+  try {
+    await send();
+    await send(); // typed while waiting
+    return await stop();
+  } finally {
+    stopping = false;
+  }
+}
+
+/** Told about every known state. A draft whose recording is over goes to the box. */
+export function follow(rec, live) {
+  const same = recording?.id === rec.session_id;
+  const at = Math.floor(rec.elapsed ?? 0);
+  if (recording?.live && draft.trim() && (!live || !same)) {
+    keep({ id: recording.id, at: same ? at : recording.elapsed, text: draft.trim(), message: "" });
+    setDraft("");
+  }
+  recording = { id: rec.session_id, live, elapsed: at };
+}
+
+/** The browser was signed out, so the note field is gone: put the draft in the box. */
+export function signedOut() {
+  const { id = null, elapsed = null } = recording ?? {};
+  recording = null; // unknown until the next answer
+  if (draft.trim()) keep({ id, at: elapsed, text: draft.trim(), message: "" });
+  setDraft("");
+}
+
+function keep(note) {
+  kept.push(note);
+  draw();
+}
+
+async function add(note) {
+  try {
+    if (recording?.live && recording.id === note.id) await post("/api/recordings/current/notes", { text: note.text });
+    else await post(sessionPath(note.id, "/notes"), { text: note.text, at: note.at });
+    drop(note);
+    dispatchEvent(new CustomEvent("mic2md:session", { detail: note.id }));
+  } catch (error) {
+    note.message = [404, 405, 501].includes(error.status) ? t("note_add_unavailable") : error.message;
+    draw();
+  }
+}
+
+function drop(note) {
+  kept = kept.filter((other) => other !== note);
+  draw();
+  (document.querySelector("#kept button") ?? document.querySelector("#view h1"))?.focus();
+}
+
+/** The box above the page. It stays on every page until its notes are taken care of. */
+export function draw() {
+  const box = document.getElementById("kept");
+  const focus = box.contains(document.activeElement) ? document.activeElement.id : "";
+  box.hidden = !kept.length;
+  fill(box, kept.length > 0 && [h("h2", { id: "kept-title" }, t("kept_title")), kept.map(row)]);
+  if (focus) document.getElementById(focus)?.focus();
+}
+
+function row(note, i) {
+  const said = h("p", { role: "status" }, note.message);
+  const text = h("textarea", { id: `kept-text-${i}`, readonly: true, "aria-labelledby": "kept-title",
+    rows: Math.min(5, 1 + Math.floor(note.text.length / 60)) });
+  text.value = note.text;
+  const button = (name, onclick) => h("button", { type: "button", id: `kept-${name}-${i}`, onclick }, t(`kept_${name}`));
+  let busy = false;
+  return h("div", { class: "stack tight" }, text, said, h("div", { class: "row" },
+    note.id && button("add", async () => {
+      if (busy) return;
+      busy = true;
+      await add(note);
+      busy = false;
+    }),
+    button("copy", async () => {
+      try {
+        await navigator.clipboard.writeText(note.text);
+        said.textContent = t("kept_copied");
+      } catch {
+        text.focus();
+        text.select();
+        said.textContent = t("kept_select");
+      }
+    }),
+    button("discard", () => drop(note))));
+}
+
+addEventListener("beforeunload", (e) => {
+  if (pending || kept.length || draft.trim()) e.preventDefault();
+});

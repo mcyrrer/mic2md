@@ -648,7 +648,8 @@ def test_polish_command_carries_notes_over(tmp_path, monkeypatch):
     f = tmp_path / "transcripts" / "2026-10" / "2026-10-01T10-00-00.md"
     f.parent.mkdir(parents=True)
     f.write_text(
-        "---\ndate: 2026-10-01T10:00:00+02:00\nlanguage: en\n---\n\n# Transcript x\n\n"
+        "---\ndate: 2026-10-01T10:00:00+02:00\nlanguage: en\n---\n\n"
+        "# Transcript 2026-10-01 10:00\n\n"
         "[00:00:01] Hello.\n\n[00:00:05] NOTE: my note\n\n",
         encoding="utf-8",
     )

@@ -1,5 +1,5 @@
 // The only place that talks to the server.
-import { t } from "./i18n.js";
+import { known, t } from "./i18n.js";
 
 export class ApiError extends Error {
   constructor(status, code, message) {
@@ -34,7 +34,7 @@ async function request(method, path, { body, signal } = {}) {
   const error = new ApiError(
     response.status,
     data?.error?.code ?? "unknown",
-    data?.error?.message || t("error_generic", { status: response.status }),
+    known(`error_${data?.error?.code}`) ?? (data?.error?.message || t("error_generic", { status: response.status })),
   );
   if (response.status === 401) hooks.unauthorized();
   throw error;
@@ -47,5 +47,5 @@ export const post = (path, body = {}) => request("POST", path, { body });
 export const sessionPath = (id, rest = "") => `/api/sessions/${encodeURIComponent(id)}${rest}`;
 
 export const isAbort = (error) => error?.name === "AbortError";
-/** The server's `error` field: a string, `{message}` or null. */
-export const errorText = (error) => (typeof error === "string" ? error : error?.message) || t("unknown_error");
+/** A recording's `error` or a `problem` event: a string, `{code, message}` or null. */
+export const errorText = (error) => known(`error_${error?.code}`) ?? ((typeof error === "string" ? error : error?.message) || t("unknown_error"));

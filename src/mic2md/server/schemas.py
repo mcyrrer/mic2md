@@ -33,6 +33,10 @@ class Status(BaseModel):
     recording: bool
 
 
+class LoginCode(BaseModel):
+    code: str
+
+
 class SessionItem(BaseModel):
     id: str
     title: str
@@ -47,6 +51,7 @@ class SessionItem(BaseModel):
     has_summary: bool
     failed_steps: list[StepName]
     open_actions: int
+    duplicate: bool = False
 
 
 class SessionList(BaseModel):

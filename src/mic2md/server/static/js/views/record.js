@@ -1,9 +1,10 @@
 // New recording: the form, the live view, the processing steps and a failed recording.
 import { errorText, get, post } from "../api.js";
 import { fill, h, icon } from "../dom.js";
-import { backendName, clock, marked, number } from "../format.js";
+import { clock, destination, marked, number } from "../format.js";
 import { lang, t } from "../i18n.js";
-import { askCloudConsent, withConsent } from "../process.js";
+import * as notes from "../notes.js";
+import { askCloudConsent } from "../process.js";
 import { focusHeading, sessionHash } from "../router.js";
 import * as shell from "../shell.js";
 import { tagPicker } from "../tags.js";
@@ -13,11 +14,14 @@ const RECORDING = "/api/recordings/current";
 
 // Kept while the user looks at other pages.
 const emptyForm = () => ({
-  title: "", people: "", tags: [], sensitive: false, edited: false, event: null, // the chosen calendar event
+  title: "", people: "", tags: [], tagText: "", sensitive: false,
+  edited: false, // the title or the names were typed here
+  event: null, // the chosen calendar event
+  noEvent: false, // "none of these" was chosen
   type: form?.type ?? "meeting", language: form?.language ?? null, device: form?.device ?? null,
 });
 let form = null;
-let draft = ""; // the note being written
+let starting = null; // promise of a message while a start is on its way
 let dismissed = null; // the failed recording the user has already closed
 
 const LANGUAGE_KEY = "mic2md.recording-language";
@@ -32,6 +36,7 @@ function lastLanguage(next) {
 
 const failureKey = (rec) => `${rec.session_id}|${errorText(rec.error)}`;
 const splitNames = (text) => text.split(",").map((name) => name.trim()).filter(Boolean);
+const namesOf = (event) => event.participants.join(", ");
 
 export default {
   key: () => "",
@@ -39,11 +44,14 @@ export default {
   async mount(ctx) {
     document.title = `${t("record")} – mic2md`;
     fill(ctx.el, h("p", { class: "dim", role: "status" }, t("loading")));
-    const rec = await get(RECORDING, { signal: ctx.signal });
-    shell.heard(rec);
-    if (shell.ACTIVE.includes(rec.state)) followRecording(ctx, rec);
-    else if (rec.state === "failed" && dismissed !== failureKey(rec)) showFailed(ctx, rec);
-    else showForm(ctx);
+    const page = { ctx, following: false };
+    // Also one started in another tab, or here just before the page was drawn again.
+    ctx.listen(window, "mic2md:recording", (e) => page.following || followRecording(page, e.detail));
+    const rec = await shell.fetchRecording({ signal: ctx.signal });
+    if (page.following) return {};
+    if (shell.ACTIVE.includes(rec.state)) followRecording(page, rec);
+    else if (rec.state === "failed" && dismissed !== failureKey(rec)) showFailed(page, rec);
+    else showForm(page);
     return { update() {} };
   },
 };
@@ -57,7 +65,42 @@ function stage(ctx, ...children) {
 
 // ---------------------------------------------------------------- form
 
-function showForm(ctx, message) {
+/**
+ * Start a recording. Resolves to a message for the form, "" if there is nothing to say. When it
+ * works, the page hears about it from the shell, whichever page is up by then.
+ */
+async function startRecording(body, shown) {
+  let status = shown;
+  if (!status) {
+    status = await shell.refreshStatus();
+    if (!status) return t("status_unknown");
+    if (status.cloud) return t("status_check"); // the form has only just said so
+  }
+  const send = (consent) => post("/api/recordings", { ...body, allow_cloud: false, use_llm: true, cloud_shown: status.cloud, ...consent });
+  const ask = async () => ({ yes: { allow_cloud: true }, plain: { use_llm: false }, no: null })[await askCloudConsent(status, { plain: true })];
+  try {
+    let consent = {};
+    if (body.sensitive && status.cloud && !(consent = await ask())) return "";
+    let rec;
+    try {
+      rec = await send(consent);
+    } catch (error) {
+      if (error.code !== "cloud_consent_required") throw error;
+      if (!(consent = await ask())) return "";
+      rec = await send(consent);
+    }
+    form = emptyForm();
+    shell.heard(rec);
+    return "";
+  } catch (error) {
+    if (error.code === "cloud_changed") await shell.refreshStatus();
+    if (error.code === "already_recording") await shell.fetchRecording().catch(() => {});
+    return error.message;
+  }
+}
+
+function showForm(page, message) {
+  const { ctx } = page;
   form ??= emptyForm();
   form.language ??= lastLanguage() ?? lang;
 
@@ -73,6 +116,8 @@ function showForm(ctx, message) {
   const calendar = h("div", { class: "w", hidden: true });
   const picker = tagPicker({
     tags: form.tags,
+    text: form.tagText,
+    onText: (text) => { form.tagText = text; },
     signal: ctx.signal,
     search: async (q, limit, signal) => (await get(`/api/tags?${new URLSearchParams({ q, limit })}`, { signal })).items,
   });
@@ -97,8 +142,16 @@ function showForm(ctx, message) {
   const start = h("button", { id: "start", class: "rec big-btn" }, t("start"));
   const problem = h("p", { class: "warn", role: "alert" }, message);
 
-  const status = shell.currentStatus();
-  const where = h("p", null, status && t(status.cloud ? "before_cloud" : "before_local", { backend: backendName(status) }));
+  // Where the text goes. `shown` is what this line says; the server refuses to start if it is wrong.
+  let shown = null;
+  const where = h("p", { id: "where" });
+  function showWhere() {
+    shown = shell.currentStatus();
+    where.textContent = !shown ? t("mode_unknown") : t(shown.cloud ? "before_cloud" : "before_local", { backend: destination(shown) });
+    where.className = shown && !shown.cloud ? "" : "warn";
+  }
+  ctx.listen(window, "mic2md:status", showWhere);
+  showWhere();
 
   stage(ctx,
     h("div", { class: "head" }, h("h1", null, t("new_recording"))),
@@ -116,18 +169,21 @@ function showForm(ctx, message) {
   showType();
   loadDevices();
   loadCalendar();
-  if (!status) get("/api/status", { signal: ctx.signal }).then((s) => {
-    where.textContent = t(s.cloud ? "before_cloud" : "before_local", { backend: backendName(s) });
-  }).catch(() => {});
+  if (starting) wait();
 
   /** Thoughts have no participants and nothing to do with the calendar. */
   function showType() {
     const thoughts = form.type === "thoughts";
     peopleField.hidden = thoughts;
     calendar.hidden = thoughts || !calendar.childNodes.length;
-    if (form.edited || !form.event) return;
-    title.value = form.title = thoughts ? "" : form.event.title;
-    titleHelp.textContent = thoughts ? "" : t("title_from_calendar");
+    if (!form.event) return;
+    if (thoughts && form.title === form.event.title) setTitle("");
+    else if (!thoughts && !form.title && !form.edited) setTitle(form.event.title);
+    titleHelp.textContent = !thoughts && form.title && form.title === form.event.title ? t("title_from_calendar") : "";
+  }
+
+  function setTitle(text) {
+    title.value = form.title = text;
   }
 
   async function loadDevices() {
@@ -162,69 +218,61 @@ function showForm(ctx, message) {
     if (answer.error) fill(calendar, h("small", null, t("calendar_error")));
     else if (items.length === 1 && !form.edited) use(items[0]);
     else if (items.length > 1) {
-      const radio = (event, text) => h("label", { class: "ck" }, h("input", {
-        type: "radio", name: "event", checked: !!event && form.event?.title === event.title && form.event?.start === event.start,
-        onchange: () => { form.edited = false; use(event); },
-      }), h("span", null, text));
+      const chosen = (event) => (event ? form.event?.title === event.title && form.event.start === event.start : form.noEvent);
+      const radio = (event, text) => h("label", { class: "ck" }, h("input", { type: "radio", name: "event", checked: chosen(event), onchange: () => use(event) }), h("span", null, text));
       fill(calendar, h("fieldset", null, h("legend", null, t("calendar_choose")),
         items.map((event) => radio(event, event.title || t("untitled"))), radio(null, t("calendar_none"))));
     }
     showType();
   }
 
+  /** Fill in from the calendar. What the user typed is never replaced. */
   function use(event) {
-    form.event = event;
-    title.value = form.title = event?.title ?? "";
-    people.value = form.people = event?.participants.join(", ") ?? "";
-    titleHelp.textContent = event ? t("title_from_calendar") : "";
+    const old = form.event;
+    if (!form.title || form.title === old?.title) setTitle(event?.title ?? "");
+    if (!form.people || (old && form.people === namesOf(old))) people.value = form.people = event ? namesOf(event) : "";
+    Object.assign(form, { event, noEvent: !event });
+    titleHelp.textContent = event && form.title === event.title ? t("title_from_calendar") : "";
   }
 
-  async function submit(e) {
-    e.preventDefault();
-    if (start.disabled || !picker.commit()) return;
-    start.disabled = true;
+  /** Show that a start is on its way, and then what came of it. */
+  async function wait() {
+    // Not `disabled`, which would take the keyboard focus away.
+    start.setAttribute("aria-disabled", "true");
     start.textContent = t("starting");
     problem.textContent = "";
+    const said = await starting;
+    if (ctx.left || page.following) return;
+    start.removeAttribute("aria-disabled");
+    start.textContent = t("start");
+    problem.textContent = said;
+  }
+
+  function submit(e) {
+    e.preventDefault();
+    if (starting) return;
+    if (!picker.commit()) {
+      problem.textContent = t("tags_full");
+      picker.focus();
+      return;
+    }
     // Names from the calendar are sent as they are, since they may contain commas.
-    const untouched = form.event && form.people === form.event.participants.join(", ");
-    const body = {
+    const untouched = form.event && form.people === namesOf(form.event);
+    starting = startRecording({
       title: form.title.trim(),
       participants: form.type === "thoughts" ? [] : untouched ? form.event.participants : splitNames(form.people),
       type: form.type, language: form.language, device: form.device, tags: [...form.tags], sensitive: form.sensitive,
-    };
-    try {
-      let allowed = false;
-      if (body.sensitive) {
-        const now = await get("/api/status");
-        if (now.cloud && !(allowed = await askCloudConsent(now))) return;
-      }
-      const send = (allow_cloud) => post("/api/recordings", { ...body, allow_cloud });
-      const rec = allowed ? await send(true) : await withConsent(send);
-      if (!rec) return;
-      form = emptyForm();
-      draft = "";
-      shell.heard(rec);
-      if (!ctx.left) {
-        followRecording(ctx, rec);
-        scrollTo(0, 0);
-      }
-    } catch (error) {
-      problem.textContent = error.code === "already_recording" ? t("already_recording") : error.message;
-      if (error.code === "already_recording" && !ctx.left) {
-        const now = await get(RECORDING).catch(() => null);
-        if (now && !ctx.left && shell.ACTIVE.includes(now.state)) followRecording(ctx, now);
-      }
-    } finally {
-      start.disabled = false;
-      start.textContent = t("start");
-    }
+    }, shown).finally(() => { starting = null; });
+    wait();
   }
 }
 
 // ---------------------------------------------------------------- recording
 
 /** Show a recording in progress and keep it up to date from the event stream. */
-function followRecording(ctx, first) {
+function followRecording(page, first) {
+  const { ctx } = page;
+  page.following = true;
   let rec = first;
   let view = null; // what is on screen: {name, update(what, data)}
   let clockBase = 0; // performance.now() when the recording was at 0 seconds
@@ -236,6 +284,7 @@ function followRecording(ctx, first) {
   const said = h("p", { class: "sr", role: "status" });
   const lost = h("p", { class: "note split", hidden: true }, t("reconnecting"));
   const content = h("div");
+  let refocus = ctx.el.contains(document.activeElement); // the first heading comes with show()
   stage(ctx, lost, content, said);
 
   const setClock = (elapsed) => { clockBase = performance.now() - elapsed * 1000; };
@@ -256,7 +305,9 @@ function followRecording(ctx, first) {
     const name = { loading: "live", recording: "live", finishing: "steps", processing: "steps" }[rec.state];
     if (name) {
       if (view?.name !== name) {
-        const had = ctx.el.contains(document.activeElement);
+        const had = refocus || content.contains(document.activeElement);
+        refocus = false;
+        view?.leave?.();
         view = name === "live" ? liveView() : stepsView();
         fill(content, view.el);
         view.update("all");
@@ -266,18 +317,28 @@ function followRecording(ctx, first) {
       return;
     }
     end();
-    if (rec.state === "failed") showFailed(ctx, rec);
+    if (rec.state === "failed") showFailed(page, rec);
     else if (rec.state === "done" && rec.session_id) {
       shell.toast(t("recording_done"));
       ctx.go(sessionHash(rec.session_id));
-    } else showForm(ctx, t(rec.state === "done" ? "recording_empty" : "recording_gone"));
+    } else showForm(page, t(rec.state === "done" ? "recording_empty" : "recording_gone"));
   }
 
   function end() {
     over = true;
+    page.following = false;
     source?.close();
     clearTimeout(lostTimer);
   }
+
+  // Browsers allow few connections per server, so a tab nobody looks at gives its own back.
+  ctx.listen(document, "visibilitychange", () => {
+    if (over) return;
+    if (document.hidden) {
+      source?.close();
+      connected();
+    } else connect();
+  });
 
   function connected() {
     clearTimeout(lostTimer);
@@ -287,11 +348,12 @@ function followRecording(ctx, first) {
   }
 
   function connect() {
-    if (over || ctx.left) return;
+    if (over || ctx.left || document.hidden) return;
+    source?.close();
     source = new EventSource(`${RECORDING}/events`);
     source.onopen = connected;
     const on = (name, fn) => source.addEventListener(name, (e) => {
-      if (over || e.data === undefined) return;
+      if (over) return;
       fn(JSON.parse(e.data), Number(e.lastEventId));
     });
     on("snapshot", apply);
@@ -323,24 +385,22 @@ function followRecording(ctx, first) {
       else rec.steps.push(step);
       view?.update("step", step);
     });
-    // The name "error" is shared by our own event, which has data, and a lost connection.
-    source.addEventListener("error", (e) => {
+    on("problem", (data) => {
+      rec.error = data;
+      view?.update("problem");
+    });
+    source.onerror = () => {
       if (over) return;
-      if (e.data !== undefined) {
-        const data = JSON.parse(e.data);
-        rec.error = data?.error ?? data;
-        view?.update("error");
-        return;
-      }
       lostTimer ||= setTimeout(() => { lost.hidden = false; }, 1500);
       // The browser reconnects by itself unless the server answered with an error.
       if (source.readyState === EventSource.CLOSED) ctx.timeout(reopen, Math.min(5000, 500 * 2 ** tries++));
-    });
+    };
   }
 
   async function reopen() {
     try {
-      apply(await get(RECORDING, { signal: ctx.signal }));
+      const now = await shell.fetchRecording({ signal: ctx.signal });
+      if (!over) apply(now);
     } catch {
       // connect() below finds out when the server is back
     }
@@ -352,19 +412,25 @@ function followRecording(ctx, first) {
   connect();
 
   function liveView() {
-    const stopText = () => t("stop");
+    let busy = false;
+    let drawn = false;
     const clockEl = h("div", { id: "clock", role: "timer" });
     const loading = h("p", { role: "status" });
-    const stop = h("button", { id: "stop", type: "button", onclick: stopRecording }, stopText());
+    const stop = h("button", { id: "stop", type: "button", onclick: stopRecording }, t("stop"));
     const bars = Array.from({ length: BARS }, () => h("i"));
     const problem = h("p", { class: "note split warn", role: "alert", hidden: true });
     const lines = h("div");
     const partial = h("p", { class: "dim" });
     const live = h("div", { id: "live", tabindex: "0", role: "region", "aria-label": t("live_text") }, lines,
       h("div", { class: "tr", id: "partial" }, h("span", { class: "dim" }, t("now")), partial));
-    const notes = h("div", { id: "notes" });
-    const note = h("input", { id: "note", autocomplete: "off", maxlength: 2000, value: draft, oninput: () => { draft = note.value; } });
+    const noteList = h("div", { id: "notes" });
+    const note = h("input", { id: "note", autocomplete: "off", maxlength: 2000, value: notes.getDraft(), oninput: () => notes.setDraft(note.value) });
     const noteProblem = h("p", { class: "warn", role: "alert" });
+    const leave = notes.useField({
+      show: (text) => { if (note.value !== text) note.value = text; },
+      problem: (text) => { noteProblem.textContent = text; },
+    });
+    ctx.onLeave(leave);
 
     const row = (at, ...text) => h("div", { class: "tr" }, h("span", { class: "ts" }, clock(at)), h("p", null, text));
     const lineRow = (line) => row(line.at, marked(line));
@@ -392,47 +458,30 @@ function followRecording(ctx, first) {
       bars[BARS - 1].className = speaking ? "on" : "";
     }
 
-    async function saveNote(e) {
-      e.preventDefault();
-      const text = note.value.trim();
-      if (!text) return;
-      noteProblem.textContent = "";
-      const sent = note.value;
-      try {
-        await post(`${RECORDING}/notes`, { text }); // shown when it comes back as an event
-        if (note.value === sent) note.value = draft = "";
-      } catch (error) {
-        noteProblem.textContent = `${t("note_failed")} ${error.message}`;
-      }
-    }
-
     async function stopRecording() {
-      stop.disabled = true;
+      if (busy) return;
+      busy = true;
+      // Not `disabled`, which would take the keyboard focus away.
+      stop.setAttribute("aria-disabled", "true");
       stop.textContent = t("stopping");
       problem.hidden = true;
-      const text = note.value.trim();
       try {
         // A note that is still being written is saved, as Ctrl+C does in the terminal.
-        if (text) {
-          await post(`${RECORDING}/notes`, { text }).then(() => { note.value = draft = ""; }, () => {
-            shell.toast(t("note_lost", { text }), { keep: true });
-          });
-        }
-        const next = await post(`${RECORDING}/stop`);
-        if (!over && ["loading", "recording"].includes(rec.state)) apply(next);
+        const next = await notes.sendAll(() => post(`${RECORDING}/stop`));
+        if (!over && shell.LIVE.includes(rec.state)) apply(next);
       } catch (error) {
-        if (error.code === "not_recording" && !over) return reopenNow();
-        problem.textContent = `${t("stop_failed")} ${error.message}`;
-        problem.hidden = false;
+        if (error.code === "not_recording" && !over) {
+          const now = await shell.fetchRecording({ signal: ctx.signal }).catch(() => null);
+          if (now && !over) apply(now);
+        } else {
+          problem.textContent = `${t("stop_failed")} ${error.message}`;
+          problem.hidden = false;
+        }
       } finally {
-        stop.disabled = false;
-        stop.textContent = stopText();
+        busy = false;
+        stop.removeAttribute("aria-disabled");
+        stop.textContent = t("stop");
       }
-    }
-
-    async function reopenNow() {
-      const now = await get(RECORDING, { signal: ctx.signal }).catch(() => null);
-      if (now && !over) apply(now);
     }
 
     const tick = () => { clockEl.textContent = clock(elapsed()); };
@@ -440,12 +489,17 @@ function followRecording(ctx, first) {
 
     const update = {
       all() {
-        fill(lines, rec.lines.map(lineRow));
-        fill(notes, rec.notes.map((n) => row(n.at, n.text)));
+        const change = () => fill(lines, rec.lines.map(lineRow));
+        const { scrollTop } = live;
+        if (!drawn) change();
+        else keepBottom(change);
+        if (drawn && live.scrollHeight - live.scrollTop - live.clientHeight >= 40) live.scrollTop = scrollTop;
+        fill(noteList, rec.notes.map((n) => row(n.at, n.text)));
         update.partial();
-        update.error();
+        update.problem();
         tick();
-        live.scrollTop = live.scrollHeight;
+        if (!drawn) live.scrollTop = live.scrollHeight;
+        drawn = true;
       },
       state() {
         loading.textContent = rec.state === "loading" ? t("loading_model") : "";
@@ -453,9 +507,9 @@ function followRecording(ctx, first) {
       },
       partial: () => keepBottom(() => { partial.textContent = rec.partial ? `${rec.partial}…` : t("listening"); }),
       line: (line) => keepBottom(() => { lines.append(lineRow(line)); update.partial(); }),
-      note: (n) => { notes.append(row(n.at, n.text)); },
+      note: (n) => { noteList.append(row(n.at, n.text)); },
       level,
-      error() {
+      problem() {
         problem.hidden = !rec.error;
         if (rec.error) problem.textContent = errorText(rec.error);
       },
@@ -463,6 +517,7 @@ function followRecording(ctx, first) {
 
     return {
       name: "live",
+      leave,
       update: (what, data) => update[what]?.(data),
       el: h("div", null,
         h("div", { id: "stage" },
@@ -474,9 +529,9 @@ function followRecording(ctx, first) {
         h("div", { class: "cols" },
           h("section", { class: "stack tight" }, h("h2", null, t("live_text")), live),
           h("section", { class: "stack" }, h("h2", null, t("own_notes")),
-            h("form", { id: "noteform", class: "stack tight", onsubmit: saveNote }, h("label", null, t("new_note"), note), noteProblem,
+            h("form", { id: "noteform", class: "stack tight", onsubmit: (e) => { e.preventDefault(); notes.send(); } }, h("label", null, t("new_note"), note), noteProblem,
               h("div", null, h("button", null, t("save_note")))),
-            notes))),
+            noteList))),
     };
   }
 
@@ -504,7 +559,8 @@ function followRecording(ctx, first) {
 
 // ---------------------------------------------------------------- failed
 
-function showFailed(ctx, rec) {
+function showFailed(page, rec) {
+  const { ctx } = page;
   stage(ctx, h("div", { class: "stack" }, h("h1", null, t("recording_failed")),
     h("p", { class: "note warn", role: "alert" }, errorText(rec.error)),
     h("p", null, t(rec.session_id ? "recording_failed_text" : "recording_failed_empty")),
@@ -512,6 +568,6 @@ function showFailed(ctx, rec) {
       rec.session_id && h("a", { class: "btn pri", href: sessionHash(rec.session_id) }, t("open_saved")),
       h("button", { type: "button", id: "again", onclick: () => {
         dismissed = failureKey(rec);
-        showForm(ctx);
+        showForm(page);
       } }, t("new_recording")))));
 }

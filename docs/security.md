@@ -24,8 +24,14 @@ anything else sees it (`auth.AccessMiddleware`):
   that others could read is set back to 0600 with a warning; one that is a link, belongs to someone
   else or holds no valid key is refused. Secrets are compared in constant time.
 - **Browser**: a random one-time code, valid for a minute (five when it is printed), gives an
-  `HttpOnly`, `SameSite=Strict` cookie. The cookie is an HMAC of the key, not the key. Writing with
-  the cookie also needs the header `X-Mic2md: 1`.
+  `HttpOnly`, `SameSite=Strict` cookie. The cookie is an HMAC, made with the key, of a value that is new
+  at every start, so it dies with the server. Writing with the cookie also needs the header
+  `X-Mic2md: 1`. Requests that the browser marks as coming from another page (`Sec-Fetch-Site`) are
+  refused, and other pages can't embed answers (`Cross-Origin-Resource-Policy`).
+- **A second `mic2md web`** on the same port gets a new sign-in link from the first. Before it sends
+  the key, the other side must prove that it knows the key: an HMAC of a random nonce, the port and a
+  fixed purpose. The key then goes over that same connection only. Another program on the port learns
+  nothing, and can't use an answer from the real server, since that is for another port.
 - **Content**: Markdown is rendered with HTML and images off, and only `http`, `https`, `mailto` and
   `#fragment` links. The content security policy allows only the server's own files and no inline
   script or style.
@@ -37,10 +43,13 @@ Limits:
 - The connection is plain HTTP. It never leaves the computer.
 - The sign-in link is an argument to the program that opens the browser, so another local user who
   watches the process list could try to use it first. Then your own sign-in fails.
-- Browsers share cookies between ports on the same host name. Another web server that you run on
-  `127.0.0.1` and visit in the same browser receives the cookie. The Origin check stops its pages from
-  calling the API, but the server itself could use the cookie.
-- A sensitive session's participants are in the session list; its title and tags aren't.
+- Browsers share cookies between ports on the same host name. If you open another web server on
+  `127.0.0.1` in the browser where you are signed in, that server receives the cookie. None of the
+  checks above stop it: it isn't a page in a browser, and can call the API itself and read your
+  sessions until `mic2md web` stops. Only run local servers that you trust at the same time.
+- Another program can use up the connections: ones that send nothing are never closed. The server
+  raises its limit to 4096 open files, then lets new connections wait, and works again when others
+  close. The log gets one line a minute.
 
 ## Data sensitivity
 

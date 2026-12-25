@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
 import threading
@@ -11,7 +12,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, get_args
+from typing import Annotated, Literal, get_args
 
 from fastapi import APIRouter, Query
 
@@ -19,6 +20,7 @@ from mic2md import index
 from mic2md.server import markdown
 from mic2md.server.errors import ApiError
 from mic2md.server.schemas import (
+    ErrorBody,
     Line,
     Note,
     Session,
@@ -36,6 +38,7 @@ from mic2md.writer import (
     extract_summary,
     is_sensitive,
     normalize_tag,
+    normalize_tags,
     own_transcript,
     parse_tags,
     raw_path,
@@ -45,8 +48,11 @@ from mic2md.writer import (
     user_tags,
 )
 
-_STAMPED = re.compile(r"\A\[(\d+):(\d\d):(\d\d)\] ?(.*)\Z", re.S)
-_DURATION = re.compile(r"\A(\d+):(\d\d):(\d\d)\Z")
+# At most 999 hours: Python refuses to convert numbers with thousands of digits.
+_TIME = r"([0-9]{1,3}):([0-9]{2}):([0-9]{2})"
+_STAMPED = re.compile(rf"\A\[{_TIME}\] ?(.*)\Z", re.S)
+_DURATION = re.compile(rf"\A{_TIME}\Z")
+log = logging.getLogger("mic2md.server")
 
 
 def _decode(data: bytes) -> str:
@@ -100,7 +106,7 @@ def _describe(path: Path, text: str) -> tuple[datetime, SessionItem] | None:
         duration=_seconds(*duration.groups()) if duration else None,
         language=meta.get("language", ""),
         participants=_split(meta.get("participants", "")),
-        tags=parse_tags(meta.get("tags", "")),
+        tags=normalize_tags(parse_tags(meta.get("tags", ""))),
         sensitive=is_sensitive(meta),
         polished=bool(meta.get("llm_model")),
         has_summary=bool(extract_summary(text)),
@@ -112,13 +118,17 @@ def _describe(path: Path, text: str) -> tuple[datetime, SessionItem] | None:
 
 @dataclass(frozen=True)
 class _Cached:
-    version: tuple[int, int]  # mtime_ns, size
+    version: tuple[int, ...]  # see SessionStore._read; empty: look again next time
     found: tuple[datetime, SessionItem] | None
+
+
+# What the list doesn't tell about a sensitive session.
+_NEUTRAL = {"title": "", "tags": [], "participants": []}
 
 
 class SessionStore:
     """The session files, read when needed. Changes made by other programs show at once: a file's
-    description is only reused while its time and size are the same."""
+    description is only reused while its times, size and inode are the same."""
 
     def __init__(self, output_dir: Path) -> None:
         self.output_dir = output_dir
@@ -126,6 +136,7 @@ class SessionStore:
         self._lock = threading.Lock()
 
     def _files(self) -> Iterator[os.DirEntry]:
+        """Every session file. The same rule as ``index._is_session``, but fast for plain files."""
         root = self.output_dir / TRANSCRIPTS_DIR
         folders = [str(root)]
         while folders:
@@ -137,10 +148,8 @@ class SessionStore:
                         elif (
                             index._SESSION_NAME.match(entry.name)
                             and entry.is_file()
-                            # Same rule as index.find_session: nothing from outside the folder.
                             and (
-                                not entry.is_symlink()
-                                or Path(entry.path).resolve().is_relative_to(root.resolve())
+                                not entry.is_symlink() or index._is_session(Path(entry.path), root)
                             )
                         ):
                             yield entry
@@ -152,50 +161,58 @@ class SessionStore:
             info = entry.stat()
         except OSError:
             return None  # just removed
-        version = (info.st_mtime_ns, info.st_size)
+        # A program can set the time back; ctime and the inode still change.
+        version = (info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_size)
         cached = self._cache.get(entry.path)
         if cached is not None and cached.version == version:
             return cached
         path = Path(entry.path)
         try:
-            text = _decode(path.read_bytes())
+            found = _describe(path, _decode(path.read_bytes()))
         except FileNotFoundError:
             return None
         except OSError:
-            # Listed by its name alone, and looked at again next time.
-            return _Cached((-1, -1), _describe(path, ""))
-        found = _describe(path, text)
+            return _Cached((), _describe(path, ""))  # listed by its name alone
+        except Exception as e:
+            # One odd file must not hide the others. The name of a sensitive one has no title.
+            log.error("Could not understand %s (%s)", path.name, type(e).__name__)
+            return _Cached(version, _describe(path, ""))
         if found is not None and found[1].sensitive:
             # The real ones aren't even kept in memory.
-            neutral = found[1].model_copy(update={"title": "", "tags": []})
+            neutral = found[1].model_copy(update=_NEUTRAL)
             found = found[0], neutral
         return _Cached(version, found)
 
     def items(self) -> list[SessionItem]:
-        """Every session, newest first; sensitive ones without title and tags."""
+        """Every session, newest first; sensitive ones without title, tags and participants."""
         with self._lock:
-            files: dict[str, tuple[tuple, os.DirEntry]] = {}
-            for entry in self._files():
-                # The same id twice (an old copy in transcripts/YYYY-MM/): as index.find_session.
-                rank = (-entry.path.count(os.sep), entry.path)
-                if entry.name not in files or rank < files[entry.name][0]:
-                    files[entry.name] = (rank, entry)
-            read = {e.path: c for _, e in files.values() if (c := self._read(e)) is not None}
+            read = {e.path: c for e in self._files() if (c := self._read(e)) is not None}
             self._cache = read
         found = [c.found for c in read.values() if c.found is not None]
         found.sort(key=lambda f: (f[0], f[1].id), reverse=True)
-        return [item for _, item in found]
+        ids = Counter(item.id for _, item in found)
+        return [
+            item.model_copy(update={"duplicate": True}) if ids[item.id] > 1 else item
+            for _, item in found
+        ]
 
     def tag_counts(self) -> list[tuple[str, int]]:
         """As ``index.tag_counts``, but from the cache."""
-        counts = Counter(t for item in self.items() for t in dict.fromkeys(item.tags))
-        return sorted(counts.items(), key=lambda c: (-c[1], c[0]))
+        return index.count_tags(item.tags for item in self.items())
 
     def get(self, session_id: str) -> Session:
         """The whole session; :class:`ApiError` if there is none or it can't be read."""
-        path = index.find_session(self.output_dir, session_id)
-        if path is None:
+        found = index.find_sessions(self.output_dir, session_id)
+        if not found:
             raise ApiError(404, "not_found", "There is no such session.")
+        if len(found) > 1:
+            raise ApiError(
+                409,
+                "duplicate_id",
+                "Two files in the transcripts folder have this name. Compare them, then delete one "
+                "or rename it, e.g. to one second later. Rename its .raw.md file the same way.",
+            )
+        path = found[0]
         try:
             data = path.read_bytes()
         except FileNotFoundError:
@@ -212,7 +229,7 @@ class SessionStore:
         original = self._original(path, text)
         return Session(
             **described[1].model_dump(),
-            user_tags=user_tags(meta),
+            user_tags=normalize_tags(user_tags(meta)),
             revision=hashlib.sha256(data).hexdigest(),
             summary=summary,
             summary_html=markdown.render(summary) if summary else None,
@@ -231,15 +248,23 @@ class SessionStore:
         )
 
     def _original(self, path: Path, text: str) -> str | None:
-        """What was said: the kept ``.raw.md``, or the file's own text if that is the original."""
+        """What was said, chosen as in ``writer.polish_source``: the session's own text if it was
+        never polished, else the kept ``.raw.md`` or the raw section of an old file."""
+        own, is_original = own_transcript(text)
+        if own and not split_front_matter(text)[0].get("llm_model"):
+            return own
         raw = raw_path(path)
         root = (self.output_dir / TRANSCRIPTS_DIR).resolve()
         try:
-            if raw.resolve().is_relative_to(root) and (kept := _decode(raw.read_bytes()).strip()):
+            # is_file: opening a pipe would wait forever.
+            if (
+                raw.is_file()
+                and raw.resolve().is_relative_to(root)
+                and (kept := _decode(raw.read_bytes()).strip())
+            ):
                 return kept
         except OSError:
             pass
-        own, is_original = own_transcript(text)
         return own if is_original else None
 
 
@@ -248,22 +273,24 @@ def create_router(store: SessionStore) -> APIRouter:
 
     @router.get("/sessions")
     def list_sessions(
-        type: SessionType | None = None,
+        type: SessionType | Literal[""] = "",
         tag: Annotated[str, Query(max_length=200)] = "",
         limit: Annotated[int, Query(ge=1, le=500)] = 50,
         offset: Annotated[int, Query(ge=0)] = 0,
     ) -> SessionList:
-        """Sessions, newest first. Sensitive ones have an empty title and no tags here."""
+        """Sessions, newest first. Sensitive ones have no title, tags or participants here."""
         wanted = normalize_tag(tag)
         items = [
             item
             for item in store.items()
-            if (type is None or item.type is type)
-            and (not tag or (wanted and wanted in map(normalize_tag, item.tags)))
+            if (not type or item.type is type) and (not tag or wanted in item.tags)
         ]
         return SessionList(total=len(items), items=items[offset : offset + limit])
 
-    @router.get("/sessions/{session_id}")
+    @router.get(
+        "/sessions/{session_id}",
+        responses={404: {"model": ErrorBody}, 409: {"model": ErrorBody}},
+    )
     def get_session(session_id: str) -> Session:
         """One session, with its real title and tags also when it is sensitive."""
         return store.get(session_id)

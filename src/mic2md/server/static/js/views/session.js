@@ -2,7 +2,7 @@ import { get, sessionPath } from "../api.js";
 import { fill, h, icon, keepFocus, serverHtml } from "../dom.js";
 import { clock, day, duration, failedText, marked, time } from "../format.js";
 import { t } from "../i18n.js";
-import { followJob, retrySession } from "../process.js";
+import { followJob, jobMessage, retrySession } from "../process.js";
 import { overviewHash, sessionHash } from "../router.js";
 import { toast } from "../shell.js";
 
@@ -19,6 +19,7 @@ export default {
     let session = await get(sessionPath(params.id), { signal: ctx.signal });
     let { tab, at } = params;
     let retry = null; // {busy, message}
+    let gone = null; // id of a job that has stopped, whatever the session says
 
     const head = h("div");
     const notice = h("div");
@@ -39,7 +40,8 @@ export default {
         fill(head, h("div", { class: "head" }, h("div", { class: "stack tight" }, h("h1", { id: "title" }, title),
           h("p", { class: "dim" }, about, s.participants.length > 0 && `. ${s.participants.join(", ")}`),
           (s.tags.length > 0 || s.sensitive) && h("div", { class: "row" },
-            s.tags.map((tag) => h("a", { class: "tag", href: overviewHash({ tag }) }, tag)),
+            // A link would put a sensitive session's tag in the address and the history.
+            s.tags.map((tag) => (s.sensitive ? h("span", { class: "tag" }, tag) : h("a", { class: "tag", href: overviewHash({ tag }) }, tag))),
             s.sensitive && h("span", { class: "tag" }, icon("lock"), t("sensitive_mark"))))));
         drawNotice();
         drawTabs();
@@ -50,7 +52,7 @@ export default {
     function drawNotice() {
       const busy = retry?.busy || session.job?.status === "running";
       const failed = session.failed_steps.length > 0;
-      fill(notice, (failed || busy) && h("div", { class: "note split" },
+      fill(notice, (failed || busy || retry?.message) && h("div", { class: "note split" },
         h("div", null, failed && h("p", { class: "warn" }, failedText(session.failed_steps)),
           h("p", { role: "status" }, busy ? t("process_running") : retry?.message)),
         failed && !busy && h("button", { type: "button", id: "retry", class: "pri", onclick: again }, t("retry"))));
@@ -135,9 +137,7 @@ export default {
           h("div", { class: i === target ? "tr on" : "tr", tabindex: i === target && "-1" }, h("span", { class: "ts" }, line.at === null ? "" : clock(line.at)),
             h("p", null, marked(line)))))] : h("p", { class: "dim" }, t("empty_text_body"));
       }
-      if (session.polished) return h("p", { class: "dim" }, t("no_original"));
-      // Not polished yet, so the file's text is the original.
-      return session.body_html ? [help, serverHtml(session.body_html, { lang: session.language })] : h("p", { class: "dim" }, t("empty_text_body"));
+      return h("p", { class: "dim" }, t("no_original"));
     }
 
     function notes() {
@@ -161,17 +161,24 @@ export default {
       drawNotice();
       const result = await retrySession(ctx, session);
       if (ctx.left) return;
-      retry = { busy: false, message: result?.message ?? "" };
-      if (result?.ok) {
-        toast(result.message);
-        await reload();
-      } else drawNotice();
+      await finished(result);
       if (had && document.activeElement === document.body) (document.getElementById("retry") ?? panel).focus({ preventScroll: true });
+    }
+
+    /** Say how the steps went and show what they changed. */
+    async function finished(result) {
+      retry = { busy: false, message: result?.status === "done" ? "" : (result?.message ?? "") };
+      if (result?.status === "done") toast(result.message);
+      session.job = null;
+      gone = result?.id ?? gone;
+      if (!result || result.status === "refused") drawNotice();
+      else await reload();
     }
 
     async function reload() {
       try {
         session = await get(sessionPath(session.id), { signal: ctx.signal });
+        if (session.job?.id === gone) session.job = null;
         draw();
       } catch (error) {
         if (!ctx.left) toast(error.message);
@@ -181,26 +188,35 @@ export default {
     /** A job started elsewhere: wait for it and show the result. */
     async function follow() {
       if (session.job?.status !== "running") return;
+      const { id } = session.job;
+      let last;
       try {
-        await followJob(ctx, session.job);
+        last = await followJob(ctx, session.job);
       } catch (error) {
-        if (!ctx.left) toast(error.message);
-        return;
+        last = { status: "unknown", message: error.message };
       }
-      await reload();
+      if (ctx.left) return;
+      await finished({ id, status: last.status, message: last.message ?? jobMessage(last) });
     }
 
+    ctx.listen(window, "mic2md:session", (e) => e.detail === session.id && reload());
     draw();
     follow();
     return {
       focus: focusLine,
       update(next) {
+        const from = at;
+        const inPanel = panel.contains(document.activeElement);
         ({ tab, at } = next);
         keepFocus(() => {
           drawTabs();
           drawPanel();
         });
-        focusLine();
+        if (focusLine() || !inPanel) return;
+        // Back from a line: to the time that led there.
+        const href = from !== null && sessionHash(session.id, "original", from);
+        const link = [...panel.querySelectorAll("a")].find((a) => a.getAttribute("href") === href);
+        (link ?? panel).focus();
       },
     };
   },

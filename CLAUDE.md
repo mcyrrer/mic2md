@@ -56,12 +56,15 @@ src/mic2md/
   server/         `mic2md web` (alias `w`): FastAPI on 127.0.0.1, see docs/api.md
     app.py        create_app(output_dir, port=, deps=), Deps, LlmStatus, bind(), make_server()
     auth.py       AccessMiddleware (Host, Origin, key or cookie, headers), Auth, /login
+    lifecycle.py  Lifecycle: hooks and streams when the server stops; Server (uvicorn subclass)
+    running.py    login_code(): sign in at a server that already runs on the port
     sessions.py   SessionStore (list with cache, one session) and its router
     schemas.py, errors.py, markdown.py; static/ is the UI
   server/static/  The web UI: index.html, app.css, fonts/ and ES modules in js/. No build step or
-                  libraries. `app.js` has the routes, `shell.js` the menu, `dom.js` builds elements
-                  (`h`; `serverHtml` for `*_html` fields only), `i18n.js` all texts in Swedish and
-                  English, `views/*.js` one file per page
+                  libraries. `app.js` has the routes, `shell.js` the menu and polling, `notes.js`
+                  typed notes until the server has them, `dom.js` builds elements (`h`; `serverHtml`
+                  for `*_html` fields only), `i18n.js` all texts in Swedish and English, `views/*.js`
+                  one file per page
   ui.py           rich LiveView: fullscreen Layout (header, transcript panel, session sidebar
                   ≥100 cols, mic history footer) or inline partial line + status bar
 tests/            pytest; pure-logic tests with synthetic audio and httpx.MockTransport
@@ -189,8 +192,10 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   documents what exists. Access is checked in `AccessMiddleware`, never per route, and
   everything under `/api` needs the key. Raise `errors.ApiError(status, code, message)`; never put
   request input or paths in a message. Turn an id into a path only with `index.find_session`.
-  HTML comes only from `server.markdown.render`. List items of sensitive sessions have no title
-  or tags. FastAPI's docs pages (CDN), telemetry and uvicorn's access log stay off. A new part of the
+  HTML comes only from `server.markdown.render`. List items of sensitive sessions have no title,
+  tags or participants. Every `StreamingResponse` goes through `app.state.lifecycle.stream(...)`, or
+  Ctrl+C hangs; work before stopping goes in `lifecycle.on_stop(...)`. Never send the key to a
+  server that hasn't proved that it knows it (`running.login_code`). FastAPI's docs pages (CDN), telemetry and uvicorn's access log stay off. A new part of the
   API is a module with `create_router(...)`, included in `create_app`.
 - **Cloud consent**: `pipeline.check_consent` decides, inside `process_session`; the commands
   ask `cli._may_send` first, so that you can say yes. For a sensitive session whose text would leave the computer (`llm.leaves_machine`: claude, copilot,

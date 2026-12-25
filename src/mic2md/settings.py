@@ -72,17 +72,19 @@ def _read_key(path: Path, warn: Callable[[str], None]) -> str:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as e:
         raise KeyFileError(f"Can't read the API key in {path}: {e.strerror}") from e
-    with os.fdopen(fd, "rb") as fh:
-        info = os.fstat(fh.fileno())
+    try:
+        info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
             raise KeyFileError(f"{path} is not a regular file that you own. Delete it.")
         if stat.S_IMODE(info.st_mode) & 0o077:
-            os.fchmod(fh.fileno(), 0o600)
+            os.fchmod(fd, 0o600)
             warn(
                 f"{path} could be read by other users; that is fixed now. "
                 "Delete the file and restart to get a new key."
             )
-        key = fh.read(1024).decode("ascii", errors="replace").strip()
+        key = os.read(fd, 1024).decode("ascii", errors="replace").strip()
+    finally:
+        os.close(fd)
     if not _KEY.match(key):
         raise KeyFileError(f"{path} doesn't hold a valid key. Delete it to get a new one.")
     return key

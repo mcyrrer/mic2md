@@ -14,6 +14,7 @@ const SEPARATORS = new RegExp(`[${SPACE}_/]+`, "g");
 /** Same result as `llm.normalize_tag`; tests/ui/normalize_cases.json is checked against both. */
 export function normalizeTag(tag) {
   return tag
+    .normalize("NFC")
     .replace(TRIM, "")
     .replace(/^#+/, "")
     .toLowerCase()
@@ -29,11 +30,13 @@ let count = 0;
  * @param {object} o
  * @param {string[]} o.tags the chosen tags; changed in place
  * @param {(q: string, limit: number, signal: AbortSignal) => Promise<{tag, count}[]>} o.search
+ * @param {string} [o.text] what is already typed in the field
+ * @param {(text: string) => void} [o.onText] called with what is typed
  * @param {AbortSignal} o.signal aborted when the view goes away
- * @returns {{el: HTMLElement, commit: () => boolean}} `commit` adds text still in the field, and
+ * @returns {{el: HTMLElement, commit: () => boolean, focus: () => void}} `commit` adds text still in the field, and
  *   returns false if there was no room for it.
  */
-export function tagPicker({ tags, search, signal }) {
+export function tagPicker({ tags, search, signal, text = "", onText = () => {} }) {
   const id = `tags${++count}`;
   let found = []; // the latest answer from the server
   let answered = null; // the text it was for
@@ -51,7 +54,7 @@ export function tagPicker({ tags, search, signal }) {
   const input = h("input", {
     id: `${id}-input`, role: "combobox", "aria-autocomplete": "list", "aria-expanded": "false",
     "aria-controls": list.id, "aria-describedby": help.id, autocomplete: "off", autocapitalize: "off",
-    spellcheck: "false", maxlength: 200,
+    spellcheck: "false", maxlength: 200, value: text,
   });
   const box = h("div", { class: "box", onclick: (e) => e.target === box && input.focus() }, chips, input);
   const el = h("div", { class: "field pick" }, h("label", { for: input.id }, t("tags")),
@@ -64,6 +67,11 @@ export function tagPicker({ tags, search, signal }) {
       type: "button", "aria-label": t("tag_remove", { tag }), onclick: () => { remove(tag); input.focus(); },
     }, "×"))));
     help.textContent = t(full() ? "tags_full" : "tags_help");
+  }
+
+  function setText(value) {
+    input.value = value;
+    onText(value);
   }
 
   /** Options from the latest answer that still fit what is typed, plus "create". */
@@ -133,7 +141,7 @@ export function tagPicker({ tags, search, signal }) {
       tags.push(tag);
       said.textContent = t("tag_added", { tag });
     }
-    input.value = "";
+    setText("");
     active = -1;
     drawChips();
     drawList();
@@ -154,7 +162,7 @@ export function tagPicker({ tags, search, signal }) {
     const rest = parts.pop();
     // What there was no room for stays in the field.
     const left = parts.filter((part) => normalizeTag(part) && !add(part));
-    if (parts.length) input.value = [...left, rest.trimStart()].join(left.length ? "," : "");
+    setText(parts.length ? [...left, rest.trimStart()].join(",") : input.value);
     show();
     lookUp(DEBOUNCE_MS);
   }
@@ -163,8 +171,17 @@ export function tagPicker({ tags, search, signal }) {
   input.addEventListener("compositionend", typed);
   input.addEventListener("focus", () => { show(); lookUp(0); });
   input.addEventListener("blur", hide);
+  // A pasted list has a tag on each line, but the field would join the lines.
+  input.addEventListener("paste", (e) => {
+    const pasted = e.clipboardData.getData("text");
+    if (!/[\r\n]/.test(pasted.trim())) return;
+    e.preventDefault();
+    input.setRangeText(pasted.trim().replace(/\s*[\r\n]+\s*/g, ","), input.selectionStart, input.selectionEnd, "end");
+    typed();
+  });
   input.addEventListener("keydown", (e) => {
-    if (e.isComposing) return;
+    // Safari ends the composition before the Enter that ended it; that one has code 229.
+    if (e.isComposing || e.keyCode === 229) return;
     const n = options.length;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
@@ -182,14 +199,14 @@ export function tagPicker({ tags, search, signal }) {
     } else if (e.key === "Escape" && open) {
       e.preventDefault();
       hide();
-    } else if (e.key === "Backspace" && !input.value && tags.length) {
+    } else if (e.key === "Backspace" && !e.repeat && !input.value && tags.length) {
       remove(tags.at(-1));
     }
   });
   signal.addEventListener("abort", stop);
 
   drawChips();
-  return { el, commit: () => !normalizeTag(input.value) || add(input.value) };
+  return { el, focus: () => input.focus(), commit: () => !normalizeTag(input.value) || add(input.value) };
 }
 
 function emphasis(tag, q) {

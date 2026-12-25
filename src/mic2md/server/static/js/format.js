@@ -1,5 +1,5 @@
 import { h } from "./dom.js";
-import { lang, plural, t } from "./i18n.js";
+import { known, lang, plural, t } from "./i18n.js";
 
 const locale = () => (lang === "sv" ? "sv-SE" : "en-GB");
 const two = (n) => String(n).padStart(2, "0");
@@ -41,11 +41,10 @@ export const failedText = (steps) => steps.map((step) => t(`failed_${step}`)).jo
 
 export const openActions = (n) => plural("open_actions", n);
 
-export function backendName(status) {
-  if (!status?.backend) return t("cloud_service");
-  const key = `backend_${status.backend}`;
-  const name = t(key);
-  return name === key ? status.backend : name;
+/** Where the text goes: the service and its model. */
+export function destination({ backend, model, cloud }) {
+  const name = (!cloud && known(`backend_${backend}_local`)) || known(`backend_${backend}`) || backend || t("cloud_service");
+  return model ? `${name}, ${model}` : name;
 }
 
 /** Same rule as `transcriber.word_key`: case and punctuation don't matter. */
@@ -55,10 +54,11 @@ const wordKey = (word) => word.toLowerCase().replace(/[^\p{L}\p{N}_]/gu, "");
 export function marked({ text, uncertain }) {
   const keys = new Set((uncertain ?? []).map(wordKey).filter(Boolean));
   if (!keys.size) return [text];
-  return text
-    .split(/([\p{L}\p{N}_'’-]+)/u)
-    .filter(Boolean)
-    .map((part) =>
-      keys.has(wordKey(part)) ? h("span", { class: "unsure", title: t("uncertain") }, part, h("span", { class: "sr" }, "(?)")) : part,
-    );
+  const underline = (word) => h("span", { class: "unsure", title: t("uncertain") }, word, h("span", { class: "sr" }, "(?)"));
+  return text.split(/(\s+)/).flatMap((chunk) => {
+    // "2.4" is one word to the speech recognition, but "mötet/budgeten" may be two.
+    const [, before, word, after] = /^([^\p{L}\p{N}_]*)(.*?)([^\p{L}\p{N}_]*)$/su.exec(chunk);
+    if (word && keys.has(wordKey(word))) return [before, underline(word), after];
+    return chunk.split(/([\p{L}\p{N}_'’-]+)/u).map((part) => (keys.has(wordKey(part)) ? underline(part) : part));
+  });
 }

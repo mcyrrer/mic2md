@@ -210,7 +210,7 @@ Without a command, `mic2md` records, polishes and summarizes. `p` and `s` are sh
 | `notes` (`n`) | Paste a transcript (end with Ctrl+D, or pipe it in) and save it as a session without any LLM pass; asks for date, language, type and meeting |
 | `tag [FILE...] [--all]` | Add topic tags. Named files are always re-tagged; `--all` picks every session without LLM tags. Your own tags are kept |
 | `reindex` | Rebuild `index.md` and move sessions saved by older versions into `transcripts/meeting/YYYY-MM/` |
-| `web` (`w`) | Serve a web page and an [API](docs/api.md) for your sessions on `127.0.0.1` (`--port/-p`, default 8765). Opens the browser signed in; `--no-open` prints the sign-in link instead. Ctrl+C stops it |
+| `web` (`w`) | Serve a web page and an [API](docs/api.md) for your sessions on `127.0.0.1` (`--port/-p`, default 8765). Opens the browser signed in; `--no-open` prints the sign-in link instead. Run it again to sign in once more while it runs. Ctrl+C stops it |
 | `models` | List Whisper models and which are downloaded |
 
 ### Options

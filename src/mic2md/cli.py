@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -1709,13 +1710,17 @@ def web(
     """Serve your sessions as a web page and an API on 127.0.0.1 (Ctrl+C stops it).
 
     The browser is signed in with a link that works once. Other programs use the key in the file
-    that is printed at the start; see docs/api.md.
+    that is printed at the start; see docs/api.md. If mic2md already runs on the port, this only
+    signs in the browser there.
     """
+    import errno
+    import threading
     import webbrowser
 
     from mic2md import settings
     from mic2md.server import app as server
-    from mic2md.server.auth import Auth
+    from mic2md.server import running
+    from mic2md.server.auth import CODE_TTL_S, PRINTED_CODE_TTL_S, Auth
 
     backend = _inherit(ctx, "backend", backend)
     llm_model = _inherit(ctx, "llm_model", llm_model) or llm.default_model(backend.value)
@@ -1730,9 +1735,27 @@ def web(
     except (settings.KeyFileError, OSError) as e:
         console.print(f"[red]No API key:[/] {escape(str(e))}", soft_wrap=True)
         raise typer.Exit(1) from e
+
+    def sign_in(new_code: Callable[[float], str | None]) -> None:
+        """Open the browser with a one-time link, or print one."""
+        link = f"http://127.0.0.1:{port}/login?code="
+        if not no_open and (code := new_code(CODE_TTL_S)) and webbrowser.open(link + code):
+            return
+        if code := new_code(PRINTED_CODE_TTL_S):
+            text = f"Sign in (works once, within 5 minutes): {link}{code}"
+            console.print(text, highlight=False, soft_wrap=True)
+
     try:
         sock = server.bind(port)
     except (OSError, OverflowError) as e:
+        if getattr(e, "errno", None) == errno.EADDRINUSE and (
+            code := running.login_code(port, auth, PRINTED_CODE_TTL_S)
+        ):
+            console.print(
+                f"mic2md web already runs on port {port}, with the options it was started with."
+            )
+            sign_in(lambda ttl: code)
+            return
         console.print(f"[red]Can't listen on port {port}:[/] {e}")
         raise typer.Exit(1) from e
     with sock:
@@ -1743,12 +1766,10 @@ def web(
         where = escape(str(output_dir))
         console.print(f"Serving {where} at {url} (Ctrl+C to stop)", highlight=False, soft_wrap=True)
         console.print(f"[dim]API key: {escape(str(key_file))}[/]", highlight=False, soft_wrap=True)
-        # The socket already listens, so the browser can connect before the server runs.
-        if no_open or not webbrowser.open(f"{url}/login?code={auth.new_code()}"):
-            link = f"{url}/login?code={auth.new_code(ttl=300)}"
-            console.print(
-                f"Sign in (works once, within 5 minutes): {link}", highlight=False, soft_wrap=True
-            )
+        # The socket already listens, so the browser can connect before the server runs. In a
+        # thread, since a browser in the terminal doesn't return until it is closed.
+        threading.Thread(target=sign_in, args=(auth.new_code,), daemon=True).start()
+        server.raise_file_limit()
         with suppress(KeyboardInterrupt):
             server.make_server(web_app).run(sockets=[sock])
 

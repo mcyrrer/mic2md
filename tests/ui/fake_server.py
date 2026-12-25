@@ -37,6 +37,7 @@ CSP = (
     "img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; "
     "frame-ancestors 'none'"
 )
+SETTABLE = {"signed_in", "sessions", "tags", "status", "calendar", "devices", "recording"}
 ACTIVE = {"loading", "recording", "finishing", "processing"}
 HOSTILE = '<img src=x onerror="window.pwned=1"><script>window.pwned=1</script>'
 
@@ -56,6 +57,7 @@ def session(id: str, title: str, **changes: Any) -> dict[str, Any]:
         "has_summary": True,
         "failed_steps": [],
         "open_actions": 0,
+        "duplicate": False,
         "user_tags": [],
         "revision": "r1",
         "summary": "",
@@ -160,7 +162,7 @@ def sample_sessions() -> list[dict[str, Any]]:
             tags=["budget", "q1"],
             polished=False,
             has_summary=False,
-            failed_steps=["polish"],
+            failed_steps=["polish", "tags", "summary"],
             body_html="<p>[00:00:20] Okej budgeten för första kvartalet</p>\n",
             original=[
                 line(20, "Okej budgeten för första kvartalet, vi ligger lite över.", "kvartalet")
@@ -263,6 +265,8 @@ class Fake:
             self.reset()
         elif name == "set":  # {"status": {...}, "calendar": {...}, "sessions": [...]} etc.
             for key, value in data.items():
+                if key not in SETTABLE:
+                    raise Problem(422, "invalid", f"Can't set {key}.")
                 old = getattr(self, key)
                 setattr(self, key, old | value if isinstance(old, dict) else value)
         elif name == "fail":  # {"GET /api/tags": {"status": 500, "delay": 0.2, "times": 1}}
@@ -276,7 +280,7 @@ class Fake:
         elif name == "streams":
             return len(self.streams)
         elif name == "job":  # finish the running job: {"status": "done"}
-            self.finish_job(data["status"])
+            self.finish_job(data["status"], data.get("error"))
         elif name == "jobs":
             return len(self.jobs)
         elif name == "requests":
@@ -306,7 +310,7 @@ class Fake:
             rec["partial"] = data["text"]
         elif name == "step":
             rec["steps"] = [s | data if s["name"] == data["name"] else s for s in rec["steps"]]
-        elif name == "error":
+        elif name == "problem":
             rec["error"] = data["message"]
         self.events.append((len(self.events) + 1, name, data))
         for stream in self.streams:
@@ -325,8 +329,7 @@ class Fake:
     def start(self, body: dict[str, Any]) -> dict[str, Any]:
         if self.recording["state"] in ACTIVE:
             raise Problem(409, "already_recording", "A recording is in progress.")
-        if body["sensitive"] and self.status["cloud"] and not body["allow_cloud"]:
-            raise Problem(409, "cloud_consent_required", "The text would be sent to a cloud.")
+        self.check_cloud(body["sensitive"] and body["use_llm"], body)
         self.events = []
         id = datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
         keys = ("title", "type", "language", "participants", "tags", "sensitive")
@@ -334,6 +337,7 @@ class Fake:
         self.recording["steps"] = [
             {"name": name, "status": "waiting", "chars": 0}
             for name in ("polish", "tags", "summary")
+            if body["use_llm"]
         ]
         self.set_state("loading")
         if self.demo:
@@ -341,6 +345,12 @@ class Fake:
         else:
             self.set_state("recording")
         return self.snapshot()
+
+    def check_cloud(self, sensitive: bool, body: dict[str, Any]) -> None:
+        if body["cloud_shown"] != self.status["cloud"]:
+            raise Problem(409, "cloud_changed", "Where the text goes has changed.")
+        if sensitive and self.status["cloud"] and not body["allow_cloud"]:
+            raise Problem(409, "cloud_consent_required", "The text would be sent to a cloud.")
 
     def stop(self) -> dict[str, Any]:
         if self.recording["state"] not in {"loading", "recording"}:
@@ -415,8 +425,7 @@ class Fake:
 
     def process(self, id: str, body: dict[str, Any]) -> dict[str, Any]:
         found = self.find(id)
-        if found["sensitive"] and self.status["cloud"] and not body["allow_cloud"]:
-            raise Problem(409, "cloud_consent_required", "The text would be sent to a cloud.")
+        self.check_cloud(found["sensitive"], body)
         steps = [{"name": s, "status": "waiting", "chars": 0} for s in body["steps"]]
         number = str(len(self.jobs) + 1)
         job = {"id": number, "session_id": id, "status": "running", "steps": steps, "error": None}
@@ -425,9 +434,9 @@ class Fake:
             threading.Timer(3, lambda: self.finish_job("done")).start()
         return job
 
-    def finish_job(self, status: str) -> None:
+    def finish_job(self, status: str, error: str | None = None) -> None:
         job = list(self.jobs.values())[-1]
-        job["status"] = status
+        job |= {"status": status, "error": error}
         found = self.find(job["session_id"])
         if status == "done":
             found |= {
@@ -439,9 +448,11 @@ class Fake:
             }
 
     def find(self, id: str) -> dict[str, Any]:
-        for found in self.sessions:
-            if found["id"] == id:
-                return found
+        found = [s for s in self.sessions if s["id"] == id]
+        if len(found) > 1:
+            raise Problem(409, "duplicate_id", "Two files have this name.")
+        if found:
+            return found[0]
         raise Problem(404, "not_found", "No such session.")
 
 
@@ -459,12 +470,13 @@ ITEM_KEYS = [
     "has_summary",
     "failed_steps",
     "open_actions",
+    "duplicate",
 ]
 
 
 def list_item(full: dict[str, Any]) -> dict[str, Any]:
     item = {key: full[key] for key in ITEM_KEYS}
-    return item | {"title": "", "tags": []} if full["sensitive"] else item
+    return item | {"title": "", "tags": [], "participants": []} if full["sensitive"] else item
 
 
 def answer(fake: Fake, method: str, path: str, query: dict[str, str], body: Any) -> tuple[int, Any]:
@@ -482,7 +494,13 @@ def answer(fake: Fake, method: str, path: str, query: dict[str, str], body: Any)
         return 200, fake.find(m[1])
     if (m := re.fullmatch(r"/api/sessions/([^/]+)/process", path)) and method == "POST":
         return 202, fake.process(m[1], body)
+    if (m := re.fullmatch(r"/api/sessions/([^/]+)/notes", path)) and method == "POST":
+        note = {"at": body["at"], "text": body["text"]}
+        fake.find(m[1])["notes"].append(note)
+        return 201, note
     if m := re.fullmatch(r"/api/jobs/([^/]+)", path):
+        if m[1] not in fake.jobs:
+            raise Problem(404, "not_found", "No such job.")
         return 200, fake.jobs[m[1]]
     if (method, path) == ("GET", "/api/tags"):
         q = query.get("q", "")
@@ -544,9 +562,16 @@ class Handler(BaseHTTPRequestHandler):
         path = unquote(url.path)
         query = {key: values[-1] for key, values in parse_qs(url.query).items()}
         fake = self.fake
+        own = {f"{host}:{self.server.server_port}" for host in ("127.0.0.1", "localhost")}
+        origin = self.headers.get("Origin", "")
+        if self.headers.get("Host") not in own or (origin and origin[7:] not in own):
+            return self.send(403, b"forbidden", "text/plain")
         if path.startswith("/__test/"):
-            with fake.lock:
-                return self.send_json(200, fake.command(path[8:], body))
+            try:
+                with fake.lock:
+                    return self.send_json(200, fake.command(path[8:], body))
+            except Problem as problem:
+                return self.send(problem.status, problem.message.encode(), "text/plain")
         if not path.startswith("/api/"):
             return self.send_static(path)
         try:
