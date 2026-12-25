@@ -103,3 +103,9 @@ def test_key_of_another_user_is_refused(monkeypatch):
     monkeypatch.setattr(settings.os, "geteuid", lambda: os.getuid() + 1)
     with pytest.raises(settings.KeyFileError, match="that you own"):
         settings.api_key()
+
+
+def test_folder_as_key_gives_the_helpful_message(config):
+    (settings.config_dir() / "api-key").mkdir()
+    with pytest.raises(settings.KeyFileError, match="Delete it"):
+        settings.api_key()

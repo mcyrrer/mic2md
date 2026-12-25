@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import tempfile
+import unicodedata
 from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -100,25 +101,25 @@ _FRONT_MATTER = re.compile(r"\A\ufeff?\s*^---[ \t]*\n(.*?)^---[ \t]*(?:\n|\Z)", 
 _FRONT_MATTER_START = re.compile(r"\A[\ufeff\s]*---(?!-)")
 _LIST_ITEM = re.compile(r"\s*-(?:\s+(.*))?\Z")
 # Files polished by older versions kept the raw transcript in a <details> section.
-_RAW_SECTION = re.compile(
-    r"<details>\s*<summary>Raw transcript</summary>\s*(.*?)\s*</details>", re.S
-)
+_RAW_SECTION_OPEN = re.compile(r"<details>\s*<summary>Raw transcript</summary>")
+_RAW_SECTION_CLOSE = re.compile("</details>")
 SUMMARY_OPEN = "<!-- mic2md:summary -->"
 SUMMARY_CLOSE = "<!-- /mic2md:summary -->"
 # Also matches the markers written before the rename from voice2text.
-_SUMMARY_SECTION = re.compile(
-    r"<!-- (?:mic2md|voice2text):summary -->\n?(.*?)\n?<!-- /(?:mic2md|voice2text):summary -->"
-    r"\s*(?:---\s*)?",
-    re.S,
-)
-_TRANSCRIPT_HEADING = re.compile(r"\A\s*# Transcript [^\n]*\n")
+_SUMMARY_OPEN = re.compile(r"<!-- (?:mic2md|voice2text):summary -->")
+_SUMMARY_CLOSE = re.compile(r"<!-- /(?:mic2md|voice2text):summary -->")
+_SUMMARY_TAIL = re.compile(r"\s*(?:---\s*)?")
+# Only as write_final and SessionWriter write it: "# Transcript plan" may be the LLM's own title.
+_TRANSCRIPT_HEADING = re.compile(r"\A\s*# Transcript (?:\d{4}-\d\d-\d\d(?: \d\d:\d\d)?)?[ \t]*\n")
 NOTES_OPEN = "<!-- mic2md:notes -->"
 NOTES_CLOSE = "<!-- /mic2md:notes -->"
-_NOTES_SECTION = re.compile(r"\s*<!-- mic2md:notes -->\n?(.*?)\n?<!-- /mic2md:notes -->\s*", re.S)
+_NOTES_OPEN = re.compile(re.escape(NOTES_OPEN))
+_NOTES_CLOSE = re.compile(re.escape(NOTES_CLOSE))
+_SPACE = re.compile(r"\s*")
 NOTES_HEADINGS = {"en": "Notes", "sv": "Anteckningar"}
 # A typed note in the raw transcript, before the session was finalized (e.g. after a crash).
 NOTE_MARK = "NOTE:"
-_RAW_NOTE = re.compile(r"^\[(\d\d:\d\d:\d\d)\] NOTE: (.*)$", re.M)
+_RAW_NOTE = re.compile(r"^\[(\d\d:\d\d:\d\d)\] NOTE: (.*)$\n?", re.M)
 # One note in a finished notes block: "- **HH:MM:SS** text" (time optional).
 _NOTE_ITEM = re.compile(r"^- (?:\*\*(\d\d:\d\d:\d\d)\*\* )?(.*)$", re.M)
 
@@ -182,6 +183,8 @@ def parse_tags(value: str) -> list[str]:
 
 def normalize_tag(tag: str) -> str:
     """``"#Q4 Budget"`` → ``"q4-budget"``; keeps letters (incl. å/ä/ö), digits and hyphens."""
+    # NFC: macOS often gives "å" as "a" and a combining ring, which would be dropped below.
+    tag = unicodedata.normalize("NFC", tag)
     tag = re.sub(r"[\s_/]+", "-", tag.strip().lstrip("#").lower())
     tag = re.sub(r"[^\w-]", "", tag).replace("_", "-")
     return re.sub(r"-{2,}", "-", tag).strip("-")
@@ -274,13 +277,65 @@ def format_notes(notes: list[str], language: str) -> str:
     return f"{NOTES_OPEN}\n## {heading}\n\n" + "\n".join(items) + f"\n{NOTES_CLOSE}\n"
 
 
+def _find_block(
+    text: str, opening: re.Pattern, closing: re.Pattern, start: int = 0
+) -> tuple[int, int, int, int] | None:
+    """Where the first block starts, its contents start and end, and where it ends.
+
+    Two searches rather than one ``open(.*?)close``, which takes quadratic time on a file with
+    many openings and no closing.
+    """
+    if not (first := opening.search(text, start)):
+        return None
+    if not (last := closing.search(text, first.end())):
+        return None
+    return first.start(), first.end(), last.start(), last.end()
+
+
+def _find_summary(text: str) -> tuple[int, str, int] | None:
+    """(start, contents, end) of the summary block, with the ``---`` that follows it."""
+    if not (block := _find_block(text, _SUMMARY_OPEN, _SUMMARY_CLOSE)):
+        return None
+    start, inner, inner_end, end = block
+    return start, text[inner:inner_end].strip(), _SUMMARY_TAIL.match(text, end).end()
+
+
+def _drop_summary(text: str) -> str:
+    return text[: found[0]] + text[found[2] :] if (found := _find_summary(text)) else text
+
+
+def _find_notes(text: str) -> tuple[int, str, int] | None:
+    """(start, contents, end) of the notes block, with the white space around it."""
+    if not (block := _find_block(text, _NOTES_OPEN, _NOTES_CLOSE)):
+        return None
+    start, inner, inner_end, end = block
+    contents = text[inner:inner_end].removeprefix("\n").removesuffix("\n")
+    return len(text[:start].rstrip()), contents, _SPACE.match(text, end).end()
+
+
+def _find_raw_section(text: str, start: int = 0) -> tuple[int, str, int] | None:
+    if not (block := _find_block(text, _RAW_SECTION_OPEN, _RAW_SECTION_CLOSE, start)):
+        return None
+    start, inner, inner_end, end = block
+    return start, text[inner:inner_end].strip(), end
+
+
+def _drop_raw_notes(text: str) -> str:
+    """Without the typed ``NOTE:`` lines; the blank lines before one go with it."""
+    parts, end = [], 0
+    for m in _RAW_NOTE.finditer(text):
+        parts += [text[end : m.start()].rstrip("\n"), "\n"]
+        end = m.end()
+    return "".join([*parts, text[end:]])
+
+
 def extract_notes(text: str) -> list[str]:
     """Typed notes as ``[HH:MM:SS] text`` lines, from a notes block or raw ``NOTE:`` lines."""
     text = split_front_matter(text)[1]
-    if m := _NOTES_SECTION.search(text):
+    if found := _find_notes(text):
         return [
             f"[{t}] {note}" if t else note
-            for t, note in _NOTE_ITEM.findall(m.group(1))
+            for t, note in _NOTE_ITEM.findall(found[1])
             if note.strip()
         ]
     return [f"[{t}] {note}" for t, note in _RAW_NOTE.findall(text)]
@@ -289,9 +344,10 @@ def extract_notes(text: str) -> list[str]:
 def _strip_blocks(text: str) -> tuple[dict[str, str], str]:
     """(front matter, body without the summary block and typed notes)."""
     meta, body = split_front_matter(text)
-    body = _SUMMARY_SECTION.sub("", body, count=1)
-    body = _NOTES_SECTION.sub("\n", body, count=1)
-    return meta, re.sub(r"\n*" + _RAW_NOTE.pattern + r"\n?", "\n", body, flags=re.M)
+    body = _drop_summary(body)
+    if notes := _find_notes(body):
+        body = body[: notes[0]] + "\n" + body[notes[2] :]
+    return meta, _drop_raw_notes(body)
 
 
 def parse_document(text: str) -> tuple[dict[str, str], str]:
@@ -301,8 +357,8 @@ def parse_document(text: str) -> tuple[dict[str, str], str]:
     A summary block added by ``summarize`` and typed notes are never part of it.
     """
     meta, body = _strip_blocks(text)
-    if m := _RAW_SECTION.search(body):
-        return meta, m.group(1).strip()
+    if raw := _find_raw_section(body):
+        return meta, raw[1]
     return meta, _TRANSCRIPT_HEADING.sub("", body).strip()
 
 
@@ -310,7 +366,11 @@ def readable_body(text: str) -> str:
     """The text to read: like the transcript of :func:`parse_document`, but the polished text
     also for old files that keep the raw transcript in a section of its own."""
     _, body = _strip_blocks(text)
-    return _TRANSCRIPT_HEADING.sub("", _RAW_SECTION.sub("", body)).strip()
+    parts, end = [], 0
+    while raw := _find_raw_section(body, end):
+        parts.append(body[end : raw[0]])
+        end = raw[2]
+    return _TRANSCRIPT_HEADING.sub("", "".join([*parts, body[end:]])).strip()
 
 
 RAW_SUFFIX = ".raw.md"
@@ -392,7 +452,7 @@ def polish_source(path: Path, text: str) -> PolishSource:
     if meta.get("llm_model"):
         if kept is not None:
             return PolishSource(kept, True, False)
-        return PolishSource(own, bool(_RAW_SECTION.search(body)), False)
+        return PolishSource(own, _find_raw_section(body) is not None, False)
     if kept is not None and (not own or own.split() == kept.split()):
         return PolishSource(kept, True, False)
     return PolishSource(own, True, kept is not None)
@@ -427,7 +487,7 @@ def own_transcript(text: str) -> tuple[str, bool]:
     some old files; it can be polished again but must not be kept as the original.
     """
     meta, transcript = parse_document(text)
-    return transcript, not meta.get("llm_model") or bool(_RAW_SECTION.search(text))
+    return transcript, not meta.get("llm_model") or _find_raw_section(text) is not None
 
 
 def _open_private(name: str, flags: int) -> int:
@@ -510,8 +570,8 @@ class SessionWriter:
 
 def extract_summary(text: str) -> str | None:
     """The summary block's contents, if the document has one."""
-    m = _SUMMARY_SECTION.search(split_front_matter(text)[1])
-    return m.group(1).strip() if m else None
+    found = _find_summary(split_front_matter(text)[1])
+    return found[1] if found else None
 
 
 def import_document(output_dir: Path, started: datetime, meta: dict[str, str], body: str) -> Path:
@@ -529,7 +589,7 @@ def import_document(output_dir: Path, started: datetime, meta: dict[str, str], b
 def insert_summary(path: Path, meta: dict[str, str], text: str, summary: str) -> None:
     """Put ``summary`` at the top of the body (replacing an old one); keep the rest verbatim."""
     _, body = split_front_matter(text)
-    body = _SUMMARY_SECTION.sub("", body.lstrip(), count=1)
+    body = _drop_summary(body.lstrip())
     content = (
         render_front_matter(meta)
         + f"\n{SUMMARY_OPEN}\n{summary.strip()}\n{SUMMARY_CLOSE}\n\n---\n\n"

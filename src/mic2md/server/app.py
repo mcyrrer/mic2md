@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import mimetypes
+import resource
 import socket
 import threading
 import time
@@ -21,6 +24,7 @@ from starlette.types import Receive, Scope, Send
 from mic2md import __version__, llm
 from mic2md.server import auth, errors, sessions
 from mic2md.server.auth import AccessMiddleware, Auth, is_api
+from mic2md.server.lifecycle import Lifecycle, Server
 from mic2md.server.schemas import ErrorBody, Status
 
 STATIC_DIR = Path(__file__).with_name("static")
@@ -111,7 +115,7 @@ def _static(static_dir: Path) -> Callable:
         if is_api(scope["path"]) or "\x00" in scope["path"]:
             raise HTTPException(404)
         if not (static_dir / "index.html").is_file():
-            text = f"The web UI is missing from this installation (no {static_dir}/index.html). "
+            text = "The web UI is missing from this installation (no static/index.html). "
             text += "The API works; see docs/api.md."
             await PlainTextResponse(text, status_code=503)(scope, receive, send)
             return
@@ -124,7 +128,8 @@ def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
     """The app for the sessions in ``output_dir``. ``port`` is the one it is reached on.
 
     A new part of the API is a module with ``create_router(...)``, included below. Access is
-    checked by the middleware, so a router can't forget it."""
+    checked by the middleware, so a router can't forget it. ``app.state.lifecycle`` is for what
+    has to happen when the server stops, and for every ``StreamingResponse``."""
     app = FastAPI(
         title="mic2md",
         version=__version__,
@@ -136,15 +141,20 @@ def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
         telemetry=dict.fromkeys(
             ("tracing", "metrics", "logs", "operation_spans", "auto_configure"), False
         ),
-        responses={s: {"model": ErrorBody} for s in (401, 403, 422)},
+        responses={s: {"model": ErrorBody} for s in (401, 403, 422, 500)},
     )
+    app.state.lifecycle = Lifecycle()
     errors.install(app)
     store = sessions.SessionStore(output_dir)
     # Only for openapi.json: the middleware does the checking.
     documented = [Depends(HTTPBearer(auto_error=False, description="The key in the key file."))]
-    for router in (_status_router(output_dir, deps), sessions.create_router(store)):
+    for router in (
+        _status_router(output_dir, deps),
+        sessions.create_router(store),
+        auth.create_code_router(deps.auth),
+    ):
         app.include_router(router, dependencies=documented)
-    app.include_router(auth.create_router(deps.auth))
+    app.include_router(auth.create_router(deps.auth, port))
     app.router.default = _static(deps.static_dir)
     app.add_middleware(AccessMiddleware, auth=deps.auth, port=port)
     return app
@@ -163,9 +173,47 @@ def bind(port: int) -> socket.socket:
     return sock
 
 
-def make_server(app: FastAPI) -> uvicorn.Server:
+def raise_file_limit(wanted: int = 4096) -> None:
+    """Allow more open connections; macOS starts programs with a limit of 256 files."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard != resource.RLIM_INFINITY:
+        wanted = min(wanted, hard)
+    if soft != resource.RLIM_INFINITY and soft < wanted:
+        with contextlib.suppress(OSError, ValueError):
+            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+
+
+class _QuietAccept(logging.Filter):
+    """asyncio logs a traceback many times a second while no more connections fit. Once a minute,
+    in one line, is enough."""
+
+    def __init__(self, every: float = 60.0) -> None:
+        super().__init__()
+        self._every = every
+        self._next = 0.0
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        if "_start_serving" in message:  # it tries again although the server has stopped
+            return False
+        if "out of system resource" not in message:
+            return True
+        now = time.monotonic()
+        if now < self._next:
+            return False
+        self._next = now + self._every
+        record.msg = "Too many open connections. New ones wait until others close."
+        record.args, record.exc_info = (), None
+        return True
+
+
+_quiet_accept = _QuietAccept()
+
+
+def make_server(app: FastAPI) -> Server:
     """Start with ``.run(sockets=[bind(port)])``; Ctrl+C stops it."""
-    return uvicorn.Server(
+    logging.getLogger("asyncio").addFilter(_quiet_accept)  # adding it twice changes nothing
+    return Server(
         uvicorn.Config(
             app,
             access_log=False,  # URLs hold one-time codes and search text
@@ -174,6 +222,8 @@ def make_server(app: FastAPI) -> uvicorn.Server:
             proxy_headers=False,
             server_header=False,
             ws="none",
+            lifespan="off",  # Lifecycle instead; uvicorn runs this only after the streams ended
             timeout_graceful_shutdown=3,
-        )
+        ),
+        app.state.lifecycle,
     )

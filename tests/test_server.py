@@ -154,6 +154,18 @@ def test_foreign_origin_is_refused_even_with_the_key(client, origin, path):
     assert client.options(path, headers={"Origin": origin}).status_code == 403
 
 
+@pytest.mark.parametrize("site", ["cross-site", "same-site", "Same-Site"])
+def test_browser_requests_from_other_pages_are_refused(client, site):
+    assert _code(client.get("/api/tags", headers={"Sec-Fetch-Site": site})) == (403, "forbidden")
+    # A link to the page itself is fine, and holds no data.
+    assert client.get("/", headers={"Sec-Fetch-Site": site}).status_code == 200
+
+
+def test_browser_requests_from_our_own_page_are_fine(client):
+    for site in ("same-origin", "none"):
+        assert client.get("/api/tags", headers={"Sec-Fetch-Site": site}).status_code == 200
+
+
 def test_own_origin_is_fine(client):
     assert client.get("/api/sessions", headers=OWN).status_code == 200
 
@@ -191,10 +203,44 @@ def test_codes_expire_and_are_random(auth, monkeypatch):
 
 
 def test_cookie_follows_the_key(auth):
-    assert Auth(KEY).cookie == auth.cookie != Auth("f" * 64).cookie
+    before = auth.cookie
+    assert before == auth.cookie
+    auth.key = "f" * 64
+    assert auth.cookie != before
     assert not auth.cookie_ok("") and not auth.cookie_ok(KEY)
     with pytest.raises(ValueError):
         Auth("")
+
+
+def test_cookie_dies_with_the_server(auth):
+    restarted = Auth(KEY)
+    assert not restarted.cookie_ok(auth.cookie)
+
+
+def test_login_code_needs_the_key_itself(anonymous, client, auth):
+    r = client.post("/api/login-code")
+    assert r.status_code == 201 and auth.redeem(r.json()["code"])
+    assert client.post("/api/login-code?ttl=301").status_code == 422
+    assert anonymous.post("/api/login-code").status_code == 401
+    anonymous.cookies.set("mic2md_session", auth.cookie)
+    r = anonymous.post("/api/login-code", headers={"X-Mic2md": "1"})
+    assert _code(r) == (403, "forbidden")
+
+
+def test_proof_is_no_signing_oracle(anonymous, auth):
+    nonce = "ab" * 32
+    r = anonymous.get("/identify", params={"nonce": nonce})
+    assert r.status_code == 200 and r.json() == {"proof": auth.proof(PORT, nonce)}
+    proof = r.json()["proof"]
+    assert auth.proof_ok(proof, PORT, nonce)
+    assert not auth.proof_ok(proof, PORT + 1, nonce)  # relayed from another port
+    assert not auth.proof_ok(proof, PORT, "cd" * 32)  # replayed
+    assert not auth.cookie_ok(proof) and not auth.bearer_ok(f"Bearer {proof}")
+    for bad in ("", "x" * 64, "AB" * 32, nonce + "a", nonce + "\n", nonce[:-1], auth._start + "\0"):
+        assert anonymous.get("/identify", params={"nonce": bad}).status_code == 422
+    for headers in ({"Host": "evil.example"}, {"Origin": "null"}):
+        r = anonymous.get("/identify", params={"nonce": nonce}, headers=headers)
+        assert r.status_code == 403
 
 
 def test_cookie_writes_need_the_header(anonymous, auth):
@@ -219,6 +265,7 @@ def test_headers_on_every_answer(client, anonymous):
         assert r.headers["content-security-policy"] == csp
         assert r.headers["x-content-type-options"] == "nosniff"
         assert r.headers["referrer-policy"] == "no-referrer"
+        assert r.headers["cross-origin-resource-policy"] == "same-origin"
     assert {r.headers["cache-control"] for r in answers[3:6]} == {"no-store"}
 
 
@@ -241,6 +288,8 @@ def test_openapi_and_no_docs_pages(client):
     spec = client.get("/api/openapi.json").json()
     assert {"/api/status", "/api/sessions", "/api/sessions/{session_id}"} <= set(spec["paths"])
     assert "HTTPValidationError" not in str(spec)
+    documented = spec["paths"]["/api/sessions/{session_id}"]["get"]["responses"]
+    assert {"200", "401", "403", "404", "409", "422", "500"} <= set(documented)
     assert "HTTPBearer" in spec["components"]["securitySchemes"]
     for path in ("/docs", "/redoc", "/openapi.json"):
         assert client.get(path).status_code == 404
@@ -270,6 +319,7 @@ def test_missing_ui_says_so(out, auth, tmp_path):
     client = _client(out, auth, tmp_path / "none")
     r = client.get("/")
     assert r.status_code == 503 and "index.html" in r.text
+    assert str(tmp_path) not in r.text
     assert client.get("/api/tags", headers=BEARER).status_code == 200
 
 
@@ -413,14 +463,27 @@ def test_list_agrees_with_index(out):
     assert sessions.SessionStore(out).tag_counts() == index.tag_counts(out)
 
 
-def test_same_id_twice_is_listed_once_and_matches_the_detail(out, client):
+def test_same_id_twice_is_marked_and_not_guessed(out, client):
     path = next(out.rglob("*ideas.md"))
     old = out / "transcripts" / "2026-09"
     old.mkdir()
-    (old / path.name).write_text(path.read_text().replace("meeting: Ideas", "meeting: Old copy"))
+    copy = old / path.name
+    copy.write_text(path.read_text().replace("meeting: Ideas", "meeting: Old copy"))
     items = client.get("/api/sessions").json()["items"]
-    assert [i["title"] for i in items] == ["Ideas", "Old plan"]
-    assert client.get(f"/api/sessions/{path.stem}").json()["title"] == "Ideas"
+    assert {i["title"]: i["duplicate"] for i in items} == {
+        "Ideas": True,
+        "Old copy": True,
+        "Old plan": False,
+    }
+    r = client.get(f"/api/sessions/{path.stem}")
+    assert _code(r) == (409, "duplicate_id") and "rename" in r.json()["error"]["message"]
+    index.migrate_flat(out)  # reindex leaves both, so the message can't recommend it
+    assert client.get(f"/api/sessions/{path.stem}").status_code == 409
+
+    copy = next(p for p in out.rglob(path.name) if "Old copy" in p.read_text())
+    copy.rename(copy.with_name("2026-09-02T11-00-01-ideas.md"))
+    assert client.get(f"/api/sessions/{path.stem}").json()["duplicate"] is False
+    assert not any(i["duplicate"] for i in client.get("/api/sessions").json()["items"])
 
 
 def test_original_is_not_a_session(out, client):
@@ -430,17 +493,67 @@ def test_original_is_not_a_session(out, client):
     assert client.get(f"/api/sessions/{path.stem}.raw").status_code == 404
 
 
+@pytest.mark.parametrize("digits", [4, 4299, 5000])
+def test_absurd_times_do_not_hide_the_list(out, client, digits):
+    long = "9" * digits + ":00:00"
+    path = _session(out, datetime(2026, 9, 5, 9), "Odd", duration=long, raw=f"[{long}] hi")
+    items = client.get("/api/sessions").json()["items"]
+    assert [i["title"] for i in items] == ["Odd", "Ideas", "Old plan"]
+    assert items[0]["duration"] is None
+    s = client.get(f"/api/sessions/{path.stem}").json()
+    assert s["original"][0] == {"at": None, "text": f"[{long}] hi", "uncertain": []}
+
+
+def test_one_odd_file_is_listed_by_name(out, client, monkeypatch):
+    describe = sessions._describe
+
+    def fail(path, text):
+        if "Ideas" in text:
+            raise RecursionError
+        return describe(path, text)
+
+    monkeypatch.setattr(sessions, "_describe", fail)
+    items = client.get("/api/sessions").json()["items"]
+    assert [(i["id"], i["title"]) for i in items] == [
+        ("2026-09-02T11-00-00-ideas", ""),
+        ("2026-09-01T10-00-00-old-plan", "Old plan"),
+    ]
+
+
+def test_change_with_the_old_time_and_size_is_seen(out, client):
+    client.get("/api/sessions")
+    path = next(out.rglob("*ideas.md"))
+    info = path.stat()
+    path.write_text(path.read_text().replace("meeting: Ideas", "meeting: Other"))
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+    assert path.stat().st_size == info.st_size
+    assert client.get("/api/sessions").json()["items"][0]["title"] == "Other"
+
+
+def test_empty_filters_mean_no_filter(client):
+    assert client.get("/api/sessions?type=&tag=").json()["total"] == 2
+
+
 # --- sensitive sessions ---
 
 
 def test_sensitive_session_is_neutral_except_in_detail(out, client):
-    path = _session(out, datetime(2026, 9, 9, 9), "Layoffs", tags="[secret]", sensitive="true")
+    path = _session(
+        out,
+        datetime(2026, 9, 9, 9),
+        "Layoffs",
+        tags="[secret]",
+        sensitive="true",
+        participants="Eva Ek",
+    )
     r = client.get("/api/sessions")
     item = r.json()["items"][0]
     assert item["sensitive"] and item["title"] == "" and item["tags"] == []
+    assert item["participants"] == [] and "Eva" not in r.text
     assert client.get("/api/sessions?tag=secret").json()["total"] == 0
     assert client.get("/api/tags?q=secret").json() == {"items": []}
     detail = client.get(f"/api/sessions/{path.stem}").json()
+    assert detail["participants"] == ["Eva Ek"]
     assert detail["title"] == "Layoffs" and detail["tags"] == ["secret"] and detail["sensitive"]
 
 
@@ -494,6 +607,25 @@ def test_never_polished_session_is_its_own_original(out, client):
 def test_polished_without_original_has_none(out, client):
     path = _session(out, datetime(2026, 9, 5, 9), polished="Text", llm_model="qwen")
     assert client.get(f"/api/sessions/{path.stem}").json()["original"] is None
+
+
+def test_never_polished_session_with_another_original_shows_its_own_text(out, client):
+    path = _session(out, datetime(2026, 9, 5, 9), raw="[00:00:01] corrected")
+    raw_path(path).write_text("[00:00:01] before")
+    s = client.get(f"/api/sessions/{path.stem}").json()
+    assert [line["text"] for line in s["original"]] == ["corrected"]
+
+
+def test_original_that_is_no_file_is_ignored(out, client):
+    path = _session(out, datetime(2026, 9, 5, 9), polished="Text", llm_model="qwen")
+    os.mkfifo(raw_path(path))
+    done = []
+    thread = threading.Thread(
+        target=lambda: done.append(client.get(f"/api/sessions/{path.stem}")), daemon=True
+    )
+    thread.start()
+    thread.join(5)
+    assert done and done[0].json()["original"] is None
 
 
 def test_old_file_with_raw_section(out, client):
@@ -561,7 +693,10 @@ def test_broken_files_do_not_fail(out, client, content):
     assert client.get("/api/sessions").json()["total"] == 3
     r = client.get(f"/api/sessions/{path.stem}")
     assert r.status_code == 200
-    assert r.json()["original"] == [{"at": None, "text": "\ufffd raw", "uncertain": []}]
+    if content.startswith(b"---\r"):
+        assert r.json()["original"] == [{"at": 1, "text": "Hi", "uncertain": []}]
+    elif not r.json()["body_markdown"]:
+        assert r.json()["original"] == [{"at": None, "text": "\ufffd raw", "uncertain": []}]
     assert client.get("/api/tags").status_code == 200
 
 
@@ -603,6 +738,12 @@ def test_tags(out, client):
     assert tags() == [("pre-release", 3), ("release", 2), ("hiring", 1), ("q4-budget", 1)]
     assert tags("q=rel") == [("release", 2), ("pre-release", 3)]  # prefix first
     assert tags("q=%23Q4 b") == [("q4-budget", 1)]
+    _session(out, datetime(2026, 9, 6, 12), "D", tags="[ärende, zon, A\u030are, öppet]")
+    assert tags("limit=20")[2:] == [
+        (t, 1) for t in ("hiring", "q4-budget", "zon", "åre", "ärende", "öppet")
+    ]
+    assert tags("q=å") == tags("q=A%CC%8A") == [("åre", 1)]
+    assert index.tag_counts(out) == tags("limit=20")
     assert tags("q=zzz") == [] and len(tags("limit=2")) == 2
 
 
@@ -712,6 +853,10 @@ def test_cli_opens_the_browser_and_takes_llm_options(out, tmp_path, monkeypatch)
 
     class Fake:
         def run(self, sockets):
+            for _ in range(100):  # the browser is opened in the background
+                if opened:
+                    break
+                time.sleep(0.05)
             assert sockets[0].getsockname()[0] == "127.0.0.1"
             raise KeyboardInterrupt
 
