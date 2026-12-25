@@ -351,6 +351,17 @@ def is_remote_model(url: str, model: str, timeout: float = 3.0) -> bool:
     raise LLMError(short_reason(f"Ollama model {model!r} is not installed."))
 
 
+def described_with_place(backend: str, model: str, url: str) -> str:
+    """``describe``, and where the model is, unless that is Ollama at its usual address here."""
+    label = describe(backend, model)
+    if backend != OLLAMA:
+        return label
+    if _is_cloud_model(model):
+        label += " (cloud)"
+    usual = shown_url(url) in {f"http://{h}:11434" for h in ("localhost", "127.0.0.1", "0.0.0.0")}
+    return label if usual else f"{label} on {shown_url(url)}"
+
+
 def destination(backend: str, model: str, url: str) -> str:
     """Where the text goes, for the consent question: names the host of a remote Ollama, without
     any user name or password in the URL."""

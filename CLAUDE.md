@@ -268,8 +268,13 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   used; never copy them at the start. Work that sends text takes one `LlmConfig`, compares it with what
   the user was shown and sends nothing if they differ. Show an Ollama address only with `llm.shown_url` or
   `preferences.shown_url`.
+- **Saved places**: before text goes where only `settings.json` says so, a command asks once
+  (`cli._may_go_there`, remembered in `<config_dir>/allowed-destinations`), after `_may_send`. A new command
+  that sends text calls both. Flags, variables, `--allow-cloud` and `mic2md settings set` count as a yes.
+  `ollama_url` can't be changed with a cookie (`server/preferences._KEY_ONLY`).
 - **A new API key**: `Auth.rotate` sets `revoked`, which ends every `lifecycle.stream(...)` of a request
-  that came with the old key or cookie (`lifecycle.REVOKED`).
+  that came with the old key or cookie (`lifecycle.REVOKED`), and `limits.py` refuses one whose body comes
+  after that. A cookie never gets the key itself.
 - **Summary templates**: `llm.summary_template(type)` is the part you can replace, `llm.summary_prompt(...,
   template=)` puts yours between the fixed first lines and rules. Decisions and actions are never in it. Without
   a template the prompt is exactly the built-in one.

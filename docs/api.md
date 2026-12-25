@@ -92,6 +92,7 @@ once. The call answers within about 2 seconds even if the checks take longer.
 | `llm_checking`, `llm_failed` | `backend`, `model` | Not known yet; another failure |
 | `whisper_model_missing` | `language`, `model` | For the language in the settings. The first recording downloads it |
 | `microphone_missing` | | None connected, or not allowed |
+| `whisper_file_missing` | | The file given as `--model-path` isn't there |
 | `microphone_not_found` | `name` | The one in the settings isn't connected |
 | `microphone_unavailable` | | The sound system can't be used |
 | `settings_invalid` | | `GET /api/settings` says what |

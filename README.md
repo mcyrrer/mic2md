@@ -267,6 +267,9 @@ They are saved in `~/.config/mic2md/settings.json` (or in `$XDG_CONFIG_HOME/mic2
 a saved setting. A variable in your shell profile, such as `export MIC2MD_LANG=sv`, therefore still works, but
 can't be changed in the web page.
 
+If a saved `backend`, model or `ollama_url` sends text out of the computer, and you chose it in the web page or
+by editing the file, the first command that would use it asks you. The web page can't change `ollama_url`.
+
 | Setting | Same as | Values |
 |---|---|---|
 | `language` | `--lang` | `en`, `sv`. For recordings |

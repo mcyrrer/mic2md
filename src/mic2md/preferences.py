@@ -299,6 +299,42 @@ def from_text(name: str, text: str) -> object:
     return text
 
 
+# --- where a saved setting may send text ---
+
+DESTINATIONS_FILE = "allowed-destinations"
+OLLAMA_CLOUD = "ollama-cloud"
+
+
+def destination(backend: str, model: str, url: str) -> str:
+    """The place outside this computer that text goes to, as a name to remember; empty if it stays.
+    A cloud model that Ollama has under another name isn't noticed: see ``llm.is_remote_model``."""
+    if backend != llm.OLLAMA:
+        return backend
+    if llm.leaves_machine(backend, "", url):
+        return llm.shown_url(url)
+    return OLLAMA_CLOUD if llm.leaves_machine(backend, model, url) else ""
+
+
+def destination_allowed(name: str) -> bool:
+    try:
+        return name in (config_path() / DESTINATIONS_FILE).read_text("utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def allow_destination(name: str) -> None:
+    """Remember a yes. Not in settings.json, which the web page can change. Raises OSError."""
+    if destination_allowed(name):
+        return
+    path = config_dir() / DESTINATIONS_FILE
+    with file_lock(path, timeout=10.0):
+        try:
+            before = path.read_text("utf-8")
+        except (FileNotFoundError, UnicodeDecodeError):
+            before = ""
+        atomic_write(path, f"{before}{name}\n")
+
+
 def shown_url(url: str) -> str:
     """The address without anything secret: no user name, password or query, and only a sign that
     there is a path."""

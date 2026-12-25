@@ -64,7 +64,8 @@ anything else sees it (`auth.AccessMiddleware`):
   address of Ollama, i.e. decide where text goes. Whoever has the key can read everything anyway. A cookie
   can't change the address, since text would go there from the terminal too, long after the cookie has
   ended. It can choose a cloud backend or model: the page and `GET /api/status` show that, and the terminal
-  asks the first time. It can also turn off `keep_raw`; the page and `mic2md settings` show that.
+  asks the first time that a saved setting sends text to a new place (`allowed-destinations` in the config
+  folder has the answers), and the title of each step names the place. Without a terminal nothing is sent. It can also turn off `keep_raw`; the page and `mic2md settings` show that.
   They can't choose a program, a file or a folder: `output_dir`, `--model-path` and `--glossary` are not
   in the API, and a model name can't look like an option of the `claude` or `copilot` command. A
   setting that was given as an option or variable is locked. The status is computed from the settings

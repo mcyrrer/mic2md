@@ -39,7 +39,7 @@ def _write(config, content):
 def record(monkeypatch, tmp_path):
     """Runs `mic2md …` up to the microphone and tells what it would have used."""
 
-    def run(*args, env=None):
+    def run(*args, env=None, allowed=True):
         used = SimpleNamespace(whisper=None, llm=None)
 
         def ensure(spec, console):
@@ -54,6 +54,9 @@ def record(monkeypatch, tmp_path):
                 used.opts, used.config, used.output_dir = opts, config, output_dir
                 raise SystemExit(0)
 
+        if allowed and settings.config_path().exists():
+            for place in ("claude", "copilot", "http://saved:1"):
+                preferences.allow_destination(place)
         monkeypatch.setattr(models, "ensure_model", ensure)
         monkeypatch.setattr(llm, "check", check)
         monkeypatch.setattr(cli, "RecordingScreen", Screen)
@@ -243,8 +246,10 @@ def test_commands_on_a_file(config, out, monkeypatch, command):
         config,
         {"backend": "claude", "llm_model_claude": "opus", "language": "sv", "keep_raw": False},
     )
-    CliRunner().invoke(cli.app, [command, str(out)])
-    CliRunner().invoke(cli.app, [command, str(out), "-b", "ollama"])
+    preferences.allow_destination("claude")
+    folder = ["-o", str(out.parents[3])]  # else it is imported into the real output folder
+    CliRunner().invoke(cli.app, [command, str(out), *folder])
+    CliRunner().invoke(cli.app, [command, str(out), *folder, "-b", "ollama"])
     assert [(c.backend, c.model) for c, _, _ in calls] == [
         ("claude", "opus"),
         ("ollama", llm.DEFAULT_MODEL),
@@ -527,3 +532,89 @@ def test_rotate_key(config, monkeypatch):
     (config / "api-key").mkdir()
     with pytest.raises(settings.KeyFileError):
         settings.rotate_key()
+
+
+# --- text that a saved setting sends out of the computer ---
+
+
+@pytest.fixture
+def polish(tmp_path, monkeypatch):
+    """Runs `mic2md polish` on a session; returns the exit code, the output and what was sent to."""
+    session = tmp_path / "default/transcripts/meeting/2026-01/2026-01-02T10-00-00.md"
+    session.parent.mkdir(parents=True)
+    sent = []
+
+    def chat(messages, model, url, *args, **kwargs):
+        sent.append((kwargs.get("backend"), model, url))
+        raise llm.LLMError("no answer")
+
+    monkeypatch.setattr(llm, "chat", chat)
+    monkeypatch.setattr(llm, "check", lambda *a, **k: None)
+    monkeypatch.setattr(llm, "is_remote_model", lambda url, model, **k: model == "copy")
+
+    def run(*args, answers=None, sensitive=False, env=None):
+        mark = "sensitive: true\n" if sensitive else ""
+        session.write_text(
+            f"---\ndate: 2026-01-02T10:00:00\nlanguage: en\n{mark}---\n\n[00:00:01] Hello.\n"
+        )
+        sent.clear()
+        left = list(answers or [])
+        monkeypatch.setattr(cli, "_interactive", lambda: answers is not None)
+        monkeypatch.setattr(cli, "_ask", lambda question, default="": left.pop(0))
+        args = ["polish", str(session), "-o", str(tmp_path / "default"), *args]
+        result = CliRunner().invoke(cli.app, args, env=env or {})
+        assert not left, "a question was not asked"
+        return SimpleNamespace(sent=bool(sent), output=" ".join(result.output.split()))
+
+    return run
+
+
+@pytest.mark.parametrize(
+    "setting", [{"backend": "claude"}, {"ollama_url": "http://box:1"}, {"llm_model_ollama": "copy"}]
+)
+def test_first_time_a_saved_setting_sends_text_out(polish, setting):
+    preferences.change(setting)
+    run = polish()  # nobody to ask
+    assert not run.sent and "you haven't said yes" in run.output
+    assert not polish(answers=["n"]).sent
+    assert polish("--allow-cloud").sent  # this time only
+    assert not polish().sent
+    assert polish(answers=["y"]).sent
+    assert polish().sent and polish(answers=[]).sent  # remembered
+
+
+def test_what_you_decide_yourself_is_not_asked_about(polish):
+    preferences.change({"backend": "claude"})
+    assert polish("-b", "claude").sent and polish(env={"MIC2MD_BACKEND": "claude"}).sent
+    assert polish("-b", "ollama").sent
+    assert not polish().sent
+    assert CliRunner().invoke(cli.app, ["settings", "set", "backend", "claude"]).exit_code == 0
+    assert polish().sent
+    preferences.change({"backend": "copilot"})
+    assert not polish().sent  # another place
+    CliRunner().invoke(cli.app, ["settings", "set", "llm_model_ollama", "x"])
+    assert not polish().sent  # says nothing about copilot
+
+
+def test_sensitive_session_is_only_asked_about_once(polish):
+    preferences.change({"backend": "claude"})
+    assert polish(sensitive=True, answers=["y"]).sent
+    assert not polish().sent  # that yes was for the one session
+
+
+def test_step_title_names_another_place_than_the_usual(polish):
+    usual = polish(env={"OLLAMA_HOST": "127.0.0.1:11434"}).output
+    assert f"Polishing with {llm.DEFAULT_MODEL} " in usual and " on http" not in usual
+    changed = polish(env={"OLLAMA_HOST": "http://me:pw@127.0.0.1:9999/x"}).output
+    assert f"{llm.DEFAULT_MODEL} on http://127.0.0.1:9999" in changed and "pw" not in changed
+    assert "x:cloud (cloud) " in polish("--llm", "x:cloud").output
+
+
+def test_recording_and_tagging_ask_too(record, polish, tmp_path):
+    preferences.change({"backend": "claude"})
+    used = record(allowed=False)
+    assert used.llm is None and "Nothing is sent to" in used.output
+    polish()  # makes the file
+    result = CliRunner().invoke(cli.app, ["tag", "--all", "-o", str(tmp_path / "default")])
+    assert result.exit_code == 1 and result.output.count("Nothing is sent to") == 1
+    assert record().llm[0] == "claude"

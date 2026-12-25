@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from mic2md import cli, llm, models, preferences, settings, templates
+from mic2md.engine import RecordingConfig
 from mic2md.preferences import Fixed
 from mic2md.server import app as server
 from mic2md.server import readiness
@@ -228,6 +229,23 @@ def test_everything_is_missing(out):
         "microphone_missing": {},
     }
     assert client.get("/api/status").json()["llm_code"] == "llm_model_missing"
+
+
+def test_model_file_of_your_own(out, tmp_path):
+    """--model-path: "custom" is no size, and nothing is downloaded."""
+    file = tmp_path / "custom.bin"
+    fixed = {f"whisper_model_{lang}": preferences.Fixed("custom", "flag") for lang in ("en", "sv")}
+    devices = [(0, "Built-in Microphone", True)]
+    client = _client(
+        out,
+        settings=LiveSettings(fixed),
+        recording=RecordingDeps(
+            config=RecordingConfig(model_path=file), list_devices=lambda refresh=False: devices
+        ),
+    )
+    assert set(_problems(client)) == {"whisper_file_missing"}
+    file.touch()
+    assert _problems(client) == {}
 
 
 def test_codes_of_the_real_check(out, monkeypatch):

@@ -677,7 +677,8 @@ def _process(
     """Run LLM steps on a session file and show them. None if the text may not be sent.
     Call ``_exit_if_ended`` afterwards."""
     cancel = threading.Event()
-    with StepPrinter(cfg.label) as printer, _saves_when_ended(cancel.set):
+    label = llm.described_with_place(cfg.backend, cfg.model, cfg.url)
+    with StepPrinter(label) as printer, _saves_when_ended(cancel.set):
         try:
             return pipeline.process_session(
                 path, output_dir, cfg, steps, on_event=printer, cancel=cancel, **options
@@ -715,6 +716,43 @@ def _may_send(
                 return True
         _say_not_sent(e)
         return None
+
+
+def _place_is_saved(ctx: typer.Context, cfg: LlmConfig) -> bool:
+    """Whether settings.json, and no option or variable, decides that text goes where it does."""
+    now = _saved(ctx).effective(_fixed_settings(ctx))
+    names = ["backend"] if cfg.backend != llm.OLLAMA else ["ollama_url", "llm_model_ollama"]
+    return any(now[name][1] == "file" for name in names)
+
+
+def _may_go_there(saved: bool, cfg: LlmConfig, allow_cloud: bool) -> bool:
+    """Ask the first time that a saved setting (``saved``) sends text out of the computer: the web
+    page can change it, and it then counts here too. The answer is remembered if it is yes."""
+    if not saved or allow_cloud:
+        return True
+    place = preferences.destination(cfg.backend, cfg.model, cfg.url)
+    if not place:
+        with suppress(llm.LLMError):  # it doesn't answer, so nothing is sent
+            if llm.is_remote_model(cfg.url, cfg.model):
+                place = preferences.OLLAMA_CLOUD
+    if not place or preferences.destination_allowed(place):
+        return True
+    where = escape(llm.destination(cfg.backend, cfg.model, cfg.url))
+    if _interactive():
+        console.print("Your saved settings send the text out of this computer.")
+        if _ask(f"Send it to {where} from now on? (y/n)", "n").lower() in ("y", "yes", "j", "ja"):
+            try:
+                preferences.allow_destination(place)
+            except OSError as e:
+                console.print(f"[yellow]⚠ The answer could not be saved:[/] {escape(str(e))}")
+            return True
+    _say(
+        f"[yellow]⚠ Nothing is sent to {where}, so there is no LLM pass.[/] [dim]It is in your "
+        "saved settings, but you haven't said yes to it. Say yes in a terminal, use --allow-cloud, "
+        "or see `mic2md settings`.[/]",
+        soft_wrap=True,
+    )
+    return False
 
 
 def _say_not_sent(e: pipeline.ConsentRequired) -> None:
@@ -1242,6 +1280,7 @@ class RecordOptions:
     tags: str = ""
     sensitive: bool = False
     allow_cloud: bool = False
+    place_is_saved: bool = False  # that text goes where it does: see _may_go_there
     whisper_models: dict[str, str] = field(default_factory=dict)  # saved sizes, by language
 
 
@@ -1319,7 +1358,7 @@ def _record(
         # that may follow. Without one the pipeline decides again from the file, which keeps a mark
         # that was added while recording.
         allowed = _may_send({"sensitive": "true"} if opts.sensitive else {}, cfg, opts.allow_cloud)
-        no_llm = allowed is None
+        no_llm = allowed is None or not _may_go_there(opts.place_is_saved, cfg, allowed)
         opts.allow_cloud = bool(allowed)
     try:
         if model_path:
@@ -1513,7 +1552,8 @@ def polish(
         raise typer.Exit(1)
     cfg = LlmConfig(backend.value, llm_model or _saved(ctx).llm_model(backend.value), ollama_url)
     result = None
-    if (allowed := _may_send(meta, cfg, allow_cloud)) is not None:
+    allowed = _may_send(meta, cfg, allow_cloud)
+    if allowed is not None and _may_go_there(_place_is_saved(ctx, cfg), cfg, allowed):
         result = _process(
             file,
             output_dir,
@@ -1671,6 +1711,7 @@ def _record_for_summary(
     if opts.no_llm:
         console.print("[red]--no-llm can't be combined with summarize.[/]")
         raise typer.Exit(2)
+    opts.place_is_saved = _place_is_saved(ctx, LlmConfig(backend.value, llm_model, ollama_url))
     writer, polished = _record(
         opts, backend, llm_model, ollama_url, output_dir, terms, tag=False, stack=stack
     )
@@ -1823,7 +1864,8 @@ def _summarize(
         raise typer.Exit(1)
     cfg = LlmConfig(backend.value, llm_model, ollama_url)
     result = None
-    if (allowed := _may_send(meta, cfg, allow_cloud)) is not None:
+    allowed = _may_send(meta, cfg, allow_cloud)
+    if allowed is not None and _may_go_there(_place_is_saved(ctx, cfg), cfg, allowed):
         result = _process(
             file,
             output_dir,
@@ -1963,6 +2005,9 @@ def tag(
         if (allowed := _may_send(meta, cfg, allow_cloud, ask=ask)) is None:
             failed += ask
             continue
+        if not _may_go_there(_place_is_saved(ctx, cfg), cfg, allowed):
+            failed += 1
+            break  # the same goes for the others
         result = _process(path, output_dir, cfg, ["tags"], allow_cloud=allowed, update_index=False)
         failed += result is None or not result.done
         if _ended_by:
@@ -2196,6 +2241,15 @@ def _change_setting(name: str, text: str | None) -> None:
         console.print(f"[red]Not saved.[/] {escape(str(e))}", soft_wrap=True)
         raise typer.Exit(2 if isinstance(e, ValueError) else 1) from None
     console.print("[green]✔ Saved[/]" if changed else "[dim]It was so already.[/]")
+    # What you choose here you needn't be asked about; what something else chose, you are.
+    given = {"backend": llm.OLLAMA, "llm_model_ollama": "", "ollama_url": llm.DEFAULT_URL}
+    if value is None or name not in given:
+        return
+    given[name] = value
+    if place := preferences.destination(*given.values()):
+        console.print(f"[dim]Text is sent to {escape(place)} when this is used.[/]")
+        with suppress(OSError):  # then you are asked
+            preferences.allow_destination(place)
 
 
 SettingName = Annotated[str, typer.Argument(metavar="SETTING", help="A name from the list.")]
