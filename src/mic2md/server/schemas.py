@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt
 
 from mic2md.writer import SessionType
 
@@ -23,6 +23,14 @@ class ErrorBody(BaseModel):
     error: ErrorDetail
 
 
+class StatusProblem(BaseModel):
+    """Something to do before everything works. The UI has a text of its own for every ``code``."""
+
+    code: str
+    message: str
+    data: dict[str, str]
+
+
 class Status(BaseModel):
     version: str
     output_dir: str
@@ -30,8 +38,10 @@ class Status(BaseModel):
     model: str
     cloud: bool
     llm_ok: bool
+    llm_code: str  # "" when llm_ok
     llm_message: str
     recording: bool
+    problems: list[StatusProblem]
 
 
 class LoginCode(BaseModel):
@@ -211,3 +221,73 @@ class DecisionItem(BaseModel):
 
 class DecisionList(BaseModel):
     items: list[DecisionItem]
+
+
+# Settings
+
+
+class SettingProblem(BaseModel):
+    key: str  # empty: the whole file
+    message: str
+
+
+class SettingsChange(BaseModel):
+    """``null`` is the default. ``mic2md.preferences`` checks the values, as for the file."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    language: str | None = None
+    type: str | None = None
+    whisper_model_en: str | None = None
+    whisper_model_sv: str | None = None
+    device: str | None = None
+    vad: str | None = None
+    threshold: StrictInt | StrictFloat | None = None
+    silence_ms: StrictInt | None = None
+    beam_size: StrictInt | None = None
+    calendar: StrictBool | None = None
+    backend: str | None = None
+    llm_model_ollama: str | None = None
+    llm_model_claude: str | None = None
+    llm_model_copilot: str | None = None
+    ollama_url: str | None = None
+    keep_raw: StrictBool | None = None
+    ui_language: str | None = None
+
+
+class Settings(SettingsChange):
+    """The values that apply now; ``null`` is the default of the model in question."""
+
+    sources: dict[str, Literal["flag", "variable", "file", "default"]]
+    locked: dict[str, Literal["flag", "variable"]]
+    choices: dict[str, list[str]]
+    problems: list[SettingProblem]
+
+
+class Glossary(BaseModel):
+    text: str
+    revision: str
+    editable: bool  # false: the server was started with --glossary
+
+
+class NewGlossary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: Annotated[str, Field(max_length=50_000)]
+    revision: Annotated[str, Field(max_length=100)] | None = None
+
+
+class Template(BaseModel):
+    text: str
+    builtin: bool
+    problem: str | None  # why your own file isn't used
+
+
+class NewTemplate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: Annotated[str, Field(max_length=20_000)]
+
+
+class NewKey(BaseModel):
+    key: str

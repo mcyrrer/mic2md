@@ -16,9 +16,10 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from fastapi.responses import StreamingResponse
 from typer.testing import CliRunner
 
-from mic2md import cli
+from mic2md import cli, settings
 from mic2md.server import app as server
 from mic2md.server import running
 from mic2md.server.auth import Auth
@@ -34,12 +35,12 @@ def cache(tmp_path_factory, monkeypatch):
 
 
 @contextlib.contextmanager
-def _serve(tmp_path, key=KEY, prepare=lambda app: None):
+def _serve(tmp_path, key=KEY, prepare=lambda app: None, **deps):
     """A server in a thread, on a free port."""
     sock = server.bind(0)
     port = sock.getsockname()[1]
     auth = Auth(key)
-    app = server.create_app(tmp_path, port=port, deps=server.Deps(auth))
+    app = server.create_app(tmp_path, port=port, deps=server.Deps(auth, **deps))
     prepare(app)
     uvicorn_server = server.make_server(app)
     thread = threading.Thread(target=uvicorn_server.run, kwargs={"sockets": [sock]}, daemon=True)
@@ -294,6 +295,83 @@ def test_ctrl_c_with_an_open_stream_is_quick_and_quiet(tmp_path, signals, hook_s
         process.kill()
     assert time.monotonic() - began < 2.5
     assert (stdout, stderr, process.returncode) == (out, "", 0)
+
+
+def test_a_new_key_ends_open_streams_at_once(tmp_path):
+    old = settings.api_key()
+
+    def prepare(app):
+        async def events():
+            while True:
+                yield "data: x\n\n"
+                await asyncio.sleep(3600)
+
+        @app.get("/api/events")
+        async def stream():
+            return StreamingResponse(app.state.lifecycle.stream(events()))
+
+    with (
+        _serve(tmp_path, old, prepare, new_key=settings.rotate_key) as s,
+        httpx.Client(base_url=f"http://127.0.0.1:{s.port}", trust_env=False) as browser,
+        httpx.Client(base_url=browser.base_url, trust_env=False) as program,
+    ):
+        program.headers["Authorization"] = f"Bearer {old}"
+        browser.get("/login", params={"code": s.auth.new_code()})
+        link = s.auth.new_code()
+        cookie = browser.cookies["mic2md_session"]
+        with program.stream("GET", "/api/events") as a, browser.stream("GET", "/api/events") as b:
+            lines = [a.iter_lines(), b.iter_lines()]
+            assert [next(i) for i in lines] == ["data: x"] * 2
+            began = time.monotonic()
+            answer = browser.post("/api/key/rotate", headers={"X-Mic2md": "1"})
+            assert [list(i) for i in lines] == [[""], [""]]  # both end, properly
+            assert time.monotonic() - began < 2
+        new = answer.json()["key"]
+        assert answer.status_code == 200 and new != old and settings.api_key() == new
+        # The browser that asked stays signed in; everything old is refused.
+        assert browser.cookies["mic2md_session"] != cookie
+        assert browser.get("/api/tags").status_code == 200
+        assert program.get("/api/tags").status_code == 401
+        old_cookie = {"Cookie": f"mic2md_session={cookie}"}
+        assert (
+            httpx.get(
+                f"{program.base_url}/api/tags", headers=old_cookie, trust_env=False
+            ).status_code
+            == 401
+        )
+        assert program.get("/login", params={"code": link}).status_code == 403
+        program.headers["Authorization"] = f"Bearer {new}"
+        with program.stream("GET", "/api/events") as c:
+            assert next(c.iter_lines()) == "data: x"
+        # A second `mic2md web` reads the new key from the file and is recognized.
+        assert running.login_code(s.port, Auth(settings.api_key()), 60)
+
+
+def test_stream_of_a_request_that_was_let_in_with_the_old_key_does_not_start(tmp_path):
+    """The key can be replaced between the check of a request and the start of its stream."""
+
+    auths = []
+
+    def prepare(app):
+        @app.get("/api/events")
+        async def stream():
+            async def source():
+                yield "data: x\n\n"
+                await asyncio.sleep(3600)
+
+            auths[0].rotate("f" * 64)
+            return StreamingResponse(app.state.lifecycle.stream(source()))
+
+    with _serve(tmp_path, prepare=prepare) as s:
+        auths.append(s.auth)
+        began = time.monotonic()
+        httpx.get(
+            f"http://127.0.0.1:{s.port}/api/events",
+            headers={"Authorization": f"Bearer {KEY}"},
+            trust_env=False,
+            timeout=5,
+        )
+        assert time.monotonic() - began < 2
 
 
 def test_ctrl_c_during_the_search_index_build(tmp_path):

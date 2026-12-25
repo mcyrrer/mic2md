@@ -8,7 +8,7 @@ import re
 import secrets
 import stat
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 KEY_FILE = "api-key"
@@ -19,15 +19,18 @@ class KeyFileError(RuntimeError):
     """The key file exists but can't be trusted or used; the message says what to do."""
 
 
-def config_dir() -> Path:
-    """``$MIC2MD_CONFIG_DIR``, else ``$XDG_CONFIG_HOME/mic2md``, else ``~/.config/mic2md``.
-
-    Created if missing, readable only by the user."""
+def config_path() -> Path:
+    """``$MIC2MD_CONFIG_DIR``, else ``$XDG_CONFIG_HOME/mic2md``, else ``~/.config/mic2md``. Not
+    created here."""
     if override := os.environ.get("MIC2MD_CONFIG_DIR"):
-        path = Path(override).expanduser()
-    else:
-        base = os.environ.get("XDG_CONFIG_HOME")
-        path = (Path(base).expanduser() if base else Path.home() / ".config") / "mic2md"
+        return Path(override).expanduser()
+    base = os.environ.get("XDG_CONFIG_HOME")
+    return (Path(base).expanduser() if base else Path.home() / ".config") / "mic2md"
+
+
+def config_dir() -> Path:
+    """:func:`config_path`, created if missing, readable only by the user."""
+    path = config_path()
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     return path
 
@@ -57,22 +60,43 @@ def api_key(warn: Callable[[str], None] = lambda message: None) -> str:
     return _read_key(path, warn)
 
 
-def _create_key(path: Path) -> None:
-    """Write a new key, unless another process gets there first.
+def rotate_key() -> str:
+    """Replace the key with a new one, in one step, and return it. Raises OSError, or
+    :class:`KeyFileError`, with the old key still in place. A server that is running has to be told
+    itself (``Auth.rotate``)."""
+    path = key_path()
+    if path.is_dir():
+        raise KeyFileError(f"{path} is a folder. Delete it.")
+    key = secrets.token_hex(32)
+    with _key_file(path, key) as tmp:
+        os.replace(tmp, path)
+    return key
 
-    The key is complete and private (mkstemp uses mode 0600) before the name exists, and ``link``
-    never replaces an existing file.
-    """
+
+def _create_key(path: Path) -> None:
+    """Write a new key, unless another process gets there first: ``link`` never replaces an
+    existing file."""
+    with (
+        _key_file(path, secrets.token_hex(32)) as tmp,
+        contextlib.suppress(FileExistsError),
+    ):
+        os.link(tmp, path)
+
+
+@contextlib.contextmanager
+def _key_file(path: Path, key: str) -> Iterator[str]:
+    """A temp file with the key, complete and private (mkstemp uses mode 0600) before it gets its
+    name."""
     fd, tmp = tempfile.mkstemp(prefix=KEY_FILE + ".", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="ascii") as fh:
-            fh.write(secrets.token_hex(32) + "\n")
+            fh.write(key + "\n")
             fh.flush()
             os.fsync(fh.fileno())
-        with contextlib.suppress(FileExistsError):
-            os.link(tmp, path)
+        yield tmp
     finally:
-        os.unlink(tmp)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
 
 
 def _read_key(path: Path, warn: Callable[[str], None]) -> str:

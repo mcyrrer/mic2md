@@ -9,7 +9,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
@@ -21,13 +21,14 @@ from rich.live import Live
 from rich.markup import escape
 from rich.rule import Rule
 from rich.table import Table
+from typer.core import TyperGroup
 
-from mic2md import __version__, index, keys, llm, models, pipeline
+from mic2md import __version__, index, keys, llm, models, pipeline, preferences
 from mic2md import engine as engine_module
 from mic2md.audio import MicStream, list_input_devices
 from mic2md.engine import AlreadyRecording, RecordingConfig, RecordingEngine
 from mic2md.pipeline import LlmConfig
-from mic2md.transcriber import read_glossary, word_key
+from mic2md.transcriber import GLOSSARY_FILE, read_glossary, word_key
 from mic2md.ui import LiveView, LlmProgress, highlight_uncertain
 from mic2md.writer import (
     DEFAULT_TYPE,
@@ -53,7 +54,37 @@ from mic2md.yaml_values import read_values
 # The UI goes to stderr so stdout can be piped (e.g. `mic2md | pbcopy`).
 console = Console(stderr=True)
 
+_SAVED_KEY = "mic2md.saved"
+
+
+class SettingsGroup(TyperGroup):
+    """Gives every command the saved settings as Click's ``default_map``: they come after options
+    and environment variables, and before the defaults in the code."""
+
+    def make_context(self, info_name, args, parent=None, **extra):
+        saved = preferences.load()
+        for problem in saved.problems:
+            console.print(f"[yellow]⚠[/] {escape(str(problem))}", soft_wrap=True)
+        params = {
+            s.param: saved.values[s.name]
+            for s in preferences.SETTINGS.values()
+            if s.param and s.name in saved.values
+        }
+        if "calendar" in saved.values:
+            params["no_calendar"] = not saved.values["calendar"]
+        # A command gets a setting where it reads the environment variable: `polish --lang` has
+        # none, since a default must not override the language in the file.
+        extra["default_map"] = params | {
+            name: {p.name: params[p.name] for p in command.params if p.envvar and p.name in params}
+            for name, command in self.commands.items()
+        }
+        ctx = super().make_context(info_name, args, parent, **extra)
+        ctx.meta[_SAVED_KEY] = saved  # shared with the commands' contexts
+        return ctx
+
+
 app = typer.Typer(
+    cls=SettingsGroup,
     add_completion=False,
     no_args_is_help=False,
     rich_markup_mode="rich",
@@ -139,7 +170,6 @@ AllowCloudOpt = Annotated[
         help="Let this run send sensitive sessions to a cloud LLM without asking.",
     ),
 ]
-GLOSSARY_FILE = "glossary.txt"
 GlossaryOpt = Annotated[
     Path | None,
     typer.Option(
@@ -201,9 +231,55 @@ SHARED_OPTIONS = (
 )
 
 
+def _source(ctx: typer.Context, name: str) -> str | None:
+    # As a name: ParameterSource lives in click or in typer's private copy of it.
+    return getattr(ctx.get_parameter_source(name), "name", None)
+
+
 def _from_command_line(ctx: typer.Context, name: str) -> bool:
-    # Compared by name: ParameterSource lives in click or in typer's private copy of it.
-    return getattr(ctx.get_parameter_source(name), "name", None) == "COMMANDLINE"
+    return _source(ctx, name) == "COMMANDLINE"
+
+
+def _saved(ctx: typer.Context) -> preferences.Saved:
+    return ctx.meta.get(_SAVED_KEY) or preferences.Saved()
+
+
+def _fixed_settings(ctx: typer.Context) -> dict[str, preferences.Fixed]:
+    """The settings that an option or an environment variable decides in this run, for the server
+    and `mic2md settings`."""
+    contexts = [ctx, *([ctx.parent] if ctx.parent else [])]
+
+    def given(param: str) -> preferences.Fixed | None:
+        for name, source in (("COMMANDLINE", "flag"), ("ENVIRONMENT", "variable")):
+            for c in contexts:
+                if _source(c, param) == name:
+                    value = c.params[param]
+                    return preferences.Fixed(getattr(value, "value", value), source)
+        return None
+
+    fixed = {
+        s.name: found
+        for s in preferences.SETTINGS.values()
+        if s.param and (found := given(s.param))
+    }
+    if found := given("no_calendar"):
+        fixed["calendar"] = preferences.Fixed(not found.value, found.source)
+    if found := given("llm_model"):
+        fixed |= {f"llm_model_{backend}": found for backend in llm.BACKENDS}
+    if found := given("model_path"):
+        fixed |= {
+            f"whisper_model_{lang}": preferences.Fixed(Path(found.value).stem, found.source)
+            for lang in models.REGISTRY
+        }
+    elif found := given("model_size"):
+        # One size for every language, though it only exists for one of them.
+        fixed |= {
+            f"whisper_model_{lang}": preferences.Fixed(
+                found.value if found.value in sizes else None, found.source
+            )
+            for lang, sizes in models.REGISTRY.items()
+        }
+    return fixed
 
 
 def _inherit(ctx: typer.Context, name: str, value):
@@ -1074,6 +1150,11 @@ def main(
     ] = None,
 ) -> None:
     """Record from the microphone until Ctrl+C, then polish and summarize (like `summarize`)."""
+    if _source(ctx, "threshold") == "DEFAULT_MAP" and _source(ctx, "vad") in (
+        "COMMANDLINE",
+        "ENVIRONMENT",
+    ):
+        threshold = None  # it implies energy, so a saved one would undo `--vad silero`
     opts = RecordOptions(
         session_type=session_type or DEFAULT_TYPE,
         lang=lang,
@@ -1095,6 +1176,7 @@ def main(
         tags=tags,
         sensitive=sensitive,
         allow_cloud=allow_cloud,
+        whisper_models=_saved(ctx).whisper_models(),
     )
     if ctx.invoked_subcommand is not None:
         # The converted values (Path, enums), not the raw strings in ctx.params.
@@ -1160,6 +1242,7 @@ class RecordOptions:
     tags: str = ""
     sensitive: bool = False
     allow_cloud: bool = False
+    whisper_models: dict[str, str] = field(default_factory=dict)  # saved sizes, by language
 
 
 def _done() -> None:
@@ -1228,7 +1311,8 @@ def _record(
     the raw transcript was kept. Exits when nothing was said.
     """
     language = opts.lang.value
-    model_size, model_path, no_llm = opts.model_size, opts.model_path, opts.no_llm
+    model_size = opts.model_size or opts.whisper_models.get(language)
+    model_path, no_llm = opts.model_path, opts.no_llm
     cfg = LlmConfig(backend.value, llm_model, ollama_url)
     if not no_llm:
         # Asked before recording: the fullscreen view can't prompt. A yes also covers the summary
@@ -1427,7 +1511,7 @@ def polish(
     if not drop_gaps(polish_source(file, text).text):
         console.print("[red]No transcript found in file.[/]")
         raise typer.Exit(1)
-    cfg = LlmConfig(backend.value, llm_model or llm.default_model(backend.value), ollama_url)
+    cfg = LlmConfig(backend.value, llm_model or _saved(ctx).llm_model(backend.value), ollama_url)
     result = None
     if (allowed := _may_send(meta, cfg, allow_cloud)) is not None:
         result = _process(
@@ -1663,7 +1747,7 @@ def summarize(
     """
     lang = _inherit(ctx, "lang", lang)
     backend = _inherit(ctx, "backend", backend)
-    llm_model = _inherit(ctx, "llm_model", llm_model) or llm.default_model(backend.value)
+    llm_model = _inherit(ctx, "llm_model", llm_model) or _saved(ctx).llm_model(backend.value)
     ollama_url = _inherit(ctx, "ollama_url", ollama_url)
     output_dir = _inherit(ctx, "output_dir", output_dir).expanduser().resolve()
     terms = _glossary_terms(_inherit(ctx, "glossary", glossary), output_dir)
@@ -1844,7 +1928,7 @@ def tag(
     --all skips sensitive sessions unless you add --allow-cloud.
     """
     backend = _inherit(ctx, "backend", backend)
-    llm_model = _inherit(ctx, "llm_model", llm_model) or llm.default_model(backend.value)
+    llm_model = _inherit(ctx, "llm_model", llm_model) or _saved(ctx).llm_model(backend.value)
     ollama_url = _inherit(ctx, "ollama_url", ollama_url)
     output_dir = _inherit(ctx, "output_dir", output_dir).expanduser()
     allow_cloud = _inherit(ctx, "allow_cloud", allow_cloud)
@@ -1949,6 +2033,7 @@ def web(
     ollama_url: Annotated[
         str, typer.Option("--ollama-url", envvar="OLLAMA_HOST", help="Ollama server URL.")
     ] = llm.DEFAULT_URL,
+    glossary: GlossaryOpt = None,
 ) -> None:
     """Serve your sessions as a web page and an API on 127.0.0.1 (Ctrl+C stops it).
 
@@ -1963,10 +2048,12 @@ def web(
     from mic2md.server import app as server
     from mic2md.server import running
     from mic2md.server.auth import CODE_TTL_S, PRINTED_CODE_TTL_S, Auth
+    from mic2md.server.preferences import LiveSettings
 
-    backend = _inherit(ctx, "backend", backend)
-    llm_model = _inherit(ctx, "llm_model", llm_model) or llm.default_model(backend.value)
-    ollama_url = _inherit(ctx, "ollama_url", ollama_url)
+    # Backend, model and address are read from the context, with where they come from: what no
+    # option or variable decides can be changed while the server runs.
+    settings_now = LiveSettings(_fixed_settings(ctx))
+    glossary = _inherit(ctx, "glossary", glossary)
     output_dir = _inherit(ctx, "output_dir", output_dir).expanduser()
     if not output_dir.is_dir():
         console.print(f"[red]No such folder:[/] {output_dir}")
@@ -2002,7 +2089,12 @@ def web(
         raise typer.Exit(1) from e
     with sock:
         port = sock.getsockname()[1]
-        deps = server.Deps(auth, backend.value, llm_model, ollama_url)
+        deps = server.Deps(
+            auth,
+            settings=settings_now,
+            glossary=glossary.expanduser() if glossary else None,
+            new_key=settings.rotate_key,
+        )
         web_app = server.create_app(output_dir, port=port, deps=deps)
         url = f"http://127.0.0.1:{port}"
         where = escape(str(output_dir))
@@ -2028,6 +2120,71 @@ def list_models() -> None:
             cached = (models.cache_dir() / spec.local_file).exists()
             table.add_row(language, size + default, spec.repo, "[green]✔[/]" if cached else "")
     console.print(table)
+
+
+settings_app = typer.Typer(help="Show or change your saved settings.")
+
+
+@settings_app.callback(invoke_without_command=True)
+def show_settings(ctx: typer.Context) -> None:
+    """Show your settings and where each comes from, or change one.
+
+    They are saved in settings.json in the config folder and used by every command and by
+    `mic2md web`. An option or an environment variable goes before a saved value.
+    """
+    if ctx.invoked_subcommand is not None:
+        return
+    root = ctx.find_root()
+    if _source(root, "model_path") in ("COMMANDLINE", "ENVIRONMENT"):
+        console.print("[dim]A model file (--model-path) is used for every language.[/]")
+    sources = {"flag": "option", "variable": "environment", "file": "saved", "default": "default"}
+    path = escape(str(preferences.settings_path()))
+    console.print(f"[dim]Saved in {path}[/]", highlight=False, soft_wrap=True)
+    table = Table(show_edge=False)
+    for col in ("Setting", "Value", "From"):
+        table.add_column(col)
+    for name, (value, source) in _saved(root).effective(_fixed_settings(root)).items():
+        if name == "output_dir":
+            value = value or DEFAULT_OUTPUT_DIR
+        elif name == "ollama_url":
+            value = preferences.shown_url(str(value))
+        elif name.startswith("llm_model_"):
+            value = value or llm.default_model(name.removeprefix("llm_model_"))
+        elif name.startswith("whisper_model_"):
+            value = value or models.DEFAULT_SIZE[name.removeprefix("whisper_model_")]
+        shown = "" if value is None else str(value)
+        shown = shown.lower() if isinstance(value, bool) else shown
+        dim = "dim" if source == "default" else ""
+        table.add_row(name, escape(shown), sources[source], style=dim)
+    console.print(table)
+
+
+def _change_setting(name: str, text: str | None) -> None:
+    try:
+        value = None if text is None else preferences.from_text(name, text)
+        changed = preferences.change({name: value})
+    except (ValueError, preferences.SettingsError) as e:
+        console.print(f"[red]Not saved.[/] {escape(str(e))}", soft_wrap=True)
+        raise typer.Exit(2 if isinstance(e, ValueError) else 1) from None
+    console.print("[green]✔ Saved[/]" if changed else "[dim]It was so already.[/]")
+
+
+SettingName = Annotated[str, typer.Argument(metavar="SETTING", help="A name from the list.")]
+
+
+@settings_app.command("set")
+def set_setting(name: SettingName, value: str) -> None:
+    """Save a setting, e.g. [bold]mic2md settings set language sv[/]."""
+    _change_setting(name, value)
+
+
+@settings_app.command("unset")
+def unset_setting(name: SettingName) -> None:
+    """Go back to the default."""
+    _change_setting(name, None)
+
+
+app.add_typer(settings_app, name="settings")
 
 
 # Short names. short_help is for the command list; `mic2md s --help` shows the full help.

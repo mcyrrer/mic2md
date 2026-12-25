@@ -13,10 +13,11 @@ import pytest
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
-from mic2md import cli, index, llm
+from mic2md import cli, index, llm, models
 from mic2md.server import app as server
 from mic2md.server import markdown, sessions
 from mic2md.server.auth import Auth
+from mic2md.server.schemas import ErrorDetail
 from mic2md.writer import SessionType, raw_path, session_path, write_final
 
 KEY = "0123456789abcdef" * 4
@@ -66,6 +67,7 @@ def auth():
 
 def _client(out, auth, static, headers=None, **deps):
     deps.setdefault("check_llm", lambda *a, **k: None)
+    deps.setdefault("list_devices", lambda: [(0, "Built-in", True)])
     app = server.create_app(out, port=PORT, deps=server.Deps(auth=auth, static_dir=static, **deps))
 
     # Stands in for the writing calls that come later.
@@ -333,6 +335,8 @@ def test_missing_ui_says_so(out, auth, tmp_path):
 
 
 def test_status(client, out):
+    path = models.cache_dir() / models.get_spec("en").local_file
+    path.touch()
     body = client.get("/api/status").json()
     assert body.pop("version")
     assert body == {
@@ -341,8 +345,10 @@ def test_status(client, out):
         "model": llm.DEFAULT_MODEL,
         "cloud": False,
         "llm_ok": True,
+        "llm_code": "",
         "llm_message": "",
         "recording": False,
+        "problems": [],
     }
 
 
@@ -373,16 +379,18 @@ def test_llm_status_does_not_wait_for_a_slow_check():
     assert time.monotonic() - began < 2 and len(calls) == 1
     release.set()
     for _ in range(100):
-        if status.get() == (True, ""):
+        if status.get()[0]:
             break
-    assert status.get() == (True, "") and len(calls) == 1
+    assert status.get() == (True, ErrorDetail(code="", message="")) and len(calls) == 1
 
 
 def test_llm_status_survives_an_unexpected_error():
     def check():
         raise ValueError("odd")
 
-    assert server.LlmStatus(check).get() == (False, "The LLM check failed (ValueError).")
+    ok, problem = server.LlmStatus(check).get()
+    assert not ok and problem.code == "llm_failed"
+    assert problem.message == "The LLM check failed (ValueError)."
 
 
 # --- the list ---
@@ -878,7 +886,8 @@ def test_cli_opens_the_browser_and_takes_llm_options(out, tmp_path, monkeypatch)
     code = opened[0].split("=")[1]
     assert code not in result.output  # only the browser gets it
     assert seen[0].auth.redeem(code)
-    assert (seen[0].backend, seen[0].model) == ("claude", "sonnet")
+    cfg = seen[0].llm_config()
+    assert (cfg.backend, cfg.model) == ("claude", "sonnet")
 
 
 def _raw_request(port, head):

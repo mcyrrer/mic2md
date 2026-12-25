@@ -27,6 +27,8 @@ HALLUCINATIONS = {
     "svensktextning",
 }
 
+GLOSSARY_FILE = "glossary.txt"  # in the output folder
+
 # Whisper's prompt holds about 224 tokens; leave room for the previous sentence.
 MAX_VOCABULARY_CHARS = 600
 PREVIOUS_CHARS = 200
@@ -105,9 +107,14 @@ def split_uncertain(text: str) -> tuple[str, list[str]]:
 
 
 def read_glossary(path: Path) -> list[str]:
+    """:func:`glossary_terms` of a file."""
+    return glossary_terms(path.read_text(encoding="utf-8"))
+
+
+def glossary_terms(text: str) -> list[str]:
     """One term per line; blank lines and ``#`` comments are skipped, duplicates dropped."""
     terms: list[str] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         term = " ".join(line.split())
         if term and not term.startswith("#") and term not in terms:
             terms.append(term)

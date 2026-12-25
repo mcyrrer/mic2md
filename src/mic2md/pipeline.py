@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, get_args
 
-from mic2md import actions, index, llm
+from mic2md import actions, index, llm, templates
 from mic2md.llm import Cancelled
 from mic2md.locks import file_lock
 from mic2md.writer import (
@@ -450,15 +450,23 @@ class _Run:
         return ", ".join(str(len(items)) for items in actions.read(self._read_again()))
 
     def _summary(self, text: str, meta: dict[str, str]) -> str:
+        kind = session_type(meta)
+        own = {}
+        try:
+            if template := templates.own(kind):
+                own["template"] = template
+        except templates.TemplateError as e:
+            self.emit("message", "summary", f"{e} The built-in instructions are used.")
         summary = llm.summarize(
             self.transcript("summary", text),
             meeting=meta.get("meeting", ""),
             participants=meta.get("participants", ""),
             terms=self.terms,
             notes=extract_notes(text),
-            session_type=session_type(meta).value,
+            session_type=kind.value,
             # So that nothing is said twice in the document.
             actions_listed="actions_model" in meta or bool(extract_actions(text)),
+            **own,
             **self._options("summary", meta),
         )
         with file_lock(self.path, timeout=30.0):

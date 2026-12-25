@@ -23,12 +23,26 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import Receive, Scope, Send
 
 from mic2md import __version__, llm
+from mic2md.audio import list_input_devices
+from mic2md.pipeline import LlmConfig
 from mic2md.search import SearchIndex
-from mic2md.server import actions, auth, errors, export, importing, search, sessions
+from mic2md.server import (
+    actions,
+    auth,
+    errors,
+    export,
+    importing,
+    preferences,
+    readiness,
+    search,
+    sessions,
+    texts,
+)
 from mic2md.server.auth import AccessMiddleware, Auth, is_api
 from mic2md.server.lifecycle import Lifecycle, Server
 from mic2md.server.limits import BodyLimitMiddleware
-from mic2md.server.schemas import ErrorBody, Status
+from mic2md.server.preferences import LiveSettings
+from mic2md.server.schemas import ErrorBody, ErrorDetail, Status
 
 STATIC_DIR = Path(__file__).with_name("static")
 # With nosniff, a script with the wrong type doesn't run; don't depend on the system's table.
@@ -47,34 +61,62 @@ class Deps:
     static_dir: Path = STATIC_DIR
     check_llm: Callable[..., None] = llm.check
     is_recording: Callable[[], bool] = field(default=lambda: False)
+    settings: LiveSettings | None = None  # None: the backend, model and address above, for good
+    glossary: Path | None = None  # None: glossary.txt in the output folder
+    new_key: Callable[[], str] | None = None  # saves a new API key; None: it can't be replaced
+    list_devices: Callable[[], readiness.Devices] = list_input_devices
+
+    def llm_config(self) -> LlmConfig:
+        """The LLM as the settings are now. Whoever sends text takes this once, and sends nothing if
+        it isn't what the user was shown."""
+        if self.settings is not None:
+            return self.settings.llm_config()
+        return LlmConfig(self.backend, self.model, self.llm_url)
+
+
+_CHECKING = ErrorDetail(code="llm_checking", message="Still checking whether the LLM is available.")
 
 
 class LlmStatus:
     """Whether the LLM can be used, checked in a thread and remembered for a while.
 
-    ``get`` never waits longer than ``wait`` seconds, however long the check takes."""
+    ``get`` never waits longer than ``wait`` seconds, however long the check takes. What was found
+    only counts while ``subject()`` is the same, i.e. for one LLM."""
 
-    def __init__(self, check: Callable[[], None], ttl: float = 10.0, wait: float = 1.5) -> None:
-        self._check, self._ttl, self._wait = check, ttl, wait
+    def __init__(
+        self,
+        check: Callable[[], None],
+        ttl: float = 10.0,
+        wait: float = 1.5,
+        subject: Callable[[], object] = lambda: None,
+    ) -> None:
+        self._check, self._ttl, self._wait, self._subject = check, ttl, wait, subject
         self._lock = threading.Lock()
-        self._result: tuple[bool, str] | None = None
+        self._about: object = None
+        self._result: tuple[bool, ErrorDetail] | None = None
         self._at = 0.0
         self._running: threading.Event | None = None
 
     def _run(self, done: threading.Event) -> None:
         try:
             self._check()
-            result = (True, "")
+            result = (True, ErrorDetail(code="", message=""))
         except llm.LLMError as e:
-            result = (False, str(e))
+            result = (False, ErrorDetail(code=e.code, message=str(e)))
         except Exception as e:  # e.g. something other than Ollama answers on that port
-            result = (False, f"The LLM check failed ({type(e).__name__}).")
+            message = f"The LLM check failed ({type(e).__name__})."
+            result = (False, ErrorDetail(code="llm_failed", message=message))
         with self._lock:
+            if self._running is not done:  # about another LLM than the one in use now
+                return
             self._result, self._at, self._running = result, time.monotonic(), None
         done.set()
 
-    def get(self) -> tuple[bool, str]:
+    def get(self) -> tuple[bool, ErrorDetail]:
+        subject = self._subject()
         with self._lock:
+            if subject != self._about:
+                self._about, self._result, self._running = subject, None, None
             if self._result is not None and time.monotonic() - self._at < self._ttl:
                 return self._result
             if self._running is None:
@@ -83,28 +125,35 @@ class LlmStatus:
             done = self._running
         done.wait(self._wait)
         with self._lock:
-            return self._result or (False, "Still checking whether the LLM is available.")
+            return self._result or (False, _CHECKING)
 
 
-def _status_router(output_dir: Path, deps: Deps) -> APIRouter:
+def _status_router(output_dir: Path, deps: Deps, settings: LiveSettings) -> APIRouter:
     router = APIRouter(prefix="/api")
-    llm_status = LlmStatus(
-        lambda: deps.check_llm(deps.llm_url, deps.model, timeout=1.0, backend=deps.backend)
-    )
+
+    def check() -> None:
+        cfg = deps.llm_config()
+        deps.check_llm(cfg.url, cfg.model, timeout=1.0, backend=cfg.backend)
+
+    llm_status = LlmStatus(check, subject=deps.llm_config)
+    microphones = readiness.Microphones(deps.list_devices)
 
     @router.get("/status")
     def status() -> Status:
-        """The server's settings, and whether the LLM can be used."""
-        ok, message = llm_status.get()
+        """Where text goes now, whether the LLM can be used, and what else is missing."""
+        cfg = deps.llm_config()
+        ok, problem = llm_status.get()
         return Status(
             version=__version__,
             output_dir=str(output_dir),
-            backend=deps.backend,
-            model=deps.model,
-            cloud=llm.leaves_machine(deps.backend, deps.model, deps.llm_url),
+            backend=cfg.backend,
+            model=cfg.model,
+            cloud=llm.leaves_machine(cfg.backend, cfg.model, cfg.url),
             llm_ok=ok,
-            llm_message=message,
+            llm_code=problem.code,
+            llm_message=problem.message,
             recording=deps.is_recording(),
+            problems=readiness.problems(settings, cfg, None if ok else problem, microphones),
         )
 
     return router
@@ -148,6 +197,7 @@ def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
     )
     app.state.lifecycle = Lifecycle()
     errors.install(app)
+    settings = deps.settings or LiveSettings.always(deps.llm_config())
     store = sessions.SessionStore(output_dir)
     app.state.search = SearchIndex(output_dir)  # refresh() it after deleting a session
     app.state.lifecycle.on_start(app.state.search.start)
@@ -155,13 +205,16 @@ def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
     # Only for openapi.json: the middleware does the checking.
     documented = [Depends(HTTPBearer(auto_error=False, description="The key in the key file."))]
     for router in (
-        _status_router(output_dir, deps),
+        _status_router(output_dir, deps, settings),
+        preferences.create_router(settings),
+        texts.create_router(texts.GlossaryFile(output_dir, deps.glossary)),
         sessions.create_router(store),
         actions.create_router(store),
         search.create_router(store, app.state.search),
         importing.create_router(store),
         export.create_router(store),
         auth.create_code_router(deps.auth),
+        auth.create_key_router(deps.auth, deps.new_key),
     ):
         app.include_router(router, dependencies=documented)
     app.include_router(auth.create_router(deps.auth, port))

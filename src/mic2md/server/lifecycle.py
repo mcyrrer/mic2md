@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from typing import TypeVar
@@ -11,6 +12,10 @@ import uvicorn
 
 T = TypeVar("T")
 _END = object()
+# For the request that is being answered: set when the key or cookie it came with stops working.
+REVOKED: contextvars.ContextVar[asyncio.Event | None] = contextvars.ContextVar(
+    "mic2md_revoked", default=None
+)
 log = logging.getLogger("mic2md.server")
 
 
@@ -59,9 +64,11 @@ class Lifecycle:
         self._streams_end.set()
 
     async def stream(self, source: AsyncGenerator[T, None]) -> AsyncGenerator[T, None]:
-        """``source`` for a ``StreamingResponse``, ending when the server stops. Without this an
-        open stream keeps the server from stopping."""
-        end = asyncio.ensure_future(self._streams_end.wait())
+        """``source`` for a ``StreamingResponse``, ending when the server stops or gets a new API
+        key. Without this an open stream keeps the server from stopping."""
+        revoked = REVOKED.get()
+        ends = [self._streams_end, *([revoked] if revoked else [])]
+        end = asyncio.ensure_future(_any(ends))
         item = None
         try:
             while True:
@@ -76,6 +83,15 @@ class Lifecycle:
                 item.cancel()
                 await asyncio.wait({item})
             await source.aclose()
+
+
+async def _any(events: list[asyncio.Event]) -> None:
+    waits = {asyncio.ensure_future(event.wait()) for event in events}
+    try:
+        await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for wait in waits:
+            wait.cancel()
 
 
 async def _next(source: AsyncGenerator[T, None]) -> T | object:

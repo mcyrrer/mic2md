@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import logging
 import secrets
 import threading
 import time
+from collections.abc import Callable
 from typing import Annotated
 
 from fastapi import APIRouter, Query, Request
@@ -17,7 +19,9 @@ from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from mic2md.server.errors import ApiError, error_response, status_response
-from mic2md.server.schemas import LoginCode
+from mic2md.server.lifecycle import REVOKED
+from mic2md.server.schemas import ErrorBody, LoginCode, NewKey
+from mic2md.settings import KeyFileError
 
 COOKIE = "mic2md_session"
 WRITE_HEADER = "x-mic2md"
@@ -46,13 +50,26 @@ class Auth:
     """The API key, and what is derived from it."""
 
     def __init__(self, key: str) -> None:
+        self._codes: dict[str, float] = {}  # one-time code → when it expires
+        self._lock = threading.Lock()
+        self.revoked = asyncio.Event()
+        self._use(key)
+
+    def _use(self, key: str) -> None:
         if len(key) < 32:
             raise ValueError("The API key is too short.")
         self.key = key
-        self._codes: dict[str, float] = {}  # one-time code → when it expires
-        self._lock = threading.Lock()
-
         self._start = secrets.token_hex(32)
+
+    def rotate(self, key: str) -> None:
+        """Go over to a new key. The old one, every cookie and every sign-in link stop working, and
+        ``revoked`` ends the streams that were opened with them. Call it in the event loop, so that
+        no request is halfway through its check."""
+        with self._lock:
+            self._use(key)
+            self._codes.clear()
+        before, self.revoked = self.revoked, asyncio.Event()
+        before.set()
 
     def _mac(self, purpose: str, value: str) -> str:
         """Each purpose has its own prefix, so a MAC made for one is worthless for another."""
@@ -130,6 +147,7 @@ class AccessMiddleware:
         else:
             cookie = HTTPConnection(scope).cookies.get(COOKIE, "")
             allowed, by_cookie = self.auth.cookie_ok(cookie), True
+        REVOKED.set(self.auth.revoked)  # of the key that was just checked
         if not allowed:
             return status_response(401, {"WWW-Authenticate": "Bearer"})
         if by_cookie and scope["method"] not in _READ_METHODS and headers.get(WRITE_HEADER) != "1":
@@ -172,6 +190,10 @@ class AccessMiddleware:
             await status_response(500)(scope, receive, send_with_headers)
 
 
+def _set_cookie(response: Response, auth: Auth) -> None:
+    response.set_cookie(COOKIE, auth.cookie, httponly=True, samesite="strict", path="/")
+
+
 def create_router(auth: Auth, port: int) -> APIRouter:
     router = APIRouter()
 
@@ -190,8 +212,40 @@ def create_router(auth: Auth, port: int) -> APIRouter:
                 status_code=403,
             )
         response = RedirectResponse("/", status_code=303)
-        response.set_cookie(COOKIE, auth.cookie, httponly=True, samesite="strict", path="/")
+        _set_cookie(response, auth)
         return response
+
+    return router
+
+
+def create_key_router(auth: Auth, new_key: Callable[[], str] | None) -> APIRouter:
+    """``new_key`` saves a new key and returns it; None if the key doesn't come from the file."""
+    router = APIRouter(prefix="/api")
+    one_at_a_time = asyncio.Lock()
+
+    @router.post("/key/rotate", responses={409: {"model": ErrorBody}})
+    async def rotate_key(request: Request, response: Response) -> NewKey:
+        """Replace the API key. The old key and all signed-in browsers stop working at once, but
+        the browser that asks gets a new cookie."""
+        if new_key is None:
+            raise ApiError(409, "locked", "The key was given when the server was started.")
+        used = auth.revoked
+        async with one_at_a_time:
+            if used.is_set():  # another request was first, and this one's key is void
+                raise ApiError(401, "unauthorized", "The key has already been replaced.")
+            try:
+                key = await asyncio.to_thread(new_key)
+            except KeyFileError as e:
+                raise ApiError(409, "not_saved", "The key file can't be replaced.") from e
+            except OSError as e:
+                reason = e.strerror or "disk error"
+                raise ApiError(
+                    409, "not_saved", f"The new key could not be saved ({reason})."
+                ) from e
+            auth.rotate(key)
+        if request.scope[BY_COOKIE]:
+            _set_cookie(response, auth)
+        return NewKey(key=key)
 
     return router
 

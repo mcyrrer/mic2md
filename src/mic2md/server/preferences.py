@@ -1,0 +1,106 @@
+"""The settings: what applies now, and changing them through the API."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Annotated
+
+from fastapi import APIRouter, Body
+
+from mic2md import preferences
+from mic2md.pipeline import LlmConfig
+from mic2md.preferences import SETTINGS, Fixed, Saved, Source
+from mic2md.server.errors import ApiError
+from mic2md.server.schemas import ErrorBody, SettingProblem, Settings, SettingsChange
+
+API_SETTINGS = [s for s in SETTINGS.values() if s.api]
+
+
+class LiveSettings:
+    """The settings of a running server: what it was started with, else the file as it is now.
+
+    The file is read at every use, so a change made in the terminal counts at once too. Work that
+    sends text takes one :meth:`llm_config` and compares it with what the user was shown."""
+
+    def __init__(self, fixed: Mapping[str, Fixed] | None = None) -> None:
+        self.fixed = dict(fixed or {})
+
+    @classmethod
+    def always(cls, llm: LlmConfig) -> LiveSettings:
+        """With this LLM, as if it was given as options."""
+        fixed = {"backend": llm.backend, "ollama_url": llm.url}
+        fixed[f"llm_model_{llm.backend}"] = llm.model
+        return cls({name: Fixed(value, "flag") for name, value in fixed.items()})
+
+    def read(self) -> tuple[Saved, dict[str, tuple[object, Source]]]:
+        saved = preferences.load()
+        return saved, saved.effective(self.fixed)
+
+    def value(self, name: str) -> object:
+        """One setting; None means the default."""
+        return self.read()[1][name][0]
+
+    def llm_config(self) -> LlmConfig:
+        """Where text goes now, from one reading of the file."""
+        now = self.read()[1]
+        backend = str(now["backend"][0])
+        model = str(now[f"llm_model_{backend}"][0] or "") or Saved().llm_model(backend)
+        return LlmConfig(backend, model, str(now["ollama_url"][0]))
+
+
+def _answer(live: LiveSettings) -> Settings:
+    saved, now = live.read()
+    values = {s.name: now[s.name][0] for s in API_SETTINGS}
+    values["ollama_url"] = preferences.shown_url(str(values["ollama_url"]))
+    return Settings.model_construct(
+        **values,
+        sources={s.name: now[s.name][1] for s in API_SETTINGS},
+        locked={s.name: f.source for s in API_SETTINGS if (f := live.fixed.get(s.name))},
+        choices={s.name: list(s.choices) for s in API_SETTINGS if s.choices},
+        problems=[SettingProblem(key=p.key, message=p.message) for p in saved.problems],
+    )
+
+
+def _wanted(live: LiveSettings, changes: SettingsChange) -> dict[str, object]:
+    wanted = changes.model_dump(exclude_unset=True)
+    url = wanted.get("ollama_url")
+    if isinstance(url, str):
+        if url.strip() == preferences.shown_url(str(live.value("ollama_url"))):
+            del wanted["ollama_url"]  # sent back as it was shown, perhaps without its password
+        elif preferences.has_credentials(url):
+            raise ApiError(
+                422,
+                "invalid",
+                "ollama_url: an address with a user name or password can only be set with "
+                "OLLAMA_HOST or in settings.json.",
+            )
+    if locked := [name for name in wanted if name in live.fixed]:
+        given = {live.fixed[name].source for name in locked}
+        how = "an option" if given == {"flag"} else "an environment variable"
+        how = how if len(given) == 1 else "options and environment variables"
+        raise ApiError(
+            409, "locked", f"Decided by {how} when the server was started: {', '.join(locked)}."
+        )
+    return wanted
+
+
+def create_router(live: LiveSettings) -> APIRouter:
+    router = APIRouter(prefix="/api")
+
+    @router.get("/settings")
+    def get_settings() -> Settings:
+        """What applies now, and which settings can't be changed here."""
+        return _answer(live)
+
+    @router.patch("/settings", responses={409: {"model": ErrorBody}})
+    def change_settings(changes: Annotated[SettingsChange, Body()]) -> Settings:
+        """Save the settings that are given; `null` means the default. All of them, or none."""
+        try:
+            preferences.change(_wanted(live, changes))
+        except ValueError as e:
+            raise ApiError(422, "invalid", f"{e}.") from None
+        except preferences.SettingsError as e:
+            raise ApiError(409, "not_saved", str(e)) from None
+        return _answer(live)
+
+    return router
