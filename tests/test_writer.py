@@ -586,3 +586,33 @@ def test_speech_that_looks_like_a_note_stays_in_the_transcript(tmp_path):
     w.append("NOTE: buy milk", at=1.0)
     w.finalize(None, None, datetime(2026, 9, 23, 11))
     assert parse_document(w.path.read_text())[1] == "[00:00:01] Note: buy milk"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "---",
+        "---\n",
+        "---\na: b\n---",
+        "---\na: b\n---\nbody\n---\n",
+        "\ufeff---\na: b\n--- \t\nbody",
+        "\ufeff\n \n---\na: b\n---\nbody",
+        "\n" * 9000 + "---\na: b\n---\nbody",
+        " ---\na: b\n---\n",
+        "--- x\na: b\n---\n",
+        "----\na: b\n---\n",
+        "Text\n---\na: b\n---\n",
+        "---\na: b\nnever closed",
+        "---\na: b\n" + "line\n" * 5000,
+        "---\na: " + "b" * 4093 + "---\nc: d\n---\nbody",  # --- where a part begins, not a line
+        "---\na: " + "b" * 9000 + "\nc: d\n---\nbody" * 3,
+        "---\n<!-- x\n---\nbody",
+    ],
+)
+def test_front_matter_reads_the_same_from_a_file(tmp_path, text):
+    from mic2md.writer import read_front_matter, split_front_matter
+
+    path = tmp_path / "a.md"
+    path.write_text(text, encoding="utf-8")
+    assert read_front_matter(path) == split_front_matter(text)[0]

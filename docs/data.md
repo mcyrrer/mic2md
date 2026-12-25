@@ -49,7 +49,8 @@ Markdown file per recording session, plus a derived, fully-regenerated `index.md
   lock for every line, so a command that rewrites the file during a recording can't drop one.
 - **A line that can't be written is kept** in memory (`SessionWriter.unsaved`) and written together
   with the next one.
-- **Lock files** are in `<config_dir>/locks` and are deleted when released.
+- **Lock files** are in `<config_dir>/locks` and are deleted when released. `recording.lock` in the
+  config folder stays; it is empty, and only the lock on it means that something is recording.
 - **One value, one line.** `writer.render_front_matter` turns line breaks in a value into spaces
   and `<!--` into `<! --`, so a title from the calendar, an option or a pasted text can't add
   front matter keys or document markers.
@@ -94,7 +95,7 @@ read as logical components, each owning a slice of the data flow:
 | `mic2md reindex` | All files under `transcripts/` (and any flat or pre-type `transcripts/YYYY-MM/` legacy files, moved to `transcripts/meeting/`) | Migrated file layout + regenerated `index.md` |
 | `mic2md models` | Local model cache + static registry | Table printed to stderr (read-only, no file output) |
 
-Logical entities per component: **Recorder** manages audio frames in flight and the
+Logical entities per component: **RecordingEngine** manages audio frames in flight and the
 committed/pending text of the current session; **SessionWriter** owns the one Markdown
 file being built (append during recording, atomic overwrite at finalize); **index.py**
 owns `index.md` as a derived read-scan artifact; **llm.py** is a pure text-in/text-out
@@ -114,11 +115,11 @@ flowchart TD
     Segmenter -->|finished utterance\nnp.ndarray audio| Transcriber["Transcriber\n(whisper.cpp / pywhispercpp)"]
     Segmenter -->|in-progress buffer| PartialT["Transcriber (partial mode)\ngreedy, small audio_ctx"]
     PartialT -->|throwaway text| LiveView["LiveView\n(stderr, never saved)"]
-    Transcriber -->|text + uncertain words| Commit["Recorder.commit()"]
+    Transcriber -->|text + uncertain words| Commit["RecordingEngine._commit()"]
     Commit -->|mark_uncertain text, at=timestamp| Append["SessionWriter.append()\n(append-only, immediate)"]
     Append -->|writes| RawMd[("session .md\nfront matter + [HH:MM:SS] lines")]
 
-    CtrlC{{"Ctrl+C\n(KeyboardInterrupt)"}} --> Finish["Recorder.finish()\nre-commit pending + flush"]
+    CtrlC{{"Ctrl+C\nor stop()"}} --> Finish["RecordingEngine._finish()\nqueued frames + flush"]
     Finish --> Append
 
     RawMd -->|"pipeline.process_session()"| Polish["llm.polish()\nOllama / claude -p / copilot -p"]

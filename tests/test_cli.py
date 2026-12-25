@@ -295,125 +295,48 @@ def test_glossary_option_overrides_default_file(tmp_path):
     assert cli._glossary_terms(None, tmp_path / "missing") == []
 
 
-def test_detector_choice_and_fallback(monkeypatch):
-    from mic2md import cli, vad
-
-    assert cli._detector(cli.RecordOptions(vad=cli.Vad.energy)) is None
-    assert cli._detector(cli.RecordOptions(threshold=0.01)) is None
-    assert isinstance(cli._detector(cli.RecordOptions()), vad.SileroDetector)
-
-    def broken(*a, **k):
-        raise OSError("no model")
-
-    monkeypatch.setattr(vad, "SileroDetector", broken)
-    assert cli._detector(cli.RecordOptions()) is None
-
-
-def test_partials_are_fast_mode_and_rate_limited_by_their_own_cost(monkeypatch):
-    import numpy as np
-
-    from mic2md import cli
-
-    class FakeTranscriber:
-        def __init__(self):
-            self.calls = []
-
-        def transcribe(self, audio, prompt=None, partial=False):
-            self.calls.append(partial)
-            clock[0] += 0.5  # each partial "takes" 0.5 s
-            return "partial"
-
-    class FakeSeg:
-        in_speech = True
-
-        def current(self):
-            return np.zeros(cli.SAMPLE_RATE, np.float32)
-
-    clock = [100.0]
-    monkeypatch.setattr(cli.time, "monotonic", lambda: clock[0])
-    tr = FakeTranscriber()
-    rec = cli.Recorder(tr, FakeSeg(), writer=None, view=cli.LiveView("en", "m"))
-    rec.maybe_partial()
-    assert tr.calls == [True] and rec.view.partial == "partial"
-    clock[0] += 0.9  # < 2 × 0.5 s since the last one ended
-    rec.maybe_partial()
-    assert len(tr.calls) == 1
-    clock[0] += 0.2
-    rec.maybe_partial()
-    assert len(tr.calls) == 2
-
-
-def test_commit_writes_timestamped_line_and_keeps_context_plain(tmp_path, monkeypatch):
+def _recording_screen(tmp_path, *, tty=False, **options):
+    """A RecordingScreen whose recording has begun, without a mic or a model. Events go to
+    ``on_event`` by hand."""
     from datetime import datetime
 
-    import numpy as np
-
     from mic2md import cli
 
-    class FakeTranscriber:
-        def transcribe(self, audio, prompt=None, partial=False):
-            self.prompt = prompt
-            return "We ship on Friday."
-
-    monkeypatch.setattr(cli.console, "print", lambda *a, **k: None)
-    writer = cli.SessionWriter(tmp_path, datetime(2026, 9, 23, 10), "en", "m")
-    tr = FakeTranscriber()
-    rec = cli.Recorder(tr, segmenter=None, writer=writer, view=cli.LiveView("en", "m"))
-    rec.commit(np.zeros(10, np.float32), start=75.0)
-    rec.commit(np.zeros(10, np.float32), start=80.0)
-    assert writer.lines[0] == "[00:01:15] We ship on Friday."
-    assert tr.prompt == "We ship on Friday."  # no timestamp in Whisper's prompt
-    assert rec.pending is None
+    opts = cli.RecordOptions(fullscreen=tty, **options)
+    config = cli.RecordingConfig(model_name="m")
+    screen = cli.RecordingScreen(opts, config, tmp_path, stack=cli.ExitStack())
+    screen.engine.writer = cli.SessionWriter(tmp_path, datetime(2026, 10, 1, 10), "en", "m")
+    screen.engine._open = True
+    screen.view = cli.LiveView("en", "m", fullscreen=tty)
+    return screen
 
 
-def test_commit_marks_uncertain_words_in_file_but_not_in_context(tmp_path, monkeypatch):
-    from datetime import datetime
-
-    import numpy as np
-
-    from mic2md import cli
-
-    class FakeTranscriber:
-        last_uncertain = {"okta"}
-
-        def transcribe(self, audio, prompt=None, partial=False):
-            return "We touch Okta."
+def test_a_sentence_reaches_the_view_with_uncertain_words_underlined(tmp_path, monkeypatch):
+    from mic2md import cli, engine
 
     printed = []
     monkeypatch.setattr(cli.console, "print", lambda obj, **k: printed.append(obj))
-    writer = cli.SessionWriter(tmp_path, datetime(2026, 9, 23, 10), "en", "m")
-    rec = cli.Recorder(
-        FakeTranscriber(), segmenter=None, writer=writer, view=None, show_transcript=True
-    )
-    rec.view = cli.LiveView("en", "m")
-    rec.commit(np.zeros(10, np.float32), start=1.0)
-    assert writer.lines == ["[00:00:01] We touch Okta(?)."]
-    assert rec.context == "We touch Okta."
-    assert printed[0].plain == "We touch Okta."
-    assert any("underline" in str(span.style) for span in printed[0].spans)
+    for show in (True, False):
+        printed.clear()
+        screen = _recording_screen(tmp_path, show_transcript=show)
+        screen.on_event(engine.Partial("We touch"))
+        assert screen.view.partial == "We touch"
+        screen.on_event(engine.Line(1, 1.0, "We touch Okta.", ("Okta",)))
+        screen.on_event(engine.Partial(""))
+        ((at, line, _),) = screen.view.lines
+        assert (at, line.plain, screen.view.unsure) == (1.0, "We touch Okta.", 1)
+        assert any("underline" in str(span.style) for span in line.spans)
+        assert printed == ([line] if show else [])  # only with --transcript
 
 
-def test_commit_does_not_print_transcript_by_default(tmp_path, monkeypatch):
-    from datetime import datetime
+def test_level_and_busy_reach_the_view(tmp_path):
+    from mic2md import engine
 
-    import numpy as np
-
-    from mic2md import cli
-
-    class FakeTranscriber:
-        last_uncertain: set[str] = set()
-
-        def transcribe(self, audio, prompt=None, partial=False):
-            return "We touch Okta."
-
-    printed = []
-    monkeypatch.setattr(cli.console, "print", lambda obj, **k: printed.append(obj))
-    writer = cli.SessionWriter(tmp_path, datetime(2026, 9, 23, 10), "en", "m")
-    rec = cli.Recorder(FakeTranscriber(), segmenter=None, writer=writer, view=None)
-    rec.view = cli.LiveView("en", "m")
-    rec.commit(np.zeros(10, np.float32), start=1.0)
-    assert writer.lines == ["[00:00:01] We touch Okta."]
-    assert printed == []
+    screen = _recording_screen(tmp_path)
+    screen.on_event(engine.Level(0.5, True, calibrated=True))
+    screen.on_event(engine.Busy(True))
+    assert (screen.view.level, screen.view.speaking) == (0.5, True)
+    assert screen.view.calibrated and screen.view.busy
 
 
 def test_polish_prompt_explains_uncertain_marker():
@@ -422,88 +345,277 @@ def test_polish_prompt_explains_uncertain_marker():
     assert "`(?)` right after a word" in llm.build_messages("x", "en")[0]["content"]
 
 
-def test_fullscreen_run_prints_transcript_afterwards_only_with_flag(tmp_path, monkeypatch):
-    import queue
-    from datetime import datetime
-
+def _frames(seconds, amplitude):
     import numpy as np
 
-    from mic2md import cli
+    from mic2md.audio import FRAME_SAMPLES
+
+    count = round(seconds * 1000 / 30)
+    rng = np.random.default_rng(0)
+    return [rng.normal(0, amplitude, FRAME_SAMPLES).astype(np.float32) for _ in range(count)]
+
+
+def _fake_recording(tmp_path, monkeypatch, *, frames=None, when_heard=None, text="We ship."):
+    """Everything real but the mic, Whisper and the calendar. ``when_heard`` (default: Ctrl+C) runs
+    while the first sentence is transcribed. Returns the fake transcriber."""
+    import os
+    import queue
+    import signal
+
+    from mic2md import cli, meetings
+    from mic2md import transcriber as transcriber_module
 
     class FakeTranscriber:
         last_uncertain: set[str] = set()
+        vocabulary = ""
+        closed = False
+        calls = 0
+
+        def __init__(self, *args, **kwargs):
+            seen.append(self)
 
         def transcribe(self, audio, prompt=None, partial=False):
-            return "We ship on Friday."
+            if partial:
+                return "We"
+            self.calls += 1
+            if self.calls == 1:
+                (when_heard or (lambda: os.kill(os.getpid(), signal.SIGINT)))()
+            return text
 
-    class FakeSeg:
-        in_speech = False
-        level = 0.0
-        speaking = False
-        calibrated = True
-        last_start_s = 1.0
-
-        def feed(self, frame):
-            return frame
+        def close(self):
+            self.closed = True
 
     class FakeMic:
-        frames = queue.Queue()
+        def __init__(self, device=None):
+            self.frames = queue.Queue()
 
-        def __init__(self):
-            self.frames.put(np.zeros(10, np.float32))
+        def __enter__(self):
+            quiet, loud = _frames(0.9, 0.0001), _frames(1.0, 0.1)
+            for frame in frames if frames is not None else [*loud, *quiet, *loud]:
+                self.frames.put(frame)
+            return self
 
-    class StopLive:
-        def __init__(self, *a, **k):
-            self.kwargs = k
-            seen.append(k)
+        def __exit__(self, *exc):
+            pass
+
+    seen = []
+    monkeypatch.setattr(transcriber_module, "Transcriber", FakeTranscriber)
+    monkeypatch.setattr(cli, "MicStream", FakeMic)
+    monkeypatch.setattr(meetings, "current_meetings", lambda: [])
+    for name in ("TYPE", "MEETING", "PARTICIPANTS"):
+        monkeypatch.delenv(f"MIC2MD_{name}", raising=False)
+    (tmp_path / "m.bin").write_bytes(b"")
+    return seen
+
+
+def _fake_args(tmp_path, out, *extra):
+    model = ["--model-path", tmp_path / "m.bin", "--threshold", "0.01", "--no-calendar"]
+    return [*model, *extra, "-o", out]
+
+
+def test_ctrl_c_while_a_sentence_is_transcribed_loses_nothing(tmp_path, monkeypatch, capfd):
+    import signal
+
+    seen = _fake_recording(tmp_path, monkeypatch)
+    _fake_llm(monkeypatch, "# T\n\nText.")
+    result = _invoke(*_fake_args(tmp_path, tmp_path / "out"))
+
+    assert result.exit_code == 0, result.output
+    from mic2md.writer import read_raw
+
+    # Both sentences: the one being transcribed, and the one still being spoken.
+    raw = read_raw(_only_session(tmp_path / "out"))
+    assert raw == "[00:00:00] We ship.\n\n[00:00:01] We ship."
+    assert seen[0].calls == 2 and seen[0].closed
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    lines = result.output.splitlines()
+    assert lines[0].startswith("Saving to ") and "● Listening" in result.output
+    assert any(line.startswith("✔ Saved") for line in lines)
+
+
+@pytest.mark.parametrize("show", [False, True])
+def test_fullscreen_prints_the_transcript_afterwards_only_with_flag(tmp_path, monkeypatch, show):
+    from contextlib import ExitStack
+
+    from mic2md import cli
+
+    _fake_recording(tmp_path, monkeypatch)
+    printed, live = [], []
+
+    class FakeLive:
+        def __init__(self, view, **kwargs):
+            live.append(kwargs)
 
         def __enter__(self):
             return self
 
         def __exit__(self, *exc):
-            return False
+            live.append("closed")
 
-    printed, seen = [], []
-    monkeypatch.setattr(cli.console, "print", lambda obj, **k: printed.append(obj))
-    monkeypatch.setattr(cli, "Live", StopLive)
+    monkeypatch.setattr(cli, "Live", FakeLive)
+    monkeypatch.setattr(cli.console, "_force_terminal", True)
+    monkeypatch.setattr(
+        cli.console, "print", lambda obj="", **k: printed.append((len(live), str(obj)))
+    )
+    opts = cli.RecordOptions(
+        model_path=tmp_path / "m.bin",
+        threshold=0.01,
+        no_calendar=True,
+        no_llm=True,
+        show_transcript=show,
+    )
+    with ExitStack() as stack:
+        cli._record(opts, cli.Backend.ollama, "m", "u", tmp_path / "o", stack=stack)
+        assert live[0]["screen"] is True and len(live) == 1  # still up for the LLM steps
+        view = cli._screen.view
+    assert [t.plain for _, t, _ in view.lines] == ["We ship.", "We ship."] and view.stage == ""
+    assert not any(n == 1 for n, _ in printed)  # nothing prints while the screen is up
+    assert [t for _, t in printed].count("We ship.") == (2 if show else 0)
 
-    def stop_after_first(self):
-        raise KeyboardInterrupt
 
-    monkeypatch.setattr(cli.Recorder, "maybe_partial", stop_after_first)
-    for flag in (False, True):
-        printed.clear()
-        writer = cli.SessionWriter(tmp_path, datetime(2026, 9, 23, 10), "en", "m")
-        view = cli.LiveView("en", "m", fullscreen=True)
-        rec = cli.Recorder(FakeTranscriber(), FakeSeg(), writer, view, show_transcript=flag)
-        rec.run(FakeMic())
-        assert seen[-1]["screen"] is True
-        assert [str(p) for p in printed] == (["We ship on Friday."] if flag else [])
-        assert view.lines[0][1].plain == "We ship on Friday."
+def test_note_open_at_ctrl_c_is_kept(tmp_path, monkeypatch):
+    from mic2md import cli
+    from mic2md.writer import extract_notes
+
+    pressed = [list("nun")]
+    monkeypatch.setattr(cli.keys.KeyReader, "read", lambda self: pressed.pop() if pressed else [])
+    _fake_recording(tmp_path, monkeypatch)
+    _fake_llm(monkeypatch, "# T\n\nText.")
+    result = _invoke(*_fake_args(tmp_path, tmp_path / "out", "--no-fullscreen"))
+    assert result.exit_code == 0, result.output
+    assert extract_notes(_only_session(tmp_path / "out").read_text()) == ["[00:00:00] un"]
+
+
+def test_nothing_said(tmp_path, monkeypatch):
+    import os
+    import signal
+
+    from mic2md import cli
+
+    ticks = []
+
+    def read(self):
+        ticks.append(1)
+        if len(ticks) == 3:
+            os.kill(os.getpid(), signal.SIGINT)
+        return []
+
+    monkeypatch.setattr(cli.keys.KeyReader, "read", read)
+    _fake_recording(tmp_path, monkeypatch, frames=_frames(0.5, 0.0001))
+    monkeypatch.setattr(cli.llm, "check", lambda *a, **k: None)
+    result = _invoke(*_fake_args(tmp_path, tmp_path / "out"))
+    assert result.exit_code == 0 and "No speech detected" in result.output
+    assert _sessions(tmp_path / "out") == []
+
+
+def test_mic_that_cannot_be_opened(tmp_path, monkeypatch):
+    from mic2md import cli
+
+    class NoMic:
+        def __init__(self, device=None):
+            self.device = device
+
+        def __enter__(self):
+            raise RuntimeError(f"No input device {self.device!r} [x]")
+
+        def __exit__(self, *exc):
+            pass
+
+    seen = _fake_recording(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli, "MicStream", NoMic)
+    _fake_llm(monkeypatch, "# T")
+    result = _invoke(*_fake_args(tmp_path, tmp_path / "out", "-d", "7"))
+    assert result.exit_code == 1 and "Microphone error: No input device 7 [x]" in result.output
+    assert seen[0].closed and not (tmp_path / "out").exists()
+
+
+def test_whisper_that_breaks_while_recording_keeps_the_text(tmp_path, monkeypatch):
+    from mic2md import transcriber
+
+    quiet, loud = _frames(0.9, 0.0001), _frames(1.0, 0.1)
+    _fake_recording(tmp_path, monkeypatch, frames=[*loud, *quiet, *loud, *quiet])
+
+    def transcribe(self, audio, prompt=None, partial=False):
+        self.calls += not partial
+        if self.calls > 1:
+            raise RuntimeError("out of memory")
+        return "We ship."
+
+    monkeypatch.setattr(transcriber.Transcriber, "transcribe", transcribe)
+    calls = _fake_llm(monkeypatch, "# T")
+    out = tmp_path / "out"
+    result = _invoke(*_fake_args(tmp_path, out))
+    assert result.exit_code == 1 and "Whisper failed: out of memory" in result.output
+    f = _only_session(out)
+    assert "[00:00:00] We ship." in f.read_text() and str(f) in result.output.replace("\n", "")
+    assert calls == [] and f.stem in (out / "index.md").read_text()
+
+
+def test_recording_twice_is_refused(tmp_path, monkeypatch):
+    from mic2md.engine import recording_lock
+
+    _fake_recording(tmp_path, monkeypatch)
+    _fake_llm(monkeypatch, "# T")
+    with recording_lock():
+        result = _invoke(*_fake_args(tmp_path, tmp_path / "out"))
+    assert result.exit_code == 1 and "already recording" in result.output
+    assert not (tmp_path / "out").exists()
+
+
+def test_ctrl_c_while_the_model_loads_aborts(tmp_path, monkeypatch):
+    import os
+    import signal
+
+    from mic2md import transcriber
+
+    _fake_recording(tmp_path, monkeypatch)
+    _fake_llm(monkeypatch, "# T")
+
+    def load(*a, **k):
+        os.kill(os.getpid(), signal.SIGINT)
+
+    monkeypatch.setattr(transcriber, "Transcriber", load)
+    result = _invoke(*_fake_args(tmp_path, tmp_path / "out"))
+    assert result.exit_code != 0 and not (tmp_path / "out").exists()
+
+
+def test_the_meeting_is_asked_for_when_the_model_is_ready(tmp_path, monkeypatch):
+    from mic2md import cli
+
+    seen = _fake_recording(tmp_path, monkeypatch)
+    _fake_llm(monkeypatch, "# T")
+
+    def meta(opts):
+        assert len(seen) == 1  # loaded
+        return {"meeting": "Standup", "participants": "Ada"}
+
+    monkeypatch.setattr(cli, "_session_meta", meta)
+    result = _invoke(*_fake_args(tmp_path, tmp_path / "out"))
+    assert result.exit_code == 0, result.output
+    f = _only_session(tmp_path / "out")
+    assert f.name.endswith("-standup.md") and _meta(f)["participants"] == "Ada"
+    assert seen[0].vocabulary == "Meeting: Standup. Participants: Ada."
 
 
 def _note_recorder(tmp_path, monkeypatch, show_transcript=False):
-    from datetime import datetime
-
     from mic2md import cli
 
     printed = []
     monkeypatch.setattr(cli.console, "print", lambda obj, **k: printed.append(obj))
-    writer = cli.SessionWriter(tmp_path, datetime(2026, 10, 1, 10), "en", "m")
-    rec = cli.Recorder(None, None, writer, cli.LiveView("en", "m"), show_transcript=show_transcript)
-    return rec, printed
+    return _recording_screen(tmp_path, show_transcript=show_transcript), printed
 
 
 def test_typed_note_is_saved_on_enter(tmp_path, monkeypatch):
-    from mic2md import cli, keys
+    from mic2md import keys
+    from mic2md.engine import RecordingEngine
 
     rec, printed = _note_recorder(tmp_path, monkeypatch, show_transcript=True)
-    monkeypatch.setattr(cli.time, "monotonic", lambda: rec._t0 + 75.0)
+    monkeypatch.setattr(RecordingEngine, "elapsed", 75.0)
     rec.handle_keys(["x", "n"])  # keys before `n` are ignored
     assert rec.view.note == "" and rec.view.note_at == pytest.approx(75.0)
     rec.handle_keys(list("hej nn") + [keys.BACKSPACE, "å", keys.ENTER])
     assert rec.view.note is None
-    assert rec.writer.notes == ["[00:01:15] hej nå"]
+    assert rec.engine.writer.notes == ["[00:01:15] hej nå"]
     assert rec.view.notes == 1 and printed[0].plain == "✎ hej nå"
 
 
@@ -524,25 +636,7 @@ def test_esc_and_empty_notes_save_nothing(tmp_path, monkeypatch):
 
     rec, _ = _note_recorder(tmp_path, monkeypatch)
     rec.handle_keys(["n", "a", keys.ESC, "n", " ", keys.ENTER, "n", "b", keys.CLEAR, keys.ENTER])
-    assert rec.writer.notes == [] and rec.view.note is None
-
-
-def test_note_open_at_ctrl_c_is_kept(tmp_path, monkeypatch):
-    import queue
-
-    rec, _ = _note_recorder(tmp_path, monkeypatch)
-
-    class Seg:
-        def flush(self):
-            return None
-
-    class Mic:
-        frames = queue.Queue()
-
-    rec.seg = Seg()
-    rec.handle_keys(list("nunfinished"))
-    rec.finish(Mic())
-    assert rec.writer.notes == ["[00:00:00] unfinished"]
+    assert rec.engine.writer.notes == [] and rec.view.note is None
 
 
 def test_polish_command_carries_notes_over(tmp_path, monkeypatch):
@@ -870,56 +964,41 @@ def test_notes_with_nothing_pasted_saves_nothing(tmp_path, monkeypatch):
     assert not (tmp_path / "transcripts").exists()
 
 
-def _stub_recording(tmp_path, monkeypatch):
-    """Run the real `_record` without a mic, Whisper, the calendar or Ollama.
+def _stub_recording(tmp_path, monkeypatch, on_transcribe=lambda: None):
+    """Run the real `_record` without a mic, Whisper, the calendar or Ollama: one sentence, then
+    Ctrl+C.
 
-    Returns a dict: ``calendar`` counts calendar lookups, ``vocabulary`` is the Whisper prompt.
+    Returns a dict: ``calendar`` counts calendar lookups, ``transcriber`` has the Whisper prompt.
     """
+    import os
+    import signal
     from types import SimpleNamespace
 
     from mic2md import cli, meetings
-    from mic2md import transcriber as transcriber_module
+    from mic2md.audio import Segmenter
 
-    seen = {"calendar": 0, "vocabulary": None}
+    def heard():
+        on_transcribe()
+        os.kill(os.getpid(), signal.SIGINT)
 
-    class FakeTranscriber:
-        def __init__(self, *args, **kwargs):
-            self.vocabulary = ""
-            seen["vocabulary"] = self
-
-        def close(self):
-            pass
-
-    class FakeMic:
-        def __init__(self, device=None):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
+    seen = {"calendar": 0}
+    seen["transcribers"] = _fake_recording(
+        tmp_path,
+        monkeypatch,
+        frames=[*_frames(1.0, 0.1), *_frames(0.9, 0.0001)],
+        when_heard=heard,
+        text="We ship on Friday.",
+    )
 
     def calendar():
         seen["calendar"] += 1
         return []
 
-    def run(self, mic):
-        self.writer.append("We ship on Friday.")
-
-    monkeypatch.setattr(transcriber_module, "Transcriber", FakeTranscriber)
-    monkeypatch.setattr(cli, "MicStream", FakeMic)
-    monkeypatch.setattr(cli.Recorder, "run", run)
-    monkeypatch.setattr(cli.Recorder, "finish", lambda self, mic: None)
-    monkeypatch.setattr(cli, "_detector", lambda opts: None)
+    monkeypatch.setattr(cli.RecordingEngine, "_segmenter", lambda self: Segmenter(threshold=0.01))
     monkeypatch.setattr(cli.models, "get_spec", lambda lang, size: SimpleNamespace(size="tiny"))
     monkeypatch.setattr(cli.models, "ensure_model", lambda spec, console: tmp_path / "m.bin")
     monkeypatch.setattr(meetings, "current_meetings", calendar)
-    monkeypatch.setattr(cli.llm, "check", lambda *a, **k: None)
     _fake_llm(monkeypatch, "## Summary\n\nWe ship.")
-    monkeypatch.delenv("MIC2MD_TYPE", raising=False)
-    monkeypatch.delenv("MIC2MD_MEETING", raising=False)
-    monkeypatch.delenv("MIC2MD_PARTICIPANTS", raising=False)
     return seen
 
 
@@ -945,8 +1024,8 @@ def test_meeting_and_participants_skip_calendar_and_set_front_matter(tmp_path, m
     text = session.read_text()
     assert "meeting: Sprint Review\n" in text
     assert "participants: Ana, Erik\n" in text
-    assert "Meeting: Sprint Review." in seen["vocabulary"].vocabulary
-    assert "Participants: Ana, Erik." in seen["vocabulary"].vocabulary
+    assert "Meeting: Sprint Review." in seen["transcribers"][0].vocabulary
+    assert "Participants: Ana, Erik." in seen["transcribers"][0].vocabulary
 
 
 def test_only_meeting_leaves_participants_empty(tmp_path, monkeypatch):
@@ -1031,15 +1110,9 @@ def test_session_file_gets_the_absolute_path_as_soon_as_it_exists(tmp_path, monk
 
     from mic2md import cli
 
-    _stub_recording(tmp_path, monkeypatch)
     target = tmp_path / "session.txt"
     written_during_run = []
-
-    def run(self, mic):
-        written_during_run.append(target.read_text() if target.exists() else None)
-        self.writer.append("We ship on Friday.")
-
-    monkeypatch.setattr(cli.Recorder, "run", run)
+    _stub_recording(tmp_path, monkeypatch, lambda: written_during_run.append(target.read_text()))
     out = tmp_path / "out"
     args = ["--session-file", str(target), "--meeting", "Standup", "-o", str(out)]
     assert CliRunner().invoke(cli.app, [*args, "summarize"], input="").exit_code == 0
@@ -1047,7 +1120,7 @@ def test_session_file_gets_the_absolute_path_as_soon_as_it_exists(tmp_path, monk
     session = _only_session(out)
     assert written_during_run == [str(session.resolve()) + "\n"]
     assert target.read_text() == str(session.resolve()) + "\n"
-    assert not (tmp_path / "session.txt.tmp").exists()
+    assert not list(tmp_path.glob("session.txt.*"))
 
 
 RAW_BODY = "[00:00:01] um we ship(?) friday\n\n[00:00:04] ok"
@@ -1239,7 +1312,7 @@ def test_recording_keeps_the_original_unless_turned_off(tmp_path, monkeypatch):
     monkeypatch.delenv("MIC2MD_KEEP_RAW", raising=False)
     base = ["--no-calendar", "-o"]
     assert _invoke(*base, tmp_path / "a").exit_code == 0
-    assert raw_path(_only_session(tmp_path / "a")).read_text() == "We ship on Friday.\n"
+    assert raw_path(_only_session(tmp_path / "a")).read_text() == "[00:00:00] We ship on Friday.\n"
     assert _invoke("--no-keep-raw", *base, tmp_path / "b", "summarize").exit_code == 0
     assert not raw_path(_only_session(tmp_path / "b")).exists()
 
@@ -1251,17 +1324,9 @@ def _meta(path):
 
 
 def test_own_tags_survive_recording_polish_summarize_and_tag(tmp_path, monkeypatch):
-    _stub_recording(tmp_path, monkeypatch)
     on_disk = []
-
-    from mic2md import cli
-
-    def run(self, mic):
-        on_disk.append(_meta(self.writer.path))
-        self.writer.append("We ship on Friday.")
-
-    monkeypatch.setattr(cli.Recorder, "run", run)
     out = tmp_path / "out"
+    _stub_recording(tmp_path, monkeypatch, lambda: on_disk.append(_meta(_only_session(out))))
     args = ["--no-calendar", "--tags", "#Q4 Budget, mine,mine", "-o", out]
     assert _invoke(*args).exit_code == 0
     f = _only_session(out)

@@ -176,10 +176,20 @@ class MicStream:
         return self
 
     def __exit__(self, *exc) -> None:
-        if self._stream is not None:
-            self._stream.stop()
-            self._stream.close()
-            self._stream = None
+        stream, self._stream = self._stream, None
+        if stream is not None:
+            try:
+                stream.stop()
+            finally:
+                stream.close()
+
+    @property
+    def active(self) -> bool:
+        """Whether the sound system still delivers: false after it gave up on the device."""
+        try:
+            return self._stream is not None and self._stream.active
+        except Exception:  # PortAudio raises plain Exceptions
+            return False
 
 
 def list_input_devices() -> list[tuple[int, str, bool]]:

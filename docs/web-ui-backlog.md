@@ -115,14 +115,17 @@ Polish, tags and summary live in `cli.py`, mixed with spinners and `typer.Exit`.
 
 `Recorder` is stopped by `KeyboardInterrupt` and draws in `LiveView`. The riskiest item.
 
-- [ ] `engine.py`: `start(options)`, `stop()`, `add_note(text)` and events for partial text,
+- [x] `engine.py`: `start(options)`, `stop()`, `add_note(text)` and events for partial text,
   finished line, level and state.
-- [ ] `stop()` finishes the sentence in progress, as Ctrl+C does today.
-- [ ] A lock so the CLI and the server can't record at the same time.
-- [ ] The CLI uses the engine. Fullscreen view, `n` for notes and Ctrl+C work as before.
+- [x] `stop()` finishes the sentence in progress, as Ctrl+C does today.
+- [x] A lock so the CLI and the server can't record at the same time.
+- [x] The CLI uses the engine. Fullscreen view, `n` for notes and Ctrl+C work as before.
 
 **Done when:** a test records synthetic audio from a thread and stops it without losing the last
 sentence, and a manual recording on macOS works from the terminal.
+
+*Still to do by hand: the recording on macOS. Tried so far on Linux in a pseudo-terminal, with a fake
+mic and a fake Whisper.*
 
 ## C. First usable version
 

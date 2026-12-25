@@ -353,7 +353,8 @@ mic2md --lang sv               # Swedish
 ```
 
 Press **Ctrl+C** to stop recording. Press Ctrl+C again during polishing to skip it and keep
-the raw transcript.
+the raw transcript. Pressed again while the last words are transcribed, it changes nothing: they
+are always saved. Only one mic2md can record at a time on a computer.
 
 ## Development
 

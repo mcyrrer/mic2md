@@ -21,19 +21,19 @@ mic → frames → Segmenter (VAD) → utterance audio → Transcriber (whisper.
     → (optional) summarize / tag pass → index.md rebuild
 ```
 
-Two threads only: the `sounddevice` callback thread (produces frames into a
-`queue.Queue`, does no work) and the main thread (`Recorder.run`, consumes the queue,
-drives VAD, transcription, and UI). An LLM call (`llm._pump`) additionally reads in a short-lived
+Two threads record: the `sounddevice` callback thread (produces frames into a
+`queue.Queue`, does no work) and the one that runs `RecordingEngine` (consumes the queue, drives
+VAD and transcription, and is the only one to touch the Whisper model). In the CLI that is the main
+thread, which also reads the keys; a server gives the engine a thread of its own. An LLM call (`llm._pump`) additionally reads in a short-lived
 thread, so that the caller can be cancelled while it waits; `llm._run_cli` adds threads that feed
 stdin and read stderr.
 
 ## Key Components
 
 - **`cli.py`** — Typer app and orchestration layer. Defines all commands and shared
-  options, and hosts the `Recorder` class, which is the main-loop state machine tying
-  together audio, VAD, transcription and the writer. Also owns interactive prompts
-  (`_ask`, `_meeting_meta`, `_import_external`) and shows the pipeline's events
-  (`StepPrinter`/`LineStreamer`). No other module talks to Typer, rich
+  options, owns the interactive prompts (`_ask`, `_meeting_meta`, `_import_external`), and shows
+  the events of the engine (`RecordingScreen`, which also reads the keys for typed notes) and of
+  the pipeline (`StepPrinter`/`LineStreamer`). No other module talks to Typer, rich
   `Console`, or `sys.stdin`/`stdout` directly — `cli.py` is the only place user I/O
   happens (aside from `models.py`'s download progress bar).
 - **`audio.py`** — `MicStream` (context manager wrapping a `sounddevice.InputStream`,
@@ -66,6 +66,11 @@ stdin and read stderr.
   surface early with an actionable message. CLI backends run via `_run_cli` from an
   empty temp directory specifically to avoid loading the *target* project's own
   CLAUDE.md/AGENTS.md into the polishing model's context.
+- **`engine.py`** — `RecordingEngine`, the state machine that ties together audio, VAD,
+  transcription and the writer: `loading → recording → finishing → done | failed`. Used through
+  `run()` or `start()`, `stop()`, `add_note()` and a callback for events (state, partial, line, note,
+  level, busy, error). `stop()` can be called from any thread at any time; the sentence in progress is
+  always finished. `recording_lock()` allows one recording per computer.
 - **`pipeline.py`** — The LLM steps (`polish`, `tags`, `summary`) on a session file, for the CLI and
   the web server. `process_session` reads the file, checks consent, runs the steps in order, saves each
   result at once and rebuilds the index. Progress goes to a callback as `Event`; the outcome is a
@@ -103,12 +108,13 @@ stdin and read stderr.
 ## Key Use Cases
 
 1. **Record** (`mic2md`, default command) — Loads/downloads the Whisper model,
-   optionally looks up the calendar meeting (or asks interactively on a TTY),
+   takes the recording lock, optionally looks up the calendar meeting (or asks interactively on a TTY),
    opens the mic, and loops: segment → transcribe finished utterances → append to
    the session file live, while also re-transcribing the in-progress utterance as a
    fast "partial" purely for on-screen preview (never persisted). Ctrl+C stops the
-   loop; `Recorder.finish` re-commits any interrupted utterance and flushes the
-   segmenter's tail buffer so nothing spoken is lost. Then runs one polish pass and
+   loop without interrupting anything; `RecordingEngine._finish` transcribes the sound still in the
+   queue and the segmenter's tail buffer so nothing spoken is lost, also if Ctrl+C is pressed
+   again. Then runs one polish pass and
    (if not `--no-llm`) one tagging pass, writes the final file, and rebuilds the
    index. With no subcommand this is actually implemented as `summarize` under the
    hood (record → polish → summarize → tag in one pass).
@@ -183,7 +189,7 @@ stdin and read stderr.
   overwritten.
 - **Partial (in-progress) transcriptions are never persisted** — they exist only in
   `LiveView.partial` for on-screen preview and are recomputed with fast, low-context,
-  greedy decoding; only `Recorder.commit` (finished utterances) writes to the
+  greedy decoding; only `RecordingEngine._commit` (finished utterances) writes to the
   `SessionWriter`.
 - **pywhispercpp param statefulness.** `Model.transcribe(**params)` mutates a shared
   struct that persists between calls, so `Transcriber.transcribe` must set every

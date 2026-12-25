@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import queue
 import sys
-import time
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -12,7 +10,6 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
 
-import numpy as np
 import typer
 from rich.console import Console
 from rich.live import Live
@@ -21,9 +18,11 @@ from rich.rule import Rule
 from rich.table import Table
 
 from mic2md import __version__, index, keys, llm, models, pipeline
-from mic2md.audio import SAMPLE_RATE, MicStream, Segmenter, list_input_devices
+from mic2md import engine as engine_module
+from mic2md.audio import MicStream, list_input_devices
+from mic2md.engine import AlreadyRecording, RecordingConfig, RecordingEngine
 from mic2md.pipeline import LlmConfig
-from mic2md.transcriber import build_vocabulary, mark_uncertain, read_glossary
+from mic2md.transcriber import read_glossary, word_key
 from mic2md.ui import LiveView, LlmProgress, highlight_uncertain
 from mic2md.writer import (
     DEFAULT_TYPE,
@@ -62,10 +61,6 @@ app = typer.Typer(
 )
 
 DEFAULT_OUTPUT_DIR = Path.home() / "Documents" / "mic2md"
-# Partials are re-run at most this often, and at least twice as far apart as the last one
-# took, so they never hog the machine.
-PARTIAL_INTERVAL_S = 0.3
-MIN_PARTIAL_S = 0.8
 
 
 class Backend(StrEnum):
@@ -589,48 +584,128 @@ def _glossary_terms(glossary: Path | None, output_dir: Path) -> list[str]:
         return []
 
 
-class Recorder:
-    """Pulls mic frames, segments them, and transcribes partial + final utterances."""
+class RecordingScreen:
+    """The terminal side of a recording: shows the engine's events and reads the keys for typed
+    notes. A fullscreen view goes onto ``stack`` and stays up afterwards, for the LLM steps."""
 
     def __init__(
         self,
-        transcriber,
-        segmenter: Segmenter,
-        writer: SessionWriter,
-        view: LiveView,
-        show_transcript: bool = False,
-    ):
-        self.transcriber = transcriber
-        self.seg = segmenter
-        self.writer = writer
-        self.view = view
-        self.show_transcript = show_transcript
-        self.context = ""
-        # (audio, start) of an utterance whose transcription Ctrl+C interrupted.
-        self.pending: tuple[np.ndarray, float | None] | None = None
-        self._last_partial = 0.0
-        self._partial_gap = PARTIAL_INTERVAL_S
-        # True while the fullscreen view owns the terminal; nothing else may print then.
-        self._screen = False
-        # Session clock for typed notes (monotonic time when recording started).
-        self._t0 = time.monotonic()
+        opts: RecordOptions,
+        config: RecordingConfig,
+        output_dir: Path,
+        *,
+        stack: ExitStack,
+    ) -> None:
+        self.opts = opts
+        self.stack = stack
+        self.fullscreen = opts.fullscreen and console.is_terminal
+        self.engine = RecordingEngine(
+            config, output_dir, on_event=self.on_event, mic_factory=MicStream
+        )
+        self.view: LiveView | None = None  # from the moment recording starts
+        self._reader: keys.KeyReader | None = None
+        self._status = ExitStack()  # the spinner
+        self._inline = ExitStack()  # the status line and the keys, when not in fullscreen
+        self._disk_warned = False
 
-    def commit(self, audio: np.ndarray, start: float | None = None) -> None:
-        """Transcribe a finished utterance and save it; ``start`` is seconds into the session."""
-        self.pending = (audio, start)
-        self.view.busy = True
-        text = self.transcriber.transcribe(audio, prompt=self.context)
-        self.view.busy = False
-        self.view.partial = ""
-        if text:
-            uncertain = getattr(self.transcriber, "last_uncertain", set())
-            line = highlight_uncertain(text, uncertain)
-            self.view.add_line(line, start, unsure=len(uncertain))
-            if self.show_transcript and not self._screen:
-                console.print(line, highlight=False)
-            self.writer.append(mark_uncertain(text, uncertain), at=start)
-            self.context = text
-        self.pending = None
+    def run(self) -> None:
+        with self._status, self._inline:
+            self.engine.run(self._on_tick, self._on_loaded)
+
+    def _on_loaded(self) -> None:
+        self._status.close()
+        # Asked for when the model is ready, so recording starts right after the answers.
+        meta = _session_meta(self.opts)
+        self.engine.config.meeting = meta.get("meeting")
+        self.engine.config.participants = meta.get("participants")
+
+    def _on_tick(self) -> None:
+        if self._reader is not None:
+            self.handle_keys(self._reader.read())
+
+    def on_event(self, event: engine_module.Event) -> None:
+        view = self.view
+        match event:
+            case engine_module.StateChanged():
+                self._on_state(event.state)
+            case engine_module.Problem():
+                self._on_problem(event)
+            case engine_module.Line():
+                unsure = {word_key(w) for w in event.uncertain}
+                line = highlight_uncertain(event.text, unsure)
+                view.add_line(line, event.at, unsure=len(unsure))
+                self._print(line)
+            case engine_module.Note():
+                self._print(view.add_note(event.text, event.at))
+            case engine_module.Partial():
+                view.partial = event.text
+            case engine_module.Busy():
+                view.busy = event.busy
+            case engine_module.Level():
+                view.update_level(event.level, event.speaking)
+                view.calibrated = event.calibrated
+
+    def _print(self, line) -> None:
+        if self.opts.show_transcript and not self.fullscreen:
+            console.print(line, highlight=False)
+
+    def _on_state(self, state: engine_module.State) -> None:
+        if state == "loading":
+            name = self.engine.config.model_name
+            self._status.enter_context(console.status(f"Loading Whisper model [cyan]{name}[/]…"))
+        elif state == "recording":
+            self._show()
+        elif state == "finishing":
+            self.save_note()  # a note still being typed at Ctrl+C is kept
+            self.view.stop()
+            self._inline.close()
+            if self.fullscreen:
+                self.view.stage = "Transcribing the last words…"
+            else:
+                self._status.enter_context(console.status("Transcribing the last words…"))
+        else:
+            self._status.close()
+            if self.view is not None:
+                self.view.stage = ""
+                if self.fullscreen and self.opts.show_transcript:
+                    # Into the scrollback once the alternate screen is gone.
+                    for _, line, _ in self.view.lines:
+                        _later(line, highlight=False)
+
+    def _show(self) -> None:
+        config, path = self.engine.config, self.engine.writer.path
+        self.view = LiveView(
+            config.language,
+            config.model_name,
+            fullscreen=self.fullscreen,
+            meeting=config.meeting or "",
+            participants=config.participants or "",
+            path=str(path),
+            session_type=config.session_type.value,
+        )
+        console.print(f"[dim]Saving to {path}[/]")
+        if self.fullscreen:
+            self._reader = self.stack.enter_context(Screen(self.view)).keys
+            return
+        console.rule("[bold red]● Listening[/]", style="red")
+        self._reader = self._inline.enter_context(keys.KeyReader())
+        self._inline.enter_context(
+            Live(self.view, console=console, refresh_per_second=10, transient=True)
+        )
+
+    def _on_problem(self, problem: engine_module.Problem) -> None:
+        # What ends the recording is said when it has ended.
+        if problem.code == "vad":
+            _say(
+                "[yellow]⚠ Silero VAD unavailable, using the energy threshold:[/] "
+                + escape(problem.message)
+            )
+        elif problem.code == "disk" and self.view is not None and not self._disk_warned:
+            self._disk_warned = True
+            _say(
+                f"[yellow]⚠ Can't write to the file; trying again as you speak:[/] "
+                f"{escape(problem.message)}"
+            )
 
     def handle_keys(self, pressed: list[str]) -> None:
         """`n` opens a note; then Enter saves it, Esc cancels, Backspace/Ctrl+U edit.
@@ -641,7 +716,7 @@ class Recorder:
         for key in pressed:
             if view.note is None:
                 if key in ("n", "N"):
-                    view.note, view.note_at = "", time.monotonic() - self._t0
+                    view.note, view.note_at = "", self.engine.elapsed
                 elif key in ("m", "M"):
                     view.toggle_matrix()
             elif key == keys.ENTER:
@@ -657,100 +732,9 @@ class Recorder:
 
     def save_note(self) -> None:
         """Save the note being typed (if it has text) and close the editor."""
-        text, at = (self.view.note or "").strip(), self.view.note_at
-        self.view.note = None
-        if not text:
-            return
-        self.writer.append_note(text, at)
-        line = self.view.add_note(text, at)
-        if self.show_transcript and not self._screen:
-            console.print(line, highlight=False)
-
-    def process(self, frames: list[np.ndarray]) -> None:
-        for frame in frames:
-            done = self.seg.feed(frame)
-            if done is not None:
-                self.commit(done, self.seg.last_start_s)
-            elif not self.seg.in_speech:
-                self.view.partial = ""
-        self.view.update_level(self.seg.level, self.seg.speaking)
-        self.view.calibrated = self.seg.calibrated
-
-    def maybe_partial(self) -> None:
-        now = time.monotonic()
-        if not self.seg.in_speech or now - self._last_partial < self._partial_gap:
-            return
-        current = self.seg.current()
-        if current is None or current.size < MIN_PARTIAL_S * SAMPLE_RATE:
-            return
-        self.view.busy = True
-        self.view.partial = self.transcriber.transcribe(current, prompt=self.context, partial=True)
-        self.view.busy = False
-        self._last_partial = time.monotonic()
-        self._partial_gap = max(PARTIAL_INTERVAL_S, 2 * (self._last_partial - now))
-
-    def run(self, mic: MicStream) -> None:
-        """Record until Ctrl+C. A fullscreen view stays up afterwards if a ``Screen`` is open
-        (it then shows the LLM passes); otherwise this opens and closes one itself."""
-        fullscreen = self.view.fullscreen
-        self._t0 = time.monotonic()
-        with ExitStack() as stack:
-            if fullscreen and _screen is None:
-                stack.enter_context(Screen(self.view))
-            self._screen = fullscreen
-            try:
-                self._loop(mic)
-            finally:
-                self._screen = False
-                self.view.stop()
-            if fullscreen and self.show_transcript:
-                # Into the scrollback once the alternate screen is gone.
-                for _, line, _ in self.view.lines:
-                    _later(line, highlight=False)
-
-    def _loop(self, mic: MicStream) -> None:
-        with ExitStack() as stack:
-            if _screen is not None:
-                reader = _screen.keys
-            else:
-                reader = stack.enter_context(keys.KeyReader())
-                stack.enter_context(
-                    Live(self.view, console=console, refresh_per_second=10, transient=True)
-                )
-            try:
-                while True:
-                    self.handle_keys(reader.read())
-                    try:
-                        frames = [mic.frames.get(timeout=0.1)]
-                    except queue.Empty:
-                        continue
-                    while not mic.frames.empty():
-                        frames.append(mic.frames.get_nowait())
-                    self.process(frames)
-                    self.maybe_partial()
-            except KeyboardInterrupt:
-                pass
-
-    def finish(self, mic: MicStream) -> None:
-        """Transcribe whatever was still in flight when recording stopped."""
-        self.save_note()  # a note still being typed at Ctrl+C is kept
-        leftover = []
-        while not mic.frames.empty():
-            leftover.append(mic.frames.get_nowait())
-        if _screen is not None:
-            _screen.view.stage = "Transcribing the last words…"
-            status = ExitStack()
-        else:
-            status = console.status("Transcribing the last words…")
-        with status:
-            if self.pending is not None:
-                self.commit(*self.pending)
-            for frame in leftover:
-                if (done := self.seg.feed(frame)) is not None:
-                    self.commit(done, self.seg.last_start_s)
-            if (tail := self.seg.flush()) is not None:
-                self.commit(tail, self.seg.last_start_s)
-        self.view.stage = ""
+        text, self.view.note = self.view.note or "", None
+        if text.strip():
+            self.engine.add_note(text, self.view.note_at)
 
 
 @app.callback(invoke_without_command=True)
@@ -958,19 +942,6 @@ def main(
     )
 
 
-def _detector(opts: RecordOptions):
-    """Silero detector for the Segmenter, or None for the energy threshold (the fallback)."""
-    if opts.vad is Vad.energy or opts.threshold is not None:
-        return None
-    try:
-        from mic2md.vad import SileroDetector
-
-        return SileroDetector()
-    except Exception as e:  # missing wheel, broken model: energy still works
-        console.print(f"[yellow]⚠ Silero VAD unavailable, using the energy threshold:[/] {e}")
-        return None
-
-
 # ctx.obj key for the recording options given before a subcommand.
 RECORD_KEY = "_record"
 
@@ -1006,13 +977,31 @@ def _done() -> None:
         _screen.view.stage = ""
 
 
-def _write_session_file(target: Path, session: Path) -> None:
-    """Write the session's absolute path to ``target``; a rename, so readers never see a
-    partial path."""
-    target = target.expanduser()
-    tmp = target.with_name(target.name + ".tmp")
-    tmp.write_text(str(session.resolve()) + "\n", encoding="utf-8")
-    tmp.replace(target)
+# What ended a recording, by the engine's code for it.
+RECORDING_ERRORS = {
+    "model": "Could not load the Whisper model",
+    "mic": "Microphone error",
+    "transcription": "Whisper failed",
+    "disk": "Could not save the recording",
+}
+
+
+def _recording_failed(engine: RecordingEngine, output_dir: Path) -> None:
+    """Say why the recording ended by itself, and where the text is; exits."""
+    reason = RECORDING_ERRORS.get(engine.error_code, "The recording stopped")
+    _say(f"[red]{reason}:[/] {escape(engine.error)}")
+    if engine.session_path is not None:
+        if engine.writer.unsaved:
+            _say("[red]These lines are not in the file:[/]")
+            for line in engine.writer.unsaved:
+                _say(line, markup=False, highlight=False)
+        _update_index(output_dir)
+        _say(
+            f"[yellow]⚠ What was recorded until then is in[/] {engine.session_path}\n"
+            "[dim]Run `mic2md polish` and `mic2md summarize` on it to finish it.[/]",
+            soft_wrap=True,
+        )
+    raise typer.Exit(1)
 
 
 def _record(
@@ -1037,13 +1026,14 @@ def _record(
     """
     language = opts.lang.value
     model_size, model_path, no_llm = opts.model_size, opts.model_path, opts.no_llm
-    marks = {"sensitive": "true"} if opts.sensitive else {}
     cfg = LlmConfig(backend.value, llm_model, ollama_url)
     if not no_llm:
         # Asked before recording: the fullscreen view can't prompt. The answer also covers the
         # summary that may follow. A session that isn't sensitive now needs none, so none is noted:
         # if it is marked while recording, the pipeline still refuses.
-        no_llm = not _may_send(marks, cfg, opts.allow_cloud)
+        no_llm = not _may_send(
+            {"sensitive": "true"} if opts.sensitive else {}, cfg, opts.allow_cloud
+        )
         opts.allow_cloud |= opts.sensitive and not no_llm
     try:
         if model_path:
@@ -1063,68 +1053,42 @@ def _record(
                 "saved and you can run `mic2md polish FILE` later.[/]"
             )
 
-    from mic2md.transcriber import Transcriber
-
-    with console.status(f"Loading Whisper model [cyan]{model_name}[/]…"):
-        transcriber = Transcriber(path, language, beam_size=opts.beam_size)
-
-    meeting_meta = _session_meta(opts)
-    transcriber.vocabulary = build_vocabulary(
-        meeting_meta.get("meeting", ""), meeting_meta.get("participants", ""), terms or []
-    )
-    started = datetime.now()
-    writer = SessionWriter(
-        output_dir,
-        started,
-        language,
-        model_name,
-        extra_meta={**meeting_meta, **marks, **_own_tags(opts.tags)},
+    config = RecordingConfig(
+        language=language,
+        model_path=path,
+        model_name=model_name,
+        beam_size=opts.beam_size,
+        device=_parse_device(opts.device),
+        vad=opts.vad.value,
+        threshold=opts.threshold,
+        silence_ms=opts.silence_ms,
         session_type=opts.session_type,
+        tags=parse_tags(_own_tags(opts.tags).get("tags", "")),
+        sensitive=opts.sensitive,
+        terms=terms or [],
+        keep_raw=opts.keep_raw,
+        session_file=opts.session_file,
     )
-    if opts.session_file:
-        _write_session_file(opts.session_file, writer.path)
-    view = LiveView(
-        language,
-        model_name,
-        fullscreen=opts.fullscreen and console.is_terminal,
-        meeting=meeting_meta.get("meeting", ""),
-        participants=meeting_meta.get("participants", ""),
-        path=str(writer.path),
-        session_type=opts.session_type.value,
-    )
-    recorder = Recorder(
-        transcriber,
-        Segmenter(silence_ms=opts.silence_ms, threshold=opts.threshold, detector=_detector(opts)),
-        writer,
-        view,
-        show_transcript=opts.show_transcript,
-    )
-
-    console.print(f"[dim]Saving to {writer.path}[/]")
-    if view.fullscreen:
-        stack.enter_context(Screen(view))
-    else:
-        console.rule("[bold red]● Listening[/]", style="red")
+    screen = RecordingScreen(opts, config, output_dir, stack=stack)
+    engine = screen.engine
     try:
-        with MicStream(_parse_device(opts.device)) as mic:
-            recorder.run(mic)
-    except Exception as e:  # PortAudio raises plain Exceptions
-        writer.discard_if_empty()
-        transcriber.close()
-        _say(f"[red]Microphone error:[/] {e}")
-        raise typer.Exit(1) from e
-    recorder.finish(mic)
-    transcriber.close()
-    ended = datetime.now()
-
-    if writer.discard_if_empty():
+        screen.run()
+    except AlreadyRecording:
+        console.print(
+            "[red]mic2md is already recording on this computer[/], in another terminal or in "
+            "`mic2md web`. Stop that recording first.",
+            soft_wrap=True,
+        )
+        raise typer.Exit(1) from None
+    if engine.error:
+        _recording_failed(engine, output_dir)
+    writer = engine.writer
+    if engine.session_path is None:
         _say("[yellow]No speech detected — nothing saved.[/]")
         raise typer.Exit()
     # Only typed notes: nothing for the LLM, the notes are saved as they are.
     no_llm = no_llm or not writer.lines
 
-    # First the whole raw text; whatever the LLM does then starts from a complete file.
-    writer.finalize(None, None, ended)
     result = None
     if not no_llm:
         result = _process(

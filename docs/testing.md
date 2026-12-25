@@ -25,6 +25,9 @@ No microphone, downloaded Whisper model, or running Ollama instance is required.
 - **`test_cli.py`** — Typer app commands (`main`, `polish`, `summarize`, `tag`, `reindex`,
   `models`) exercised with fakes/monkeypatches for recording, transcription and LLM calls;
   largest file (429 lines), covers file naming, front matter, tagging, importing.
+- **`test_engine.py`** — recordings with synthetic sound from a fake mic and a fake Whisper: stopping
+  at every moment, Ctrl+C as a real signal, notes from several threads, and a mic, Whisper or disk
+  that fails.
 - **`test_pipeline.py`** — the whole LLM chain on real files with only `llm.chat` faked: failures,
   consent, cancelling, and files that are edited or deleted while the model works.
 - **`test_locks.py`** — file locks between threads and between two real processes.
@@ -122,7 +125,7 @@ but CLAUDE.md's Gotchas section documents manual recipes for exercising the real
   say -o x.aiff "…"
   sox x.aiff -r 16000 -c 1 -b 16 x.wav
   ```
-  then feed the resulting WAV's frames to `Recorder.process` through a fake mic queue —
+  then feed the resulting WAV's frames to a `RecordingEngine` through a fake `mic_factory` —
   this exercises the real `Segmenter`/`Transcriber`/`SessionWriter` path without a live
   microphone or a human talking.
 - **Quick manual smoke run** with a small model and no LLM pass, to sanity-check recording

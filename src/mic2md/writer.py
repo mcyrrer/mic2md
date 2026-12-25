@@ -16,6 +16,7 @@ from mic2md.locks import file_lock
 
 TRANSCRIPTS_DIR = "transcripts"
 MAX_TAGS = 8
+MAX_NOTE_CHARS = 2000
 
 
 class SessionType(StrEnum):
@@ -99,6 +100,7 @@ def _file_title(meta: dict[str, str]) -> str:
 
 # Editors add a byte order mark, blank lines before it or spaces after the dashes.
 _FRONT_MATTER = re.compile(r"\A\ufeff?\s*^---[ \t]*\n(.*?)^---[ \t]*(?:\n|\Z)", re.S | re.M)
+_FENCE = re.compile(r"---[ \t]*\n?")
 _FRONT_MATTER_START = re.compile(r"\A[\ufeff\s]*---(?!-)")
 _LIST_ITEM = re.compile(r"\s*-(?:\s+(.*))?\Z")
 # Files polished by older versions kept the raw transcript in a <details> section.
@@ -259,16 +261,21 @@ def _parse_block(block: str) -> dict[str, str] | None:
 
 def read_front_matter(path: Path) -> dict[str, str]:
     """The front matter of a file, however long, without reading the rest of it."""
-    text = ""
+    parts: list[str] = []
+    opened = False
+    line_start = True
     with path.open(encoding="utf-8", errors="replace") as fh:
-        while chunk := fh.read(4096):
-            text += chunk
-            m = _FRONT_MATTER.match(text)
-            if m and m.end() < len(text):
+        while part := fh.readline(4096):  # a very long line comes in several parts
+            parts.append(part)
+            fence = line_start and _FENCE.fullmatch(part if opened else part.lstrip("\ufeff"))
+            line_start = part.endswith("\n")
+            if fence and opened:
                 break
-            if text.strip("\ufeff \t\n") and not _FRONT_MATTER_START.match(text):
-                break
-    return split_front_matter(text)[0]
+            if fence:
+                opened = True
+            elif not opened and part.strip("\ufeff \t\r\n\v\f"):
+                break  # it starts with something else
+    return split_front_matter("".join(parts))[0]
 
 
 def format_notes(notes: list[str], language: str) -> str:
@@ -488,8 +495,10 @@ class SessionWriter:
         self._save(text)
 
     def append_note(self, text: str, at: float | None = None) -> None:
-        """Add a typed note; it goes to the file right away, marked so it isn't speech."""
-        text = " ".join(text.split())
+        """Add a typed note; it goes to the file right away, marked so it isn't speech.
+
+        On one line, cut at MAX_NOTE_CHARS, and unable to open a comment like the notes block's."""
+        text = " ".join(text.split())[:MAX_NOTE_CHARS].rstrip().replace("<!--", "<! --")
         stamp = format_duration(timedelta(seconds=at or 0))
         self.notes.append(f"[{stamp}] {text}")
         self._save(f"[{stamp}] {NOTE_MARK} {text}")
