@@ -105,6 +105,35 @@ The HTML contains no raw HTML or images from the file, and only `http`, `https`,
 `{"items": [{"tag": "q4-budget", "count": 3}]}`. With `q`, tags that contain it: those that start with
 it first, then most used, then alphabetical with å, ä, ö last. `limit` is 8 by default and at most 100.
 
+### `GET /api/search`
+
+`{"total": 1, "items": [{"session": {…}, "hits": [{"at": 560, "field": "body", "before": "The ",
+"match": "budget", "after": " is due"}]}]}`. Most relevant first; of about equally relevant ones, the newest.
+
+| Parameter | |
+|---|---|
+| `q` | At most 200 characters. Every word must be in the session, not necessarily together. The last word also matches as the beginning of a longer one, if it has two letters or more. No operators: quotes, `*`, `-` and the like are ordinary signs. Without a letter or digit nothing is found |
+| `type`, `tag` | As for the list |
+| `person` | A part of a participant's name |
+| `from`, `to` | Dates (`2026-09-23`), both inclusive |
+| `limit`, `offset` | Default 20 and 0; `limit` is at most 100 |
+
+Upper and lower case are the same. Accents are not: `horn` doesn't find `hörn`.
+
+`session` is the same as in the list. `hits` are the best places, at most 5:
+
+| Field | |
+|---|---|
+| `field` | `title`, `participants`, `summary`, `notes`, `body` (the polished text) or `original`. What the original says is left out if the polished text has the words in the same section |
+| `at` | The nearest time before it: the line's own in `notes` and `original`, that of the section in `body`. `null` when there is none |
+| `before`, `match`, `after` | Plain text, not HTML or Markdown: at most about 60, 100 and 100 characters. `…` shows that a line goes on |
+
+**Sensitive sessions** are found by their text and title, but with the empty fields of the list and
+without `hits`. They are not found by tag or person.
+
+The first search reads every session, which can take some seconds. Later ones only read files that
+changed. The index is a cache outside the output folder; see [security](security.md#the-search-index).
+
 ### `POST /api/login-code`
 
 `{"code": "…"}` for `/login?code=…`, to sign in a browser from a program that has the key. It works

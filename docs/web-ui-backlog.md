@@ -195,11 +195,12 @@ running the server.
 
 ### 13. Full-text search (M)
 
-- [ ] SQLite FTS5 index over title, summary, notes, polished text and original, kept in the cache
+- [x] SQLite FTS5 index over title, summary, notes, polished text and original, kept in the cache
   folder and rebuilt when missing or damaged.
-- [ ] Notices files changed outside the app.
-- [ ] `GET /api/search` with filters for type, tag, person and date. Hits link to the place.
-- [ ] Sensitive sessions are found, but listed with the neutral title.
+- [x] Notices files changed outside the app.
+- [ ] `GET /api/search` with filters for type, tag, person and date. Hits link to the place. (The API
+  is done; the search page remains.)
+- [x] Sensitive sessions are found, but listed with the neutral title.
 
 **Done when:** deleting the index only costs a rebuild, and Swedish letters match correctly.
 

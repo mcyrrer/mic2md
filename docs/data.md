@@ -2,7 +2,7 @@
 
 ## Overview
 
-`mic2md` has no database and no server-side state. It is a single-user CLI where every
+`mic2md` has no server-side state, and its only database is a search cache. It is a single-user CLI where every
 invocation is one operation that reads and/or writes plain files on the local filesystem
 (and, for the LLM passes, sends text over HTTP to a local Ollama server or spawns a
 `claude -p` / `copilot -p` subprocess). The filesystem *is* the persistence layer: a
@@ -24,15 +24,16 @@ Markdown file per recording session, plus a derived, fully-regenerated `index.md
 | **index.md** | `<output_dir>/index.md`: one table per `YYYY-MM` (date, time, type, title, tags) + a `## Tags` section + footer. Sensitive sessions are listed as "Private session" without tags | `index.render` from `index.collect` (scans front matter) | Humans / Obsidian; `index.tag_counts` counts tags from the same scan, not from this file |
 | **glossary.txt** | Plain text, one term per line, `#` comments/blank lines skipped | User-authored, at `--glossary` or `<output_dir>/glossary.txt` | `transcriber.read_glossary` → `build_vocabulary` (Whisper prompt) and `llm.terms_rule` (LLM prompt) |
 | **api-key** | 64 hex characters in the config folder (`MIC2MD_CONFIG_DIR`, `$XDG_CONFIG_HOME/mic2md` or `~/.config/mic2md`), mode 0600 | `settings.api_key`, first `mic2md web` | `server.auth`, other programs that call the API |
+| **Search index** | SQLite FTS5 database per output folder in `~/.cache/mic2md/search/` (`settings.search_dir`), mode 0600: the text of every session, and times, size and inode of its files | `search.SearchIndex` at the first search; only changed files are read again. Deleted by `mic2md reindex` | `GET /api/search` |
 | **ggml model file** | Binary `.bin` (quantized whisper.cpp weights), cached under `~/.cache/mic2md/models/` (or `MIC2MD_CACHE_DIR`/`XDG_CACHE_HOME`) | Downloaded from Hugging Face by `models.ensure_model`/`download` | `Transcriber.__init__` (via `pywhispercpp.Model`) |
 | **Meeting metadata** | `Meeting(title: str, participants: list[str])` | `meetings.current_meeting` (EventKit) or interactive `_ask` prompts | Front matter, `build_vocabulary`, `build_summary_messages` |
 | **LLM chat messages** | `list[dict[str, str]]` (`role`, `content`) | `llm.build_messages`/`build_summary_messages`/`build_tags_messages` | `llm.chat` → Ollama `/api/chat`, `claude -p` stdin, or `copilot -p` argv |
 
 ## 2. Data access patterns
 
-- **No database.** The filesystem under `--output-dir` (default `~/Documents/mic2md`) is
-  the only persistent store. There is no index/cache layer beyond the OS page cache and
-  the whisper-model download cache.
+- **No database to lose.** The filesystem under `--output-dir` (default `~/Documents/mic2md`) is
+  the only persistent store. The search index is a cache, rebuilt from the files when it is missing,
+  damaged or from another version (`search.SCHEMA`).
 - **Append-only writes during recording.** `SessionWriter.append` opens the session file
   in `"a"` mode and writes one `[HH:MM:SS] text` line per finished utterance immediately
   after transcription — before any LLM call — so a crash never loses spoken text. Partial
@@ -84,7 +85,7 @@ read as logical components, each owning a slice of the data flow:
 | `mic2md polish FILE` (`p`) | Existing session `.md` (or external file, imported first) | Same `.md` rewritten in place with polished body + tags; `<name>.raw.md` if there was none; updated `index.md`; stdout gets the polished text if piped |
 | `mic2md summarize [FILE]` (`s`) | Existing `.md`, or (no FILE) records first like the default command | `.md` with a summary block inserted at the top + tags; updated `index.md` |
 | `mic2md tag [FILES...] \| --all` | Existing session `.md` file(s) | Same file(s) with `tags:` front matter updated; updated `index.md` |
-| `mic2md reindex` | All files under `transcripts/` (and any flat or pre-type `transcripts/YYYY-MM/` legacy files, moved to `transcripts/meeting/`) | Migrated file layout + regenerated `index.md` |
+| `mic2md reindex` | All files under `transcripts/` (and any flat or pre-type `transcripts/YYYY-MM/` legacy files, moved to `transcripts/meeting/`) | Migrated file layout + regenerated `index.md`; the search index is deleted |
 | `mic2md models` | Local model cache + static registry | Table printed to stderr (read-only, no file output) |
 
 Logical entities per component: **Recorder** manages audio frames in flight and the

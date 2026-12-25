@@ -45,6 +45,8 @@ src/mic2md/
   index.py        index.md builder (scans transcripts/**/ front matter), migrate_flat()
   writer.py       SessionWriter (incremental append), write_final(), parse_document()
   keys.py         KeyReader (stdin cbreak, non-blocking) + parse_keys, for typed notes
+  search.py       SearchIndex: SQLite FTS5 over all sessions, for `GET /api/search`
+  content.py      decode() and original_text(): tolerant reading, shared by server and search
   settings.py     config_dir() (`MIC2MD_CONFIG_DIR`, else XDG, else ~/.config/mic2md) and api_key()
   server/         `mic2md web` (alias `w`): FastAPI on 127.0.0.1, see docs/api.md
     app.py        create_app(output_dir, port=, deps=), Deps, LlmStatus, bind(), make_server()
@@ -174,6 +176,12 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   two files share. `writer.free_session_path` keeps ids unique across the type folders.
 - **Local calls skip proxies**: httpx calls to an Ollama on this machine use `trust_env=False`, or
   `HTTP_PROXY` and the macOS system proxy would get the text.
+- **Search index** (`search.py`): a cache in `settings.search_dir()`, never in the output folder; it
+  holds private text (0600, `secure_delete`). `_refresh` compares times, size and inode of session and
+  original before every search. Raise `search.SCHEMA` when tables or indexed text change. Queries are
+  always quoted (`_match_expression`), never FTS5 syntax. Locked or unusable → in memory. Code that
+  deletes a session calls `SearchIndex.refresh()`; `mic2md reindex` calls `search.clear`. Sensitive
+  sessions never get hits. Tests set `MIC2MD_CACHE_DIR`.
 - **Glossary**: `--glossary` / `<output_dir>/glossary.txt` (`cli._glossary_terms`,
   `transcriber.read_glossary`). `transcriber.build_vocabulary` joins meeting, participants and
   terms (≤600 chars) into `Transcriber.vocabulary`, which leads every Whisper prompt. The LLM

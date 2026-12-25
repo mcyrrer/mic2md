@@ -1762,7 +1762,11 @@ def reindex(
         ),
     ] = DEFAULT_OUTPUT_DIR,
 ) -> None:
-    """Rebuild index.md, moving sessions saved by older versions into transcripts/meeting/."""
+    """Rebuild index.md, moving sessions saved by older versions into transcripts/meeting/.
+
+    Also deletes the search index of `mic2md web`; the next search builds a new one."""
+    from mic2md import search
+
     output_dir = _inherit(ctx, "output_dir", output_dir).expanduser()
     if not output_dir.is_dir():
         console.print(f"[red]No such folder:[/] {output_dir}")
@@ -1770,6 +1774,12 @@ def reindex(
     for path in index.migrate_flat(output_dir):
         console.print(f"[dim]Moved to {path}[/]", highlight=False, soft_wrap=True)
     console.print(f"[green]✔ Updated[/] {index.update(output_dir)}", soft_wrap=True)
+    try:
+        if search.clear(output_dir):
+            console.print("[green]✔ Cleared[/] the search index")
+    except OSError as e:
+        reason = escape(e.strerror or str(e))
+        console.print(f"[yellow]⚠ Could not clear the search index:[/] {reason}", soft_wrap=True)
 
 
 @app.command("web")

@@ -1,4 +1,4 @@
-"""The user's config folder, and the key that protects the local API."""
+"""The user's config and search cache folders, and the key that protects the local API."""
 
 from __future__ import annotations
 
@@ -30,6 +30,15 @@ def config_dir() -> Path:
         path = (Path(base).expanduser() if base else Path.home() / ".config") / "mic2md"
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     return path
+
+
+def search_dir() -> Path:
+    """Where the search index is kept: ``$MIC2MD_CACHE_DIR/search``, else
+    ``$XDG_CACHE_HOME/mic2md/search``, else ``~/.cache/mic2md/search``. Not created here."""
+    if override := os.environ.get("MIC2MD_CACHE_DIR"):
+        return Path(override).expanduser() / "search"
+    base = os.environ.get("XDG_CACHE_HOME")
+    return (Path(base).expanduser() if base else Path.home() / ".cache") / "mic2md" / "search"
 
 
 def key_path() -> Path:

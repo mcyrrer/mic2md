@@ -51,6 +51,22 @@ Limits:
   raises its limit to 4096 open files, then lets new connections wait, and works again when others
   close. The log gets one line a minute.
 
+## The search index
+
+`GET /api/search` keeps the text of every session, sensitive ones included, in an SQLite database in
+`~/.cache/mic2md/search/` (`$MIC2MD_CACHE_DIR/search`, `$XDG_CACHE_HOME/mic2md/search`). It is a copy of
+what the session files say, as plain text, so protect the disk and backups the same way.
+
+- The folder is 0700 and the files 0600; looser modes are set back. A folder that is a link or belongs to
+  someone else isn't used. Never inside the output folder, which may be synced or shared.
+- If the database can't be used, the index is kept in memory while the server runs.
+- Text of a deleted or changed session is overwritten in the database at the next search, or when the
+  app itself deletes the session. After deleting files by hand, run `mic2md reindex`: it deletes the
+  database. A deleted file's blocks can stay on the disk, as with any file.
+- What you search for isn't saved or logged.
+- Hits never show text from a sensitive session.
+- Remove the folder to get rid of indexes for output folders you no longer have.
+
 ## Data sensitivity
 
 - **Audio**: raw mic input, only ever held in memory (`audio.py`), never written to disk.

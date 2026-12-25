@@ -124,3 +124,21 @@ class TagCount(BaseModel):
 
 class TagList(BaseModel):
     items: list[TagCount]
+
+
+class SearchHit(BaseModel):
+    at: int | None
+    field: Literal["title", "participants", "summary", "notes", "body", "original"]
+    before: str
+    match: str
+    after: str
+
+
+class SearchItem(BaseModel):
+    session: SessionItem
+    hits: list[SearchHit]
+
+
+class SearchResult(BaseModel):
+    total: int
+    items: list[SearchItem]

@@ -61,7 +61,7 @@ Index updated: ~/Documents/mic2md/index.md
   Each sentence is committed as soon as you pause. Pass `--transcript`/`-t` to also print each
   finished sentence to the terminal as it's saved.
 - **Local web page and API.** `mic2md web` opens a page on `127.0.0.1` that lists every session and
-  shows its summary, text, original and notes. Other programs on this computer can read the same
+  shows its summary, text, original and notes. The API can also search in all of them. Other programs on this computer can read the same
   things with a key, see [docs/api.md](docs/api.md).
 - **Neural speech detection.** [Silero VAD](https://github.com/snakers4/silero-vad) decides
   when you're speaking, so fans, typing and room noise don't start or cut off sentences.
@@ -209,7 +209,7 @@ Without a command, `mic2md` records, polishes and summarizes. `p` and `s` are sh
 | `summarize [FILE]` (`s`) | Add meeting notes to the top of a session file; imports files from outside the output folder first. Without FILE: record a new meeting, polish it, then summarize it |
 | `notes` (`n`) | Paste a transcript (end with Ctrl+D, or pipe it in) and save it as a session without any LLM pass; asks for date, language, type and meeting |
 | `tag [FILE...] [--all]` | Add topic tags. Named files are always re-tagged; `--all` picks every session without LLM tags. Your own tags are kept |
-| `reindex` | Rebuild `index.md` and move sessions saved by older versions into `transcripts/meeting/YYYY-MM/` |
+| `reindex` | Rebuild `index.md`, move sessions saved by older versions into `transcripts/meeting/YYYY-MM/` and clear the search index |
 | `web` (`w`) | Serve a web page and an [API](docs/api.md) for your sessions on `127.0.0.1` (`--port/-p`, default 8765). Opens the browser signed in; `--no-open` prints the sign-in link instead. Run it again to sign in once more while it runs. Ctrl+C stops it |
 | `models` | List Whisper models and which are downloaded |
 
@@ -262,7 +262,8 @@ Put your preferred defaults in your shell profile, for example
 | sv | `large` *(default)* | ~1.1 GB | KB-Whisper, best Swedish accuracy |
 
 Models are cached in `~/.cache/mic2md/models/` (or `$XDG_CACHE_HOME/mic2md/models/` if
-`XDG_CACHE_HOME` is set). You can change this with `MIC2MD_CACHE_DIR`.
+`XDG_CACHE_HOME` is set). You can change this with `MIC2MD_CACHE_DIR`. The search index of `mic2md web` is in
+`~/.cache/mic2md/search/` (or `$MIC2MD_CACHE_DIR/search/`). It holds the text of your sessions.
 
 ## Output file
 

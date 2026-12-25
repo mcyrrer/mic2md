@@ -17,6 +17,7 @@ from typing import Annotated, Literal, get_args
 from fastapi import APIRouter, Query
 
 from mic2md import index
+from mic2md.content import decode, original_text
 from mic2md.server import markdown
 from mic2md.server.errors import ApiError
 from mic2md.server.schemas import (
@@ -39,9 +40,7 @@ from mic2md.writer import (
     is_sensitive,
     normalize_tag,
     normalize_tags,
-    own_transcript,
     parse_tags,
-    raw_path,
     readable_body,
     session_type,
     split_front_matter,
@@ -53,11 +52,6 @@ _TIME = r"([0-9]{1,3}):([0-9]{2}):([0-9]{2})"
 _STAMPED = re.compile(rf"\A\[{_TIME}\] ?(.*)\Z", re.S)
 _DURATION = re.compile(rf"\A{_TIME}\Z")
 log = logging.getLogger("mic2md.server")
-
-
-def _decode(data: bytes) -> str:
-    """Like ``Path.read_text``, but bytes that aren't UTF-8 are shown as � instead of failing."""
-    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _seconds(hours: str, minutes: str, seconds: str) -> int:
@@ -168,7 +162,7 @@ class SessionStore:
             return cached
         path = Path(entry.path)
         try:
-            found = _describe(path, _decode(path.read_bytes()))
+            found = _describe(path, decode(path.read_bytes()))
         except FileNotFoundError:
             return None
         except OSError:
@@ -183,18 +177,23 @@ class SessionStore:
             found = found[0], neutral
         return _Cached(version, found)
 
-    def items(self) -> list[SessionItem]:
-        """Every session, newest first; sensitive ones without title, tags and participants."""
+    def by_path(self) -> dict[str, SessionItem]:
+        """Every session by its file, newest first; sensitive ones without title, tags and
+        participants."""
         with self._lock:
             read = {e.path: c for e in self._files() if (c := self._read(e)) is not None}
             self._cache = read
-        found = [c.found for c in read.values() if c.found is not None]
+        found = [(*c.found, path) for path, c in read.items() if c.found is not None]
         found.sort(key=lambda f: (f[0], f[1].id), reverse=True)
-        ids = Counter(item.id for _, item in found)
-        return [
-            item.model_copy(update={"duplicate": True}) if ids[item.id] > 1 else item
-            for _, item in found
-        ]
+        ids = Counter(item.id for _, item, _ in found)
+        return {
+            path: item.model_copy(update={"duplicate": True}) if ids[item.id] > 1 else item
+            for _, item, path in found
+        }
+
+    def items(self) -> list[SessionItem]:
+        """The sessions of :meth:`by_path`."""
+        return list(self.by_path().values())
 
     def tag_counts(self) -> list[tuple[str, int]]:
         """As ``index.tag_counts``, but from the cache."""
@@ -219,14 +218,14 @@ class SessionStore:
             raise ApiError(404, "not_found", "There is no such session.") from None
         except OSError:
             raise ApiError(500, "internal", "The session file could not be read.") from None
-        text = _decode(data)
+        text = decode(data)
         described = _describe(path, text)
         if described is None:
             raise ApiError(404, "not_found", "There is no such session.")
         meta, _ = split_front_matter(text)
         summary = extract_summary(text) or None
         body = readable_body(text)
-        original = self._original(path, text)
+        original = original_text(self.output_dir, path, text)
         return Session(
             **described[1].model_dump(),
             user_tags=normalize_tags(user_tags(meta)),
@@ -246,26 +245,6 @@ class SessionStore:
             whisper_model=meta.get("whisper_model") or None,
             job=None,
         )
-
-    def _original(self, path: Path, text: str) -> str | None:
-        """What was said, chosen as in ``writer.polish_source``: the session's own text if it was
-        never polished, else the kept ``.raw.md`` or the raw section of an old file."""
-        own, is_original = own_transcript(text)
-        if own and not split_front_matter(text)[0].get("llm_model"):
-            return own
-        raw = raw_path(path)
-        root = (self.output_dir / TRANSCRIPTS_DIR).resolve()
-        try:
-            # is_file: opening a pipe would wait forever.
-            if (
-                raw.is_file()
-                and raw.resolve().is_relative_to(root)
-                and (kept := _decode(raw.read_bytes()).strip())
-            ):
-                return kept
-        except OSError:
-            pass
-        return own if is_original else None
 
 
 def create_router(store: SessionStore) -> APIRouter:

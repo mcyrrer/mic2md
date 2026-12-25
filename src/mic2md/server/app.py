@@ -22,7 +22,8 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import Receive, Scope, Send
 
 from mic2md import __version__, llm
-from mic2md.server import auth, errors, sessions
+from mic2md.search import SearchIndex
+from mic2md.server import auth, errors, search, sessions
 from mic2md.server.auth import AccessMiddleware, Auth, is_api
 from mic2md.server.lifecycle import Lifecycle, Server
 from mic2md.server.schemas import ErrorBody, Status
@@ -146,11 +147,13 @@ def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
     app.state.lifecycle = Lifecycle()
     errors.install(app)
     store = sessions.SessionStore(output_dir)
+    app.state.search = SearchIndex(output_dir)  # refresh() it after deleting a session
     # Only for openapi.json: the middleware does the checking.
     documented = [Depends(HTTPBearer(auto_error=False, description="The key in the key file."))]
     for router in (
         _status_router(output_dir, deps),
         sessions.create_router(store),
+        search.create_router(store, app.state.search),
         auth.create_code_router(deps.auth),
     ):
         app.include_router(router, dependencies=documented)
