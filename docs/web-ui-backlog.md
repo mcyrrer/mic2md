@@ -1,0 +1,265 @@
+# Web UI and local API: backlog
+
+Ordered plan for turning the read-only `mic2md web` page into a full local workspace with an
+API. Work from the top: each item only depends on items above it, and each is one pull request.
+
+**Scope:** one person on one computer. No SSO, roles, sharing, central server or integration
+with a specific other program. The API is general.
+
+**Size:** S = one module, M = a few modules, L = touches the core or a whole view.
+
+## Decisions this plan builds on
+
+- **Markdown stays the source of truth.** Anything else (SQLite, `index.md`) can be deleted and
+  rebuilt from the files.
+- **The CLI keeps working without the server.** CLI and API call the same core code.
+- **FastAPI, plain HTML and JavaScript.** No Node build step, so `uv tool install` still works.
+  Live updates use server-sent events (SSE).
+- **Loopback only, always with a key.** `127.0.0.1`, plus checks of `Host` and `Origin`.
+- **A session's id is its file name without `.md`.** Editing a title never renames the file.
+- **Not in this plan:** saving audio, speaker identification, starting the server at login.
+
+## Rules for every item
+
+- Existing files must open unchanged. Never lose transcript text.
+- Tests run without a mic, model or LLM. `pytest` and `ruff` pass.
+- `CLAUDE.md`, `README.md` and the affected file in `docs/` are updated in the same PR.
+
+## Overview
+
+| # | Item | Size | Depends on |
+|---|---|---|---|
+| **A** | **Protect the data** | | |
+| 1 | Run tests and lint in CI | S | |
+| 2 | Keep the original transcript | M | 1 |
+| 3 | Your own tags | S | 1 |
+| 4 | Sensitive sessions | S | 1 |
+| **B** | **Separate the core from the terminal** | | |
+| 5 | LLM pipeline without terminal code | M | 2, 3 |
+| 6 | Recording engine without terminal code | L | 5 |
+| **C** | **First usable version** | | |
+| 7 | API: server, key and reading | M | 2, 3, 4 |
+| 8 | API: recording and live text | L | 6, 7 |
+| 9 | UI: shell and overview | M | 7 |
+| 10 | UI: new recording with tag autocomplete | M | 8, 9 |
+| 11 | UI: session page | M | 9 |
+| **D** | **Work with the content** | | |
+| 12 | Edit, delete and re-run | M | 5, 11 |
+| 13 | Full-text search | M | 9 |
+| 14 | Structured decisions and actions | L | 5, 12 |
+| 15 | UI: actions view and timeline | M | 14 |
+| 16 | Import and export | M | 12 |
+| 17 | Glossary, templates and settings | M | 10, 12 |
+| **E** | **Finish** | | |
+| 18 | Hardening and release | M | all |
+
+---
+
+## A. Protect the data
+
+### 1. Run tests and lint in CI (S)
+
+Today only `uv.lock` is checked. The refactoring in B needs a safety net.
+
+- [ ] Workflow that runs `pytest`, `ruff check` and `ruff format --check` on every PR.
+
+**Done when:** a failing test makes the PR check fail.
+
+### 2. Keep the original transcript (M)
+
+A successful polish replaces the raw text, so what the LLM changed can't be checked. This comes
+early because every recording until then loses its original.
+
+- [ ] Before the polished text is written, save the raw lines as `<name>.raw.md` beside the
+  session, with times and `word(?)` marks. `index._SESSION_NAME` already ignores that name.
+- [ ] `polish` reads the `.raw.md` file when there is one, so a re-run starts from the original.
+- [ ] `reindex` moves both files together.
+- [ ] Setting to turn it off (`--no-keep-raw`).
+
+**Done when:** the original is byte-for-byte the same after polishing twice, and a failure
+between the two writes loses nothing.
+
+### 3. Your own tags (S)
+
+- [ ] `--tags "a, b"` when recording, written to the front matter at the start.
+- [ ] One merge rule: your tags first, then the LLM's, no duplicates, at most `MAX_TAGS`. Today
+  `polish`, `summarize` and `tag` overwrite the whole list.
+- [ ] Remember which tags are yours (`user_tags:`), so a re-run only replaces the LLM's.
+- [ ] `index.tag_counts()` returns tags with counts, most used first. `known_tags` uses it.
+
+**Done when:** a tag set at the start is still there after polish, summarize and `tag`.
+
+### 4. Sensitive sessions (S)
+
+- [ ] `--sensitive`, saved as `sensitive: true`.
+- [ ] The file name gets no title slug, and `index.md` shows a neutral title.
+- [ ] A sensitive session is not sent to a cloud backend unless you confirm it for that session.
+
+**Done when:** the real title is only found inside the session's own files.
+
+## B. Separate the core from the terminal
+
+### 5. LLM pipeline without terminal code (M)
+
+Polish, tags and summary live in `cli.py`, mixed with spinners and `typer.Exit`.
+
+- [ ] `pipeline.py` with polish, tag and summarize steps that report events (started, text,
+  done, failed) and return results.
+- [ ] A step can be cancelled without Ctrl+C.
+- [ ] The CLI shows those events. Its output stays the same.
+
+**Done when:** the whole chain runs in a test with a fake LLM and no console.
+
+### 6. Recording engine without terminal code (L)
+
+`Recorder` is stopped by `KeyboardInterrupt` and draws in `LiveView`. The riskiest item.
+
+- [ ] `engine.py`: `start(options)`, `stop()`, `add_note(text)` and events for partial text,
+  finished line, level and state.
+- [ ] `stop()` finishes the sentence in progress, as Ctrl+C does today.
+- [ ] A lock so the CLI and the server can't record at the same time.
+- [ ] The CLI uses the engine. Fullscreen view, `n` for notes and Ctrl+C work as before.
+
+**Done when:** a test records synthetic audio from a thread and stops it without losing the last
+sentence, and a manual recording on macOS works from the terminal.
+
+## C. First usable version
+
+### 7. API: server, key and reading (M)
+
+- [ ] FastAPI app, started by `mic2md web`. Imported lazily so `--help` stays fast.
+- [ ] Key in a file only the user can read. Other programs send it as a bearer token; the browser
+  swaps a one-time code for an `HttpOnly`, `SameSite=Strict` cookie.
+- [ ] Reject wrong `Host` and foreign `Origin`.
+- [ ] `GET /api/sessions`, `GET /api/sessions/{id}`, `GET /api/tags?q=`, `GET /api/status`.
+
+**Done when:** calls without a key, from another origin or with `../` in the id are refused in
+tests, and the API is documented at `/api/docs`.
+
+### 8. API: recording and live text (L)
+
+- [ ] `POST /api/recordings` with title, participants, type, language, mic, tags and sensitive.
+  A second start gives 409.
+- [ ] `GET /api/recordings/current`, `.../events` (SSE), `POST .../notes`, `POST .../stop`.
+- [ ] `GET /api/calendar/current` and `GET /api/devices` for the form.
+- [ ] After stop, the pipeline runs as a job whose state survives a page reload.
+- [ ] Stopping the server during a recording saves the text first.
+
+**Done when:** a script can start, follow, annotate and stop a recording, and a client that
+reconnects gets the lines it missed.
+
+### 9. UI: shell and overview (M)
+
+- [ ] Menu, light and dark theme, and a clear sign of whether text stays local or goes to a cloud.
+- [ ] Recent sessions, including failed LLM runs.
+- [ ] Styles and fonts are served from the package. Nothing is loaded from the internet.
+- [ ] Strict content security policy.
+
+**Done when:** it covers what today's `web.py` shows, which is then removed.
+
+### 10. UI: new recording with tag autocomplete (M)
+
+- [ ] Form filled in from the calendar, with a choice when several meetings overlap.
+- [ ] Tag field: suggests used tags with counts, most used first and prefix matches on top.
+  Arrow keys, Enter, comma, Escape and Backspace work. New tags can be created. At most eight.
+- [ ] Tags are normalized exactly as in `llm.normalize_tag`.
+- [ ] Live view with text, level, your own notes, stop, and the progress of each step.
+
+**Done when:** a meeting can be recorded and summarized without a terminal other than the one
+running the server.
+
+### 11. UI: session page (M)
+
+- [ ] Summary and polished text as formatted Markdown, with HTML from the files made harmless.
+- [ ] Tabs for polished text, original and notes. Uncertain words are marked in the original.
+- [ ] Section times in the polished text link to that place in the original.
+
+**Done when:** a file containing `<script>` or a `javascript:` link runs nothing.
+
+*First usable version. Use it for real meetings before going on, and reorder D from that.*
+
+## D. Work with the content
+
+### 12. Edit, delete and re-run (M)
+
+- [ ] `PATCH /api/sessions/{id}` for title, participants, tags, summary and text. Reuses the tag
+  field from item 10.
+- [ ] `POST .../polish`, `.../summarize` and `.../tag` as jobs, with retry after a failure.
+- [ ] `DELETE` moves the session and its original to a trash folder, with undo.
+- [ ] A revision check, so an edit never overwrites a change made in Obsidian or by a job.
+- [ ] Warn before a re-run replaces a summary you have edited.
+
+**Done when:** a stale edit gives 409 and leaves the file untouched.
+
+### 13. Full-text search (M)
+
+- [ ] SQLite FTS5 index over title, summary, notes, polished text and original, kept in the cache
+  folder and rebuilt when missing or damaged.
+- [ ] Notices files changed outside the app.
+- [ ] `GET /api/search` with filters for type, tag, person and date. Hits link to the place.
+- [ ] Sensitive sessions are found, but listed with the neutral title.
+
+**Done when:** deleting the index only costs a rebuild, and Swedish letters match correctly.
+
+### 14. Structured decisions and actions (L)
+
+Today they are free text in the summary. The status you set must live in the Markdown file.
+
+- [ ] An LLM call that returns decisions and actions as JSON (text, owner, deadline, time), with
+  validation. A bad answer only warns.
+- [ ] Stored in the session as an Obsidian-friendly task list between `mic2md:actions` markers.
+- [ ] Owners suggested by the LLM are marked as unconfirmed.
+- [ ] A re-run keeps what you ticked off, confirmed or edited.
+- [ ] `GET` and `PATCH /api/actions`.
+
+**Done when:** an action ticked in Obsidian shows as done in the app, and the reverse.
+
+### 15. UI: actions view and timeline (M)
+
+- [ ] All open actions, owners to confirm, done and decisions, across sessions.
+- [ ] Open actions on the overview.
+- [ ] The timeline on the session page, with decisions, actions and notes as stations. Older
+  sessions without this data show only notes.
+
+**Done when:** a long meeting with 20 stations is still readable on a narrow window.
+
+### 16. Import and export (M)
+
+- [ ] Paste text or choose a file, with the same questions as `mic2md notes`, tags included.
+- [ ] Export to Markdown, Word and PDF, and copy to the clipboard.
+- [ ] Choose what to include. Notes and original are off by default.
+
+**Done when:** an exported Word file opens with headings and tables intact.
+
+### 17. Glossary, templates and settings (M)
+
+- [ ] Edit `glossary.txt` and a summary template per session type. Built-in ones can be restored.
+- [ ] Settings file for language, model, mic, LLM and privacy. Order: flag, environment variable,
+  settings file, default.
+- [ ] Status for Ollama, models and microphone, with what to do when something is missing.
+- [ ] Create a new API key.
+
+**Done when:** the CLI and the UI use the same settings.
+
+## E. Finish
+
+### 18. Hardening and release (M)
+
+- [ ] Browser tests of the main flows with a fake engine. Accessibility check against WCAG 2.1 AA.
+- [ ] UI text in Swedish and English.
+- [ ] Checksums for downloaded models.
+- [ ] Copilot: the transcript is passed as a command argument and can be seen by other processes.
+  Warn in the UI, or remove the choice there until the CLI offers another way.
+- [ ] `docs/security.md` rewritten: it says there is no network listener.
+- [ ] Choose a license for the repository.
+
+**Done when:** a clean Mac can go from install to a finished summary using only the README.
+
+## Risks to check early
+
+| Risk | Where | What to do |
+|---|---|---|
+| macOS grants mic and calendar access to the program that starts the server | 8 | Start from the terminal at first. Try it on a Mac before building item 10 |
+| Whisper and the server share one process | 6, 8 | Run the engine in its own thread and measure that live text keeps up |
+| Polished text has times per section, not per line | 11, 15 | Timeline stations link to the original, which has a time per line |
+| Files are changed in Obsidian while the app is open | 12, 13 | Revision check on write, change check on read |
