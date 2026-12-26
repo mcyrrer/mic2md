@@ -37,7 +37,17 @@ CSP = (
     "img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; "
     "frame-ancestors 'none'"
 )
-SETTABLE = {"signed_in", "sessions", "tags", "status", "calendar", "devices", "recording", "models"}
+SETTABLE = {
+    "signed_in",
+    "sessions",
+    "tags",
+    "status",
+    "calendar",
+    "devices",
+    "recording",
+    "models",
+    "indexing",
+}
 ACTIVE = {"loading", "recording", "finishing"}
 BUSY = {"waiting", "running"}
 HOSTILE = '<img src=x onerror="window.pwned=1"><script>window.pwned=1</script>'
@@ -83,13 +93,17 @@ def line(at: int | None, text: str, *uncertain: str) -> dict[str, Any]:
     return {"at": at, "text": text, "uncertain": list(uncertain)}
 
 
+def action(n: int, text: str, owner: str = "", **changes: Any) -> dict[str, Any]:
+    item = {"n": n, "text": text, "done": False, "owner": owner, "owner_confirmed": bool(owner)}
+    return item | {"due": "", "at": None} | changes
+
+
 def sample_sessions() -> list[dict[str, Any]]:
     return [
         session(
             "2026-12-22T10-00-00-releaseplanering-2-4",
             "Releaseplanering 2.4",
             tags=["release-2-4", "inloggning", "dokumentation"],
-            open_actions=2,
             summary_html="<h2>Det viktigaste</h2>\n<ul>\n<li>Version 2.4 släpps den 14 januari, en "
             "vecka senare än planerat.</li>\n<li>Inloggningsfelet måste vara löst innan "
             "testperioden börjar.</li>\n</ul>\n<h2>Öppna frågor</h2>\n<table>\n<thead><tr>"
@@ -117,24 +131,8 @@ def sample_sessions() -> list[dict[str, Any]]:
             ],
             notes=[{"at": 190, "text": "Kolla med supporten hur många som har drabbats"}],
             actions=[
-                {
-                    "n": 1,
-                    "text": "Rätta inloggningsfelet",
-                    "done": False,
-                    "owner": "Erik Lund",
-                    "owner_confirmed": True,
-                    "due": "2027-01-08",
-                    "at": 560,
-                },
-                {
-                    "n": 2,
-                    "text": "Boka testperiod med pilotkunderna",
-                    "done": False,
-                    "owner": "Anna Berg",
-                    "owner_confirmed": False,
-                    "due": "",
-                    "at": None,
-                },
+                action(1, "Rätta inloggningsfelet", "Erik Lund", due="2027-01-08", at=560),
+                action(2, "Boka testperiod med pilotkunderna", "Anna Berg", owner_confirmed=False),
             ],
             decisions=[{"n": 1, "text": "Releasen flyttas till den 14 januari", "at": 980}],
         ),
@@ -154,6 +152,8 @@ def sample_sessions() -> list[dict[str, Any]]:
             sensitive=True,
             participants=["Erik Lund"],
             tags=["lön"],
+            actions=[action(1, "Höj Eriks lön", "Maria Ek", owner_confirmed=False, at=60)],
+            decisions=[{"n": 1, "text": "Lönen höjs", "at": 60}],
             summary_html="<p>Genomgång av året.</p>\n",
             body_html="<p>Vi tittar på målen igen i mars.</p>\n",
         ),
@@ -182,7 +182,9 @@ def sample_sessions() -> list[dict[str, Any]]:
             body_html="<p>&lt;img src=x onerror=window.pwned=1&gt; "
             '<a href="https://example.com/">ut</a> <a href="annan-fil.md">in</a></p>\n',
             original=[line(5, HOSTILE, "script")],
-            notes=[{"at": None, "text": HOSTILE}],
+            notes=[{"at": None, "text": HOSTILE}, {"at": 5, "text": HOSTILE}],
+            actions=[action(1, HOSTILE, HOSTILE, owner_confirmed=False, due="<b>nu</b>", at=5)],
+            decisions=[{"n": 1, "text": HOSTILE, "at": 5}],
         ),
     ]
 
@@ -263,6 +265,7 @@ class Fake:
         ]
         self.failures: dict[str, dict[str, Any]] = {}  # "GET /api/tags" -> status, code, times…
         self.jobs: dict[str, dict[str, Any]] = {}
+        self.indexing: dict[str, int] | None = None
         self.recording = idle()
         self.started = 0.0
         self.next_id: str | None = None
@@ -281,7 +284,7 @@ class Fake:
                 if key not in SETTABLE:
                     raise Problem(422, "invalid", f"Can't set {key}.")
                 old = getattr(self, key)
-                setattr(self, key, old | value if isinstance(old, dict) else value)
+                setattr(self, key, old | value if isinstance(old, dict) and value else value)
         elif name == "fail":  # {"GET /api/tags": {"status": 500, "delay": 0.2, "times": 1}}
             self.failures = data
         elif name == "emit":  # {"name": "line", "data": {...}}
@@ -491,6 +494,20 @@ class Fake:
                 "body_html": "<p>Budgeten för första kvartalet ligger lite över.</p>\n",
             }
 
+    def change_action(self, id: str, n: int, body: dict[str, Any]) -> dict[str, Any]:
+        found = self.find(id)
+        if body["revision"] != revision(found):
+            raise Problem(409, "conflict", "The session was changed in the meantime.")
+        item = next((a for a in found["actions"] if a["n"] == n), None)
+        if item is None:
+            raise Problem(404, "not_found", "There is no such action.")
+        if body.get("text") == "":
+            raise Problem(422, "invalid", "text: can't be empty")
+        if body.get("owner") is not None:
+            item["owner_confirmed"] = bool(body["owner"])
+        item |= {k: v for k, v in body.items() if k != "revision" and v is not None}
+        return {"revision": revision(found), "action": item}
+
     def find(self, id: str) -> dict[str, Any]:
         found = [s for s in self.sessions if s["id"] == id]
         if len(found) > 1:
@@ -518,8 +535,71 @@ ITEM_KEYS = [
 ]
 
 
+def revision(full: dict[str, Any]) -> str:
+    return str(hash(json.dumps({k: v for k, v in full.items() if k not in {"job", "revision"}})))
+
+
+def listed(fake: Fake, name: str) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """(session, its action or decision) for all, without the text of sensitive ones."""
+    hidden = {"text": ""} | ({"owner": ""} if name == "actions" else {})
+    return [(s, i | hidden if s["sensitive"] else i) for s in fake.sessions for i in s[name]]
+
+
+def list_actions(fake: Fake, status: str) -> dict[str, Any]:
+    every = listed(fake, "actions")
+    real = [a for s in fake.sessions for a in s["actions"]]  # with the owners
+    chosen = {
+        "all": every,
+        "open": [e for e in every if not e[1]["done"]],
+        "done": [e for e in every if e[1]["done"]],
+        "unconfirmed": [
+            e
+            for e, a in zip(every, real, strict=True)
+            if a["owner"] and not a["owner_confirmed"] and not a["done"]
+        ],
+    }
+    counts = {name: len(chosen[name]) for name in ("open", "done", "unconfirmed")}
+    return {
+        "counts": counts | {"decisions": len(listed(fake, "decisions"))},
+        "items": [
+            {"session": list_item(s), "revision": revision(s), "action": a}
+            for s, a in chosen[status]
+        ],
+    }
+
+
+def search(fake: Fake, query: dict[str, str]) -> dict[str, Any]:
+    """A plain substring search with the real answer's shape."""
+    words = query.get("q", "").lower()
+    items = []
+    for s in fake.sessions:
+        fields = [("title", None, s["title"]), ("body", 0, re.sub("<[^>]+>", "", s["body_html"]))]
+        fields += [("notes", n["at"], n["text"]) for n in s["notes"]]
+        fields += [("actions", a["at"], a["text"]) for a in s["actions"] + s["decisions"]]
+        fields += [("original", o["at"], o["text"]) for o in s["original"] or []]
+        hits = []
+        for field, at, text in fields:
+            if (i := text.lower().find(words)) >= 0:
+                parts = text[max(0, i - 60) : i], text[i : i + len(words)], text[i + len(words) :]
+                before, match, after = parts
+                hit = {"at": at, "field": field, "before": before, "match": match}
+                hits.append(hit | {"after": after[:100]})
+        item = list_item(s)
+        wanted = (
+            query.get("type", s["type"]) == s["type"]
+            and query.get("tag", "") in ["", *item["tags"]]
+            and query.get("person", "").lower() in " ".join(item["participants"]).lower()
+            and query.get("from", "") <= s["started"][:10] <= query.get("to", "9999")
+        )
+        if hits and wanted:
+            items.append({"session": item, "hits": [] if s["sensitive"] else hits[:5]})
+    page = items[: int(query.get("limit", 20))]
+    return {"total": len(items), "items": page, "indexing": fake.indexing}
+
+
 def list_item(full: dict[str, Any]) -> dict[str, Any]:
     item = {key: full[key] for key in ITEM_KEYS}
+    item["open_actions"] = sum(not a["done"] for a in full["actions"])
     return item | {"title": "", "tags": [], "participants": []} if full["sensitive"] else item
 
 
@@ -536,8 +616,16 @@ def answer(fake: Fake, method: str, path: str, query: dict[str, str], body: Any)
         return 200, {"total": len(items), "items": page}
     if m := re.fullmatch(r"/api/sessions/([^/]+)", path):
         found = fake.find(m[1])
-        text = json.dumps({k: v for k, v in found.items() if k != "job"})
-        return 200, found | {"revision": str(hash(text))}
+        return 200, found | {"revision": revision(found)}
+    if (m := re.fullmatch(r"/api/sessions/([^/]+)/actions/(\d+)", path)) and method == "PATCH":
+        return 200, fake.change_action(m[1], int(m[2]), body)
+    if (method, path) == ("GET", "/api/actions"):
+        return 200, list_actions(fake, query.get("status", "all"))
+    if (method, path) == ("GET", "/api/decisions"):
+        items = [{"session": list_item(s), "decision": d} for s, d in listed(fake, "decisions")]
+        return 200, {"items": items}
+    if (method, path) == ("GET", "/api/search"):
+        return 200, search(fake, query)
     if (m := re.fullmatch(r"/api/sessions/([^/]+)/process", path)) and method == "POST":
         return 202, fake.process(m[1], body)
     if (m := re.fullmatch(r"/api/sessions/([^/]+)/notes", path)) and method == "POST":
@@ -610,7 +698,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        self.handle_call("POST", json.loads(raw or b"{}"))
+        self.handle_call(self.command, json.loads(raw or b"{}"))
+
+    do_PATCH = do_POST
 
     def handle_call(self, method: str, body: Any) -> None:
         url = urlsplit(self.path)
@@ -647,7 +737,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
             if not fake.signed_in:
                 raise Problem(401, "unauthorized", "Open the page with mic2md web.")
-            if method == "POST" and self.headers.get("X-Mic2md") != "1":
+            if method != "GET" and self.headers.get("X-Mic2md") != "1":
                 raise Problem(403, "forbidden", "The X-Mic2md header is missing.")
             if path == "/api/recordings/current/events":
                 return self.stream()

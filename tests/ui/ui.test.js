@@ -71,7 +71,9 @@ test("overview lists sessions, with a neutral title for sensitive ones", async (
   await see(page, ".line", "Enskilt samtal");
   await see(page, ".line", "42 min");
   await see(page, ".line", "1 tim 2 min");
-  await see(page, "main", "2 öppna åtgärder");
+  await see(page, "#open-actions", "4 öppna åtgärder");
+  await see(page, "main", "Rätta inloggningsfelet");
+  await see(page, "main", "1 åtgärd. Texten visas bara i inspelningen.");
   await see(page, "#mode", "Allt stannar på datorn");
   assert.ok(!(await page.innerText("main")).includes("Lönesamtal"));
   assert.equal(await focused(page), "BODY");
@@ -1217,6 +1219,314 @@ function lowContrast() {
     if ((a + 0.05) / (b + 0.05) < (large ? 3 : 4.5)) bad.push(`${((a + 0.05) / (b + 0.05)).toFixed(2)} ${walker.currentNode.data}`);
   }
   return bad;
+}
+
+// ---------------------------------------------------------------- search, actions, timeline
+
+const patches = async (id = RELEASE) => (await cmd("requests")).filter((r) => r.method === "PATCH" && r.path.startsWith(`/api/sessions/${id}/actions/`));
+const full = async (id = RELEASE) => (await fetch(`${base}/api/sessions/${id}`)).json();
+const act = (page, text) => page.locator(".acts > li", { hasText: text });
+/** Change a session on the server, as Obsidian would. */
+async function elsewhere(change, id = RELEASE) {
+  const { sessions } = { sessions: await Promise.all((await (await fetch(`${base}/api/sessions`)).json()).items.map((item) => full(item.id))) };
+  change(sessions.find((s) => s.id === id));
+  await cmd("set", { sessions });
+}
+
+test("search from any page: hits lead to the place, and the question stays out of the address", async (page) => {
+  await open(page, `#mote-${BUDGET}`);
+  await page.keyboard.press("/");
+  assert.equal(await focused(page), "find");
+  await page.keyboard.type("testperiod");
+  await page.keyboard.press("Enter");
+  await see(page, "#q-status", "1 inspelning");
+  assert.equal(await focused(page), "q");
+  assert.equal(await page.inputValue("#q"), "testperiod");
+  assert.equal(await page.isVisible("#find"), false);
+  assert.ok(page.url().endsWith("/#sok"));
+  assert.equal(await page.title(), "Sök – mic2md");
+  await see(page, ".hits", /Åtgärder och beslut[^]*Originaltext 00:09:20/);
+  assert.equal(await page.locator(".hits mark").first().innerText(), "testperiod");
+  await shot(page, "search-light");
+  await page.click(".hits a:has-text('Putsad text')");
+  await see(page, "[aria-selected=true]", "Putsad text");
+  assert.match(await page.evaluate(() => document.activeElement.textContent), /Erik tar inloggningsfelet/);
+  assert.equal(await page.evaluate(() => String([...CSS.highlights.get("found")][0])), "testperiod");
+  await page.goBack();
+  await see(page, "#q-status", "1 inspelning");
+  assert.match(await page.evaluate(() => document.activeElement.textContent), /Putsad text/); // back where you were
+  await page.click(".hits a:has-text('Originaltext')");
+  await see(page, ".tr.on", "klart innan testperioden");
+  await page.goBack();
+  await page.click(".hits a:has-text('Åtgärder')");
+  await see(page, ".panel .on", "Boka testperiod");
+  const history = await page.evaluate(() => JSON.stringify([history.state, location.href, { ...localStorage }, { ...sessionStorage }]));
+  assert.ok(!history.includes("testperiod"));
+});
+
+test("search: typing asks once, one question at a time, and old answers are dropped", async (page) => {
+  await cmd("fail", { "GET /api/search": { delay: 0.6, q: "b" } });
+  await open(page, "#sok");
+  await page.locator("#q").pressSequentially("b");
+  await eventually(async () => assert.equal((await calls("GET", "/api/search")).length, 1));
+  await page.locator("#q").pressSequentially("udget", { delay: 20 });
+  await wait(300);
+  assert.equal((await calls("GET", "/api/search")).length, 1); // waits for the first
+  await see(page, ".found", "Budgetavstämning");
+  assert.deepEqual((await calls("GET", "/api/search")).map((r) => r.query.q), ["b", "budget"]);
+  await page.fill("#q", "?!");
+  await wait(400);
+  assert.equal((await calls("GET", "/api/search")).length, 2); // nothing to look for
+  assert.equal(await page.locator(".found > li").count(), 0);
+  await page.fill("#q", "finnsinte");
+  await see(page, "#q-status", "Inga inspelningar matchar");
+});
+
+test("search: filters, and sensitive sessions without their text", async (page) => {
+  await open(page, "#sok");
+  await page.fill("#q", "e");
+  await see(page, ".found", "Enskilt samtal");
+  await see(page, ".found", "visas bara på inspelningens egen sida");
+  assert.ok(!/Lönesamtal|målen/.test(await page.innerText("main")));
+  await page.fill("#q-person", "anna");
+  await eventually(async () => assert.equal(await page.locator(".found > li").count(), 2));
+  await see(page, "#filters summary", "1 valda");
+  await page.fill("#q-tag", "budget");
+  await eventually(async () => assert.equal(await page.locator(".found > li").count(), 1));
+  await page.click("#q-clear");
+  await eventually(async () => assert.equal(await page.locator(".found > li").count(), 5));
+  await page.selectOption("#q-type", "thoughts");
+  await eventually(async () => assert.equal(await page.locator(".found > li").count(), 1));
+  await page.selectOption("#q-type", "");
+  await page.fill("#q-from", "2026-12-21");
+  await eventually(async () => assert.equal(await page.locator(".found > li").count(), 2));
+  await page.fill("#q-to", "2026-12-20");
+  await see(page, "#filters [role=alert]", "senare än");
+});
+
+test("search: progress while indexing, busy, and the shortcut can be turned off", async (page) => {
+  await cmd("set", { indexing: { done: 50, total: 2000 } });
+  await open(page, "#sok");
+  await page.fill("#q", "budget");
+  await see(page, "#q-progress", "50 av 2000");
+  await cmd("set", { indexing: null });
+  await eventually(async () => assert.equal(await page.innerText("#q-progress"), "")); // by itself
+  await cmd("fail", { "GET /api/search": { status: 503, code: "busy", times: 2 } });
+  await page.fill("#q", "testperiod");
+  await see(page, "#q-progress", "upptagen just nu");
+  await see(page, ".found", "Releaseplanering");
+  assert.equal(await page.innerText("#q-progress"), "");
+  await page.uncheck("#q-slash");
+  await page.keyboard.press("/");
+  assert.equal(await focused(page), "q-slash");
+  await page.check("#q-slash");
+  await page.keyboard.press("/");
+  assert.equal(await focused(page), "q");
+}, { noise: ["503"] });
+
+test("actions page: tick, undo, confirm, and the four lists", async (page) => {
+  await open(page);
+  await page.click("#menu-actions");
+  await see(page, "h1", "Åtgärder");
+  await see(page, "main", "Rätta inloggningsfelet");
+  await see(page, "main", "1 åtgärd. Texten visas bara i inspelningen.");
+  assert.ok(!/Höj Eriks|Lönesamtal|Maria/.test(await page.innerText("main")));
+  assert.match(await page.innerText("#show-open"), /4/);
+  await shot(page, "actions-light");
+  const box = act(page, "Rätta inloggningsfelet").locator("input");
+  await box.focus();
+  await page.keyboard.press("Space");
+  await see(page, "#toast", "Åtgärden är klar");
+  await eventually(async () => assert.match(await page.innerText("#show-done"), /1/));
+  assert.ok(await box.isChecked()); // stays, so that it can be undone
+  assert.ok(await box.evaluate((el) => el === document.activeElement));
+  await page.click("#undo");
+  await see(page, "#toast", "ångrad");
+  assert.equal(await box.isChecked(), false);
+  assert.ok(await box.evaluate((el) => el === document.activeElement));
+  assert.equal((await full()).actions[0].done, false);
+  await page.click("#show-unconfirmed");
+  await see(page, ".help", "Bekräfta innan");
+  await act(page, "Boka testperiod").getByRole("button", { name: "Bekräfta Anna Berg" }).click();
+  await see(page, "#toast", "Ägaren är bekräftad");
+  assert.equal((await full()).actions[1].owner_confirmed, true);
+  await page.click("#show-done");
+  await see(page, "main", "Inga klara");
+  await page.click("#show-decisions");
+  await see(page, "main", "Releasen flyttas till den 14 januari");
+  await see(page, "main", "1 beslut. Texten visas bara");
+  await page.click("section:has-text('Releaseplanering') .plain a");
+  await see(page, ".tr.on", "fjortonde januari");
+});
+
+test("quick ticks are sent one after the other, each with the newest revision", async (page) => {
+  await cmd("fail", { [`PATCH /api/sessions/${RELEASE}/actions/1`]: { delay: 0.3 } });
+  await open(page, "#atgarder");
+  await act(page, "Rätta inloggningsfelet").locator("input").click();
+  await act(page, "Boka testperiod").locator("input").click();
+  await eventually(async () => assert.deepEqual((await full()).actions.map((a) => a.done), [true, true]));
+  assert.equal((await patches()).length, 2); // no conflict on the way
+});
+
+test("editing an action", async (page) => {
+  await open(page, "#atgarder");
+  await act(page, "Boka testperiod").getByRole("button", { name: "Redigera" }).click();
+  assert.match(await focused(page), /-text$/);
+  await page.keyboard.press("Escape");
+  assert.match(await focused(page), /-edit$/);
+  await page.keyboard.press("Enter");
+  const form = page.locator(".editing");
+  await form.locator("textarea").fill("  ");
+  await form.locator("[type=submit]").click();
+  await see(page, ".editing [role=alert]", "Skriv vad som ska göras");
+  await form.locator("textarea").fill("Boka testperiod i januari");
+  await form.getByLabel("Senast").fill("2020-01-02");
+  await page.keyboard.press("Enter");
+  await see(page, "main", /Boka testperiod i januari[^]*Anna Berg \(ej bekräftad\), senast 2020-01-02, försenad/);
+  const [{ body }] = await patches();
+  assert.deepEqual(Object.keys(body).sort(), ["due", "revision", "text"]); // only what was changed
+  await page.click("#undo");
+  await see(page, "main", "Boka testperiod med pilotkunderna");
+  assert.equal((await full()).actions[1].due, "");
+});
+
+test("an action changed elsewhere is never overwritten", async (page) => {
+  await open(page, "#atgarder");
+  await see(page, "main", "Boka testperiod");
+  // Another part of the file: the change is made in the new version, with the action's new number.
+  await elsewhere((s) => { s.actions = [{ ...s.actions[0], n: 1, text: "Ny först" }, { ...s.actions[0], n: 2 }, { ...s.actions[1], n: 3 }]; });
+  await act(page, "Rätta inloggningsfelet").locator("input").click();
+  await see(page, "#toast", "Åtgärden är klar");
+  assert.deepEqual((await full()).actions.map((a) => a.done), [false, true, false]);
+  // The action itself: nothing is changed, and what was typed can be copied.
+  await act(page, "Boka testperiod").getByRole("button", { name: "Redigera" }).click();
+  await page.fill(".editing textarea", "Min version");
+  await elsewhere((s) => { s.actions[2].text = "Boka i mars"; });
+  await page.keyboard.press("Enter");
+  await see(page, ".editing [role=alert]", "är inte sparat");
+  assert.equal(await page.inputValue(".editing textarea"), "Min version");
+  assert.equal(await page.isVisible(".editing [type=submit]"), false);
+  await see(page, "main", "Boka i mars");
+  assert.equal((await full()).actions[2].text, "Boka i mars");
+  await page.click(".editing button:has-text('Avbryt')");
+  await elsewhere((s) => { s.actions[2].text = "Boka i april"; });
+  await act(page, "Boka i mars").locator("input").click();
+  await see(page, "main [role=alert]", "ändrats någon annanstans");
+  await see(page, "main", "Boka i april");
+  assert.equal((await full()).actions[2].done, false);
+}, { noise: ["409"] });
+
+test("the session page: actions can be changed there, and typing survives a reload of the data", async (page) => {
+  await open(page, `#mote-${RELEASE}`);
+  await act(page, "Rätta inloggningsfelet").locator("input").click();
+  await see(page, "#toast", "Åtgärden är klar");
+  await see(page, "#timeline li.k-action", "klart");
+  await act(page, "Boka testperiod").getByRole("button", { name: "Redigera" }).click();
+  await page.fill(".editing textarea", "Halvskrivet");
+  await elsewhere((s) => { s.notes.push({ at: 700, text: "Ny anteckning" }); });
+  await page.evaluate((id) => dispatchEvent(new CustomEvent("mic2md:session", { detail: id })), RELEASE);
+  await see(page, "#timeline", "Ny anteckning");
+  assert.equal(await page.inputValue(".editing textarea"), "Halvskrivet");
+  await page.click("#tab-putsad");
+  await page.click("#tab-sammanfattning");
+  assert.equal(await page.inputValue(".editing textarea"), "Halvskrivet");
+  await page.click(".editing [type=submit]");
+  await see(page, ".acts", "Halvskrivet");
+});
+
+test("timeline: a map with the keyboard, and stations lead to the text", async (page) => {
+  await open(page, `#mote-${RELEASE}`);
+  await page.waitForSelector("#timeline.wide");
+  assert.deepEqual(await page.locator("#timeline .tracks span").allInnerTexts(), ["Avsnitt", "Beslut", "Åtgärder", "Anteckningar"]);
+  await see(page, "#timeline", "1 utan tid visas inte här");
+  assert.equal(await page.locator("#timeline ol a[tabindex='0']").count(), 1);
+  await page.focus("#stop-0");
+  await page.keyboard.press("End");
+  await see(page, ".caption", /00:16:20[^]*Releasen flyttas/);
+  await shot(page, "timeline-light");
+  await page.keyboard.press("Enter");
+  await see(page, ".tr.on", "fjortonde januari");
+  assert.ok(await page.locator(".tr.on").evaluate((el) => el === document.activeElement));
+  assert.equal(await page.locator("#timeline [aria-current]").count(), 1);
+  await page.focus("#tab-original");
+  await page.click("#timeline [aria-current]"); // the same address again
+  assert.ok(await page.locator(".tr.on").evaluate((el) => el === document.activeElement));
+  await page.click("#timeline li.k-section a >> nth=1");
+  await see(page, "[aria-selected=true]", "Putsad text");
+  await see(page, ".prose .on", "Nytt datum");
+  await open(page, "#mote-2026-12-21T16-20-00"); // no times
+  await see(page, ".panel", "Sökningen bör");
+  assert.equal(await page.isVisible("#timeline"), false);
+});
+
+for (const width of [380, 1280]) {
+  test(`timeline: 20 stations at ${width} px`, async (page) => {
+    await page.setViewportSize({ width, height: 900 });
+    await elsewhere((s) => {
+      s.notes = Array.from({ length: 16 }, (_, i) => ({ at: 600 + i * 7, text: `Anteckning ${i} med några ord till` }));
+    });
+    await open(page, `#mote-${RELEASE}`);
+    if (width === 380) await page.click("#timeline summary");
+    await see(page, "#timeline summary", "20 platser");
+    const boxes = await page.locator("#timeline ol a").evaluateAll((els) => els.map((el) => el.getBoundingClientRect()).map(({ x, y, width: w, height: h }) => ({ x, y, w, h })));
+    assert.equal(boxes.length, 20);
+    for (const [i, a] of boxes.entries()) {
+      assert.ok(a.w >= 24 && a.h >= 44);
+      for (const b of boxes.slice(i + 1)) assert.ok(a.x + a.w <= b.x + 0.5 || b.x + b.w <= a.x + 0.5 || a.y + a.h <= b.y + 0.5 || b.y + b.h <= a.y + 0.5, "two stations cover each other");
+    }
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await shot(page, `timeline-20-${width}`);
+  });
+}
+
+test("hostile text in search, actions and the timeline is only text", async (page) => {
+  const clean = async () => {
+    assert.equal(await page.locator("main :is(img, script, b)").count(), 0);
+    assert.equal(await page.evaluate(() => window.pwned), undefined);
+  };
+  await open(page, "#sok");
+  await page.fill("#q", "<script>");
+  await see(page, ".hits mark", "<script>");
+  await clean();
+  await page.click(".hits a:has-text('Åtgärder')");
+  await see(page, ".panel .on", "<script>");
+  await see(page, "#timeline", "<script>");
+  await clean();
+  await open(page, "#atgarder");
+  await see(page, "main", "senast <b>nu</b>");
+  await clean();
+  await page.locator(".acts > li", { hasText: "<script>" }).getByRole("button", { name: "Redigera" }).click();
+  await see(page, ".editing", "Nu står det ”<b>nu</b>”");
+  await clean();
+  await open(page, "#atgarder/beslut");
+  await see(page, "main", "<script>");
+  await clean();
+});
+
+for (const [width, colorScheme] of [[380, "dark"], [380, "light"], [1280, "dark"], [1280, "light"]]) {
+  test(`search, actions and timeline: contrast and width at ${width} px, ${colorScheme}`, async (page) => {
+    const check = async (name) => {
+      await shot(page, `${name}-${colorScheme}-${width}`);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${name} is too wide`);
+      assert.deepEqual(await page.evaluate(lowContrast), [], name);
+      const nameless = await page.evaluate(() => [...document.querySelectorAll("#view :is(input, select, textarea, button, a)")]
+        .filter((el) => el.checkVisibility() && !el.labels?.length && !el.getAttribute("aria-label") && !el.textContent.trim()).map((el) => el.outerHTML));
+      assert.deepEqual(nameless, [], name);
+    };
+    await open(page, "#sok");
+    await page.fill("#q", "e");
+    await see(page, ".found", "Releaseplanering");
+    await check("sok");
+    await open(page, "#atgarder");
+    await act(page, "Boka testperiod").getByRole("button", { name: "Redigera" }).click();
+    await check("atgarder");
+    await open(page, "#atgarder/beslut");
+    await see(page, "main", "Releasen flyttas");
+    await check("beslut");
+    await open(page, `#mote-${RELEASE}`);
+    if (width === 380) await page.click("#timeline summary");
+    await check("tidslinje");
+  }, { viewport: { width, height: 900 }, colorScheme, reducedMotion: "reduce" });
 }
 
 // ---------------------------------------------------------------- runner
