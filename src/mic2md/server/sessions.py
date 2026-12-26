@@ -153,6 +153,11 @@ def without_details(item: SessionItem) -> SessionItem:
     return item.model_copy(update={**_NEUTRAL, "sensitive": True})
 
 
+def _name_shows_title(path: Path) -> bool:
+    """Whether a file name still has a part of the title, also that of a leftover original."""
+    return index.shows_title(path.name) or bool(index.rename_leftovers(path.parent, path.name))
+
+
 class SessionStore:
     """The session files, read when needed. Changes made by other programs show at once: a file's
     description is only reused while its times, size and inode are the same."""
@@ -322,7 +327,7 @@ class SessionStore:
             whisper_model=meta.get("whisper_model") or None,
             summary_edited=bool(summary) and flagged(meta, SUMMARY_EDITED),
             body_edited=item.polished and flagged(meta, BODY_EDITED),
-            name_shows_title=item.sensitive and index.shows_title(path.name),
+            name_shows_title=item.sensitive and _name_shows_title(path),
             missing=len(_MISSING.findall(original or "")),
             unsaved=[_line(line) for line in self.unsaved_lines(session_id)],
             job=job,

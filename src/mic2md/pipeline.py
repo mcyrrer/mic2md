@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Literal, get_args
 
 from mic2md import actions, index, llm, templates
-from mic2md.edit import BODY_EDITED, SUMMARY_EDITED
+from mic2md.edit import BODY_EDITED, SUMMARY_EDITED, replaces_edited
 from mic2md.llm import Cancelled
 from mic2md.locks import file_lock
 from mic2md.writer import (
@@ -32,9 +32,11 @@ from mic2md.writer import (
     is_sensitive,
     keep_gaps,
     keep_raw,
+    keep_replaced,
     merge_tags,
     parse_document,
     polish_source,
+    readable_body,
     same_transcript,
     session_type,
     set_aside_raw,
@@ -47,6 +49,7 @@ from mic2md.writer import (
 __all__ = [
     "Cancelled",
     "ConsentRequired",
+    "EditedText",
     "Event",
     "LlmConfig",
     "NoTranscript",
@@ -120,6 +123,17 @@ class ConsentRequired(Exception):
         self.uncertain = uncertain
 
 
+class EditedText(Exception):
+    """The steps would replace what the user has changed, and nobody agreed to that."""
+
+    def __init__(self, steps: list[str]) -> None:
+        super().__init__(EDITED)
+        self.steps = steps
+
+
+EDITED = "You have changed what this step would replace, so nothing was replaced."
+
+
 def check_consent(meta: dict[str, str], cfg: LlmConfig, allow_cloud: bool) -> None:
     """Raise :class:`ConsentRequired` unless the LLM may see a session with this front matter."""
     if allow_cloud or not is_sensitive(meta):
@@ -185,6 +199,7 @@ def process_session(
     keep_original: bool = True,
     update_index: bool = True,
     before_send: Callable[[], None] | None = None,
+    replace_edited: bool = False,
 ) -> Result:
     """Run ``steps`` in the order given on the session file ``path`` and save what they give.
 
@@ -197,7 +212,11 @@ def process_session(
     waiting; for a long text also before every further part of it. If it raises, that step and those
     after it fail with that reason, and nothing (more) is sent.
 
+    With ``replace_edited`` a text or summary that the user changed may be replaced; a copy is kept
+    if ``keep_original``. Without it such a step fails, also when the change came during the run.
+
     Raises before anything is sent or changed: :class:`ConsentRequired`, :class:`NoTranscript`,
+    :class:`EditedText`,
     ValueError (a kept original, an unknown step), OSError (the file can't be read). After that
     nothing is raised but KeyboardInterrupt outside a step.
     """
@@ -208,7 +227,7 @@ def process_session(
         raise ValueError(f"Unknown step: {unknown[0]!r}")
     steps = list(dict.fromkeys(steps))
     run = _Run(path, output_dir, cfg, terms, on_event, cancel, allow_cloud, language, keep_original)
-    run.before_send = before_send
+    run.before_send, run.replace_edited = before_send, replace_edited
     try:
         text = path.read_text(encoding="utf-8")
     except UnicodeDecodeError:
@@ -219,7 +238,10 @@ def process_session(
         return run.result
     if not drop_gaps(run.transcript(steps[0] if steps else "summary", text)):
         raise NoTranscript(f"There is no transcript in {path.name}.")
-    check_consent(split_front_matter(text)[0], cfg, allow_cloud)
+    meta = split_front_matter(text)[0]
+    if not replace_edited and (edited := replaces_edited(meta, steps)):
+        raise EditedText(edited)
+    check_consent(meta, cfg, allow_cloud)
 
     with ExitStack() as stack:
         if not run.lock(stack, steps):
@@ -272,6 +294,7 @@ class _Run:
         self.known_tags: list[str] = []
         self.before_send: Callable[[], None] | None = None
         self.refused = False  # by before_send
+        self.replace_edited = False
 
     def emit(self, kind: EventKind, step: Step, text: str = "", chars: int = 0) -> None:
         if self.on_event is not None:
@@ -318,6 +341,8 @@ class _Run:
             # sensitive at any time, and what is read now is what is sent.
             text = self.path.read_text(encoding="utf-8")
             meta = split_front_matter(text)[0]
+            if not self.replace_edited and replaces_edited(meta, [step]):
+                raise _StepFailed(EDITED)
             self._check_allowed(meta)
             done = getattr(self, f"_{step}")(text, meta)
         except (Cancelled, KeyboardInterrupt) as e:
@@ -390,6 +415,7 @@ class _Run:
         if not same_transcript(now, text) or not _same(polish_source(self.path, now), source):
             raise _StepFailed(_CHANGED)
         meta = split_front_matter(now)[0]
+        self._keep_edited("polish", meta, readable_body(now))
         meta.pop(BODY_EDITED, None)
         meta["llm_model"] = self.cfg.label
         _set_failed(meta, remove="polish")
@@ -412,6 +438,12 @@ class _Run:
             notes=extract_notes(now),
             actions=extract_actions(now),
         )
+
+    def _keep_edited(self, step: Step, meta: dict[str, str], text: str) -> None:
+        """A copy of what the user changed, before it is replaced."""
+        if self.keep_original and text.strip() and replaces_edited(meta, [step]):
+            copy = keep_replaced(self.path, text)
+            self.emit("message", step, f"What you had changed is now in {copy.name}.")
 
     def _known_tags(self) -> list[str]:
         try:
@@ -481,6 +513,7 @@ class _Run:
             if extract_summary(now) != extract_summary(text):
                 raise _StepFailed(_CHANGED)
             meta = split_front_matter(now)[0]
+            self._keep_edited("summary", meta, extract_summary(now) or "")
             meta.pop(SUMMARY_EDITED, None)
             meta["summary_model"] = self.cfg.label
             _set_failed(meta, remove="summary")

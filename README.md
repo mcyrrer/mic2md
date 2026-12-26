@@ -205,6 +205,12 @@ also work with the commands, before or after the command name: `mic2md -b claude
 `--participants`, `--tags`, `--session-file`) go before the command,
 e.g. `mic2md -d 3 summarize`.
 
+In a script there is nobody to answer a question, so such a session is left as it is and the exit code is
+1. Add `--allow-cloud` if a sensitive session, or one that goes to a cloud service that only your saved
+settings name, may be sent, and `--replace-edited` if what you changed on the web page may be replaced.
+A copy of that is kept beside the session as `<name>.raw.1.md` (`.2` and so on), unless you use
+`--no-keep-raw`.
+
 ### Commands
 
 Without a command, `mic2md` records, polishes and summarizes. `p` and `s` are short for
@@ -240,6 +246,7 @@ Without a command, `mic2md` records, polishes and summarizes. `p` and `s` are sh
 | `--tags` | `MIC2MD_TAGS` | | Your own tags, comma-separated, at most 8. Kept when the LLM's tags are replaced. Also on `polish`/`summarize` for imports, and on `notes` |
 | `--sensitive` | | off | Mark a new recording or import as sensitive (see Features). Also on `polish`/`summarize` for imports, and on `notes` |
 | `--allow-cloud` | | off | Let this run send sensitive sessions to a cloud LLM without asking. Also on `polish`, `summarize` and `tag` |
+| `--replace-edited` | | off | On `polish` and `summarize`: replace a text or summary that you changed on the web page without asking |
 | `--session-file` | | | Write the absolute path of the session file to this file as soon as it's created, so another program can follow the transcript |
 | `--fullscreen / --no-fullscreen` | `MIC2MD_FULLSCREEN` | on | Use the whole terminal while recording; `--no-fullscreen` shows a one-line status bar instead |
 | `-t, --transcript` | | off | Also print the transcript to the terminal (in fullscreen: when recording stops, so it stays in the scrollback) |

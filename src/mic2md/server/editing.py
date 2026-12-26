@@ -6,6 +6,7 @@ import contextlib
 import errno
 import hashlib
 import logging
+import os
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from pathlib import Path
@@ -30,6 +31,7 @@ from mic2md.server.sessions import ACTIVE, SessionStore
 from mic2md.writer import (
     INVISIBLE,
     MAX_TAGS,
+    TRANSCRIPTS_DIR,
     atomic_write,
     extract_notes,
     extract_summary,
@@ -101,7 +103,7 @@ class Editor:
         *,
         refuse_unfinished: Callable[[str], None],
         refresh_search: Callable[[], None],
-        keep_original: bool = True,
+        keep_original: Callable[[], bool] = lambda: True,
     ) -> None:
         self._store, self._jobs = store, jobs
         self._refuse_unfinished, self._refresh_search = refuse_unfinished, refresh_search
@@ -172,6 +174,8 @@ class Editor:
         with _problems(), self._store.changing:
             path = self._store.find(session_id).resolve()  # a link must not become a file
             unfinished = self._unfinished(session_id)
+            if marks and not unfinished:
+                index.finish_renames(path.parent, path.name)
             # A mark is added at any time: what is said just now may be the reason.
             if unfinished and not (marks and given == {"sensitive"}):
                 raise unfinished
@@ -183,17 +187,19 @@ class Editor:
                 before = data.decode("utf-8")
                 meta = split_front_matter(edit.normalize(before))[0]
                 text = self._apply(before, meta, change)
-                if text_too and self._keep_original and not meta.get("llm_model"):
+                if text_too and self._keep_original() and not meta.get("llm_model"):
                     original, _ = own_transcript(edit.normalize(before))
                     if original != own_transcript(edit.normalize(text))[0]:
                         keep_raw(path, original)
                 changed = self._write(path, data, text)
         hide = marks and index.shows_title(path.name)
-        if marks and (hide or not is_sensitive(meta)):
+        if marks:
             # First the mark, which stops the text before the next step, then what is under way.
-            stopped = self._jobs.cancel_session(session_id, JOB_STOPS_S)
-            if changed:
-                self._updated(search=True)
+            stopped = True
+            if hide or not is_sensitive(meta):
+                stopped = self._jobs.cancel_session(session_id, JOB_STOPS_S)
+            # Always: sent again, it also puts right what failed the last time.
+            self._updated(search=True)
             if hide and stopped and not unfinished:
                 session_id = self._hide_title(session_id)
         elif changed and given - {"body", "summary"}:
@@ -221,14 +227,18 @@ class Editor:
 
     def _hide_title(self, session_id: str) -> str:
         """Take the title out of the file name; the session's new id, or the old if that failed."""
+        old = session_id
         try:
             with self._store.changing:
                 path = self._store.find(session_id)
                 self._refuse_job(session_id)
+                index.finish_renames(path.parent, path.name)
                 with self._locked(path, against_runs=True):
                     if not is_sensitive(split_front_matter(edit.normalize(_text(path)))[0]):
                         return session_id
-                    session_id = index.hide_title(self._store.output_dir, path).stem
+                    new = index.hide_title(self._store.output_dir, path)
+                    session_id = new.stem
+                    self._jobs.renamed(old, new)
         except (ApiError, OSError) as e:
             log.warning("The title is still in a file name (%s)", type(e).__name__)
         else:
@@ -236,7 +246,7 @@ class Editor:
         return session_id
 
     def add_note(self, session_id: str, note: LateNote) -> Note:
-        words = edit.clean_note(note.text)
+        words = edit.clean_note(note.text, timed=note.at is not None)
         if not words:
             raise ApiError(422, "invalid", "text: There is nothing to see in it.")
         with _problems(), self._store.changing:
@@ -251,6 +261,23 @@ class Editor:
         timed = note.at is None and words not in extract_notes(edit.normalize(text))
         return Note(at=0 if timed else note.at, text=words)
 
+    def tidy(self) -> None:
+        """At the server's start: finish what was interrupted, and empty the trash."""
+        output_dir = self._store.output_dir
+        root = output_dir / TRANSCRIPTS_DIR
+        if root.is_dir():
+            try:
+                with self._store.changing:
+                    for folder, _, _ in os.walk(root):
+                        index.finish_renames(Path(folder))
+            except Exception as e:
+                log.warning("Interrupted renames could not be finished (%s)", type(e).__name__)
+            self._updated(search=False)
+        try:
+            trash.clean(output_dir)
+        except Exception as e:
+            log.warning("The trash could not be cleaned (%s)", type(e).__name__)
+
     # The trash
 
     def delete(self, session_id: str, revision: str) -> str:
@@ -259,6 +286,7 @@ class Editor:
             if unfinished := self._unfinished(session_id):
                 raise unfinished
             self._refuse_job(session_id)
+            index.finish_renames(path.parent, path.name)  # while there is something to compare with
             with self._locked(path, against_runs=True):
                 data = self._read(path, revision)
                 trash_id = trash.delete(self._store.output_dir, path, data)

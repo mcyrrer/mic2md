@@ -9,8 +9,9 @@ from datetime import datetime
 
 import pytest
 from fastapi.testclient import TestClient
+from typer.testing import CliRunner
 
-from mic2md import edit, llm, trash
+from mic2md import cli, edit, index, llm, trash
 from mic2md.engine import recording_lock
 from mic2md.locks import file_lock
 from mic2md.search import SearchIndex
@@ -18,6 +19,7 @@ from mic2md.server import app as server
 from mic2md.server import editing
 from mic2md.server.auth import Auth
 from mic2md.server.errors import ApiError
+from mic2md.server.preferences import LiveSettings
 from mic2md.server.recordings import RecordingManager
 from mic2md.writer import (
     extract_notes,
@@ -74,7 +76,7 @@ def client(out, path, monkeypatch):
     monkeypatch.setattr(llm, "is_remote_model", lambda *a, **k: False)
     monkeypatch.setattr(llm, "check", lambda *a, **k: None)
     monkeypatch.setattr(editing, "JOB_STOPS_S", 2.0)
-    deps = server.Deps(auth=Auth(KEY), check_llm=lambda *a, **k: None)
+    deps = server.Deps(auth=Auth(KEY), check_llm=lambda *a, **k: None, settings=LiveSettings())
     app = server.create_app(out, port=8765, deps=deps)
     client = TestClient(app, base_url=BASE, headers={"Authorization": f"Bearer {KEY}"})
     yield client
@@ -468,3 +470,140 @@ def test_a_disk_that_fails(client, path, monkeypatch):
     assert error(client.delete(f"/api/sessions/{path.stem}?revision={revision}")) == (409, "disk")
     assert error(patch(client, path, title="x")) == (409, "disk")
     assert path.read_bytes() == before and len(originals(path)) == 1
+
+
+# --- after the review ---
+
+
+def test_no_original_is_kept_when_that_is_turned_off_later(client, out):
+    path = make(out, 2, polished=None)
+    assert client.patch("/api/settings", json={"keep_raw": False}).status_code == 200
+    patch(client, path, body="Mine")
+    assert not originals(path)
+    assert client.patch("/api/settings", json={"keep_raw": True}).status_code == 200
+    patch(client, path, body="Mine again")
+    assert read_raw(path) == "Mine"
+
+
+def test_no_edit_of_the_text_while_a_job_waits(client, out, path, model):
+    first = process(client, make(out, 2), "polish")
+    assert model.started.wait(5)
+    second = process(client, path, "polish")
+    for change in ({"body": "x"}, {"summary": "x"}):
+        assert error(patch(client, path, **change)) == (409, "busy")
+    model.go.set()
+    ended(client, first)
+    ended(client, second)
+
+
+def test_no_new_name_while_the_job_goes_on(client, path, model, monkeypatch):
+    monkeypatch.setattr(editing, "JOB_STOPS_S", 0.05)
+    monkeypatch.setattr(
+        llm, "chat", lambda *a, **k: (model.started.set(), model.go.wait(10), "New.")[-1]
+    )
+    r = process(client, path, "polish")
+    assert model.started.wait(5)
+    s = patch(client, path, sensitive=True).json()
+    assert s["id"] == path.stem and s["name_shows_title"]
+    model.go.set()
+    ended(client, r)
+    assert patch(client, path, sensitive=True).json()["id"] == "2026-09-01T10-00-00"
+
+
+def test_an_edit_while_the_cloud_is_checked(client, path, model, monkeypatch):
+    real = server.CloudGuard.agree
+
+    def agree(self, **kwargs):
+        assert patch(client, path, summary="Mine").status_code == 200
+        return real(self, **kwargs)
+
+    monkeypatch.setattr(server.CloudGuard, "agree", agree)
+    assert error(process(client, path, "summary")) == (409, "edited")
+    assert model.calls == 0 and get(client, path.stem)["job"] is None
+
+
+def test_the_old_name_is_gone_from_jobs(client, path, model):
+    job_id = process(client, path, "polish").json()["id"]
+    assert model.started.wait(5)
+    s = patch(client, path, sensitive=True).json()
+    assert s["job"]["id"] == job_id and s["job"]["session_id"] == s["id"]
+    assert "merger" not in client.get(f"/api/jobs/{job_id}").text
+
+
+def test_index_that_could_not_be_written(client, out, path, monkeypatch):
+    index.update(out)
+
+    def fail(*args):
+        raise TimeoutError
+
+    with monkeypatch.context() as m:
+        m.setattr(index, "update", fail)
+        s = patch(client, path, sensitive=True).json()
+    assert "Secret merger" in (out / "index.md").read_text()
+    new = path.with_name(s["id"] + ".md")
+    assert patch(client, new, sensitive=True).status_code == 200
+    assert "merger" not in (out / "index.md").read_text().lower()
+
+
+def test_leftovers_of_a_rename(client, out, path):
+    s = patch(client, path, sensitive=True).json()
+    new = path.with_name(s["id"] + ".md")
+    raw_path(path).write_bytes(raw_path(new).read_bytes())
+    assert get(client, new.stem)["name_shows_title"]
+    assert not patch(client, new, sensitive=True).json()["name_shows_title"]
+    assert not raw_path(path).exists()
+    raw_path(path).write_bytes(raw_path(new).read_bytes())
+    revision = get(client, new.stem)["revision"]
+    client.delete(f"/api/sessions/{new.stem}?revision={revision}")
+    assert not list(path.parent.iterdir())
+
+
+def test_what_the_server_does_at_the_start(client, out, path):
+    s = patch(client, path, sensitive=True).json()
+    raw_path(path).write_bytes(raw_path(path.with_name(s["id"] + ".md")).read_bytes())
+    (out / "index.md").write_text("Secret merger")
+    for hook in client.app.state.lifecycle._start_hooks:
+        hook()
+    end = time.monotonic() + 5
+    while raw_path(path).exists() or "merger" in (out / "index.md").read_text():
+        assert time.monotonic() < end
+        time.sleep(0.01)
+
+
+def test_a_date_that_does_not_exist(client, path):
+    odd = path.with_name("2026-02-31T10-00-00-secret.md")
+    path.rename(odd)
+    assert patch(client, odd, sensitive=True).json()["id"] == "2026-02-31T10-00-00"
+
+
+def test_a_note_that_begins_with_a_time(client, path):
+    url = f"/api/sessions/{path.stem}/notes"
+    for text in ("**00:00:01** x", "[00:00:09] y"):
+        r = client.post(url, json={"text": text})
+        assert r.status_code == 201 and r.json() == {"at": None, "text": "\\" + text}
+    assert [n["at"] for n in get(client, path.stem)["notes"]] == [5, None, None]
+
+
+@pytest.mark.parametrize("command,change", [("polish", "body"), ("summarize", "summary")])
+def test_the_terminal_asks_before_it_replaces_an_edit(
+    client, out, path, model, monkeypatch, command, change
+):
+    model.go.set()
+    patch(client, path, **{change: "HANDWRITTEN"})
+    before = path.read_bytes()
+
+    def run(*args, answers=None):
+        monkeypatch.setattr(cli, "_interactive", lambda: answers is not None)
+        monkeypatch.setattr(cli, "_ask", lambda question, default="": answers.pop(0))
+        return CliRunner().invoke(cli.app, [command, str(path), "-o", str(out), *args])
+
+    monkeypatch.setattr(llm, "extract_tags", lambda *a, **k: ["x"])
+    for refused in (run(), run(answers=["n"])):
+        assert refused.exit_code == 1 and "--replace-edited" in refused.output
+        assert path.read_bytes() == before and model.calls == 0
+    r = CliRunner().invoke(cli.app, ["tag", str(path), "-o", str(out)])
+    assert r.exit_code == 0 and "HANDWRITTEN" in path.read_text()
+    done = run("--replace-edited") if command == "polish" else run(answers=["y"])
+    assert done.exit_code == 0, done.output
+    assert "HANDWRITTEN" not in path.read_text()
+    assert path.with_name(path.stem + ".raw.1.md").read_text() == "HANDWRITTEN\n"
