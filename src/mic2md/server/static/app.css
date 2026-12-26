@@ -183,6 +183,11 @@ dialog::backdrop { background: #000a; }
 #toast button { flex: none; background: none; border: 0; }
 #toast :focus-visible { outline-color: var(--bg); }
 
+summary { min-height: 44px; display: flex; align-items: center; font-weight: 600; cursor: pointer; list-style: none; }
+summary::-webkit-details-marker { display: none; }
+summary::before { content: ""; width: 9px; height: 9px; margin: 0 12px 0 3px; flex: none; border: solid currentColor; border-width: 0 2.5px 2.5px 0; transform: rotate(-45deg); }
+details[open] > summary::before { transform: rotate(45deg) translate(-2px, -2px); }
+
 @media (max-width: 860px) {
   #app { display: block; }
   #side { position: static; height: auto; border: 0; border-bottom: 1.5px solid var(--rule); padding: 12px 16px; display: grid; grid-template-columns: auto 1fr auto; gap: 10px 12px; align-items: center; }
@@ -190,11 +195,12 @@ dialog::backdrop { background: #000a; }
   .logo, #lang { min-width: max-content; }
   #side > .rec { order: 2; }
   #lang { order: 1; justify-self: end; align-self: center; }
-  #side nav { order: 3; grid-column: 1 / span 2; display: flex; overflow-x: auto; }
-  #work { order: 4; }
-  #side nav a { flex: none; }
+  #side nav { order: 3; grid-column: 1 / -1; display: flex; flex-wrap: wrap; }
+  #side #work { order: 4; grid-column: 1 / -1; text-align: left; }
+  #findbox { order: 5; grid-column: 1 / -1; }
+  #side nav a { padding: 0 8px; }
   #side nav a svg { display: none; }
-  #mode { order: 5; grid-column: 1 / -1; margin: 0; padding: 8px 12px; display: flex; flex-wrap: wrap; gap: 2px 10px; }
+  #mode { order: 6; grid-column: 1 / -1; margin: 0; padding: 8px 12px; display: flex; flex-wrap: wrap; gap: 2px 10px; }
 }
 .notes-first > :first-child { order: 2; }
 #notes { max-height: 40vh; overflow-y: auto; }

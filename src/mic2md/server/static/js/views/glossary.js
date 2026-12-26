@@ -84,7 +84,7 @@ export default {
         };
         try {
           show(await remove(path(type)));
-          toast(t("template_restored"), old.builtin ? {} : { action: { text: t("undo"), run: async () => {
+          toast(t("template_restored"), old.builtin ? {} : { undo: async () => {
             try {
               const next = await put(path(type), { text: old.text });
               if (!ctx.left) show(next);
@@ -92,7 +92,7 @@ export default {
             } catch (error) {
               toast(problemText(error));
             }
-          } } });
+          } });
         } catch (error) {
           if (!ctx.left) show(old);
           toast(problemText(error));

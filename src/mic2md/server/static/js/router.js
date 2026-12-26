@@ -1,6 +1,7 @@
 // Hash router. A route is {match(path, query) -> params | null, view, nav}. A view is
-// {key(params), mount(ctx, params) -> {update?, focus?}}: a new hash with the same key calls
-// update(params) instead of mounting again.
+// {key(params), mount(ctx, params) -> {update?, focus?, redraws?}}: a new hash with the same key calls
+// update(params) instead of mounting again. `redraws(params)` says whether that takes away what is
+// being edited, so that `ctx.mayLeave` is asked first.
 import { isAbort } from "./api.js";
 import { fill } from "./dom.js";
 
@@ -84,15 +85,18 @@ export class Router {
     const params = route.params ?? {};
     const key = `${route.name}:${route.view.key?.(params) ?? ""}`;
     const old = this.#ctx;
-    if (old?.mayLeave && key !== this.#key) {
+    if (old?.mayLeave && (key !== this.#key || this.#instance?.redraws?.(params))) {
       if (this.#asking) return; // the answer takes care of the newest address
       this.#asking = true;
       const yes = await old.mayLeave();
       this.#asking = false;
       if (old.left) return;
       if (yes) {
+        const ask = old.mayLeave;
         old.mayLeave = null;
-        return this.go({ focus });
+        await this.go({ focus });
+        if (!old.left) old.mayLeave = ask; // another part of the same page
+        return;
       }
       if (location.hash !== this.#hash) history.pushState(null, "", this.#hash || "#");
       return;

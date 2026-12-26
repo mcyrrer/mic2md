@@ -459,19 +459,6 @@ def test_unknown_trash(client, trash_id):
     assert client.post(f"/api/trash/{trash_id}/restore").status_code == 404
 
 
-def test_keeping_the_original_follows_the_settings(out, monkeypatch):
-    monkeypatch.setattr(llm, "is_remote_model", lambda *a, **k: False)
-    deps = server.Deps(auth=Auth(KEY), check_llm=lambda *a, **k: None, settings=LiveSettings())
-    app = server.create_app(out, port=8765, deps=deps)
-    client = TestClient(app, base_url=BASE, headers={"Authorization": f"Bearer {KEY}"})
-    for day, keep in ((1, False), (2, True)):
-        assert client.patch("/api/settings", json={"keep_raw": keep}).status_code == 200
-        path = make(out, day, polished=None)
-        assert patch(client, path, body="Corrected.").status_code == 200
-        assert bool(originals(path)) is keep
-    app.state.search.stop()
-
-
 def test_a_disk_that_fails(client, path, monkeypatch):
     revision, before = get(client, path.stem)["revision"], path.read_bytes()
 

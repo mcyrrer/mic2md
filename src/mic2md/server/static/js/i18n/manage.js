@@ -1,9 +1,8 @@
-// Strings for changing, importing and exporting sessions, the glossary and the settings.
-import { addStrings } from "./i18n.js";
-
-addStrings({
+// UI strings for changing, importing and exporting sessions, the glossary and the settings. Added to
+// STRINGS by i18n.js.
+export default {
   sv: {
-    save: "Spara", saving: "Sparar…", saved: "Sparat.", undo: "Ångra", undo_changes: "Ångra ändringarna", more: "Mer", empty: "(tomt)", yes: "Ja", no: "Nej",
+    save: "Spara", saving: "Sparar…", saved: "Sparat.", undo_changes: "Ångra ändringarna", more: "Mer", empty: "(tomt)", yes: "Ja", no: "Nej",
     leave_title: "Du har ändringar som inte är sparade", leave_text: "De försvinner om du går vidare.", leave_stay: "Fortsätt redigera", leave_drop: "Släng ändringarna",
     text_kept: "Det sparades inte, men allt du skrev finns kvar här.",
     clash_text: "Texten har ändrats någon annanstans medan du redigerade. Din version står i fältet ovanför och är inte sparad.",
@@ -15,7 +14,7 @@ addStrings({
     edit_original_help: "Låt tiderna stå kvar först på raderna. (?) står efter osäkra ord. Putsningen utgår från det du sparar.",
     sensitive_short: "Känslig", sensitive_help: "Titel, deltagare och taggar syns då bara på inspelningens egen sida. Inget skickas till molnet utan att du får frågan.",
     marked: "Titeln syns inte längre i listor.", marked_name_left: "Markerad som känslig, men filen kunde inte byta namn än.",
-    name_shows_title: "Filens namn innehåller fortfarande en del av titeln. Filen kunde inte byta namn, kanske för att den används just nu.",
+    name_shows_title: "En fil i mappen har fortfarande en del av titeln i sitt namn. Den kunde inte byta namn eller tas bort, kanske för att den används just nu.",
     do_process: "Bearbeta igen…", do_hide: "Markera som känslig", do_delete: "Ta bort",
     edit_busy: "Inspelningen används just nu, här eller i terminalen. Försök igen när det är klart.",
     edit_conflict: "Filen ändras hela tiden. Försök igen om en stund.",
@@ -33,6 +32,7 @@ addStrings({
     redo_summary: "Sammanfatta", redo_summary_help: "Skriver en ny sammanfattning.",
     step_edited: "Du har ändrat den här texten. Ändringarna ersätts.", redo_none: "Välj minst ett steg.",
     replace_title: "Ersätta dina ändringar?", replace_text: "Du har ändrat texten eller sammanfattningen själv. Den nya bearbetningen ersätter det du skrev.", replace_yes: "Ersätt mina ändringar",
+    error_would_replace_edited: "Du ändrade texten eller sammanfattningen medan bearbetningen väntade, så den ersattes inte.",
     process_conflict: "Inspelningen bearbetas redan.",
     where_cloud: "Texten skickas till {backend}. Ljudet skickas aldrig.",
     deleted: "”{title}” är borttagen.", undo_delete: "Ångra", deleted_title: "Nyss borttaget",
@@ -58,7 +58,7 @@ addStrings({
     import_unreadable: "Filen gick inte att läsa.", import_encoding: "Filen är inte vanlig text i UTF-8. Spara om den som UTF-8 och försök igen.",
     import_date: "Datumet i texten går inte att läsa. Fyll i datum och tid här.", import_invalid: "Servern godtog inte texten. Finns det någon text under uppgifterna i början?",
 
-    glossary: "Ordlista och mallar", glossary_words: "Ordlista", glossary_label: "Namn och termer som ska stavas rätt",
+    glossary: "Ordlista och mallar", menu_glossary: "Ordlista", glossary_words: "Ordlista", glossary_label: "Namn och termer som ska stavas rätt",
     glossary_help: "Ett ord eller namn per rad. Rader som börjar med # är kommentarer. Används från nästa inspelning och bearbetning.",
     glossary_locked: "mic2md web startades med en annan ordlista (--glossary), så den går bara att läsa här.",
     glossary_invalid: "Ett ord eller namn får ha högst 100 tecken, och alla tillsammans högst 12 000.",
@@ -104,7 +104,7 @@ addStrings({
     change_where: "Ändra i inställningarna",
   },
   en: {
-    save: "Save", saving: "Saving…", saved: "Saved.", undo: "Undo", undo_changes: "Undo changes", more: "More", empty: "(empty)", yes: "Yes", no: "No",
+    save: "Save", saving: "Saving…", saved: "Saved.", undo_changes: "Undo changes", more: "More", empty: "(empty)", yes: "Yes", no: "No",
     leave_title: "You have unsaved changes", leave_text: "They are lost if you go on.", leave_stay: "Keep editing", leave_drop: "Discard the changes",
     text_kept: "It was not saved, but everything you wrote is still here.",
     clash_text: "The text was changed somewhere else while you were editing. Your version is in the field above and is not saved.",
@@ -116,7 +116,7 @@ addStrings({
     edit_original_help: "Leave the times at the start of the lines. (?) follows uncertain words. Polishing starts from what you save.",
     sensitive_short: "Sensitive", sensitive_help: "The title, participants and tags are then only shown on the recording's own page. Nothing is sent to the cloud without asking you.",
     marked: "The title is no longer shown in lists.", marked_name_left: "Marked as sensitive, but the file could not be renamed yet.",
-    name_shows_title: "The name of the file still has a part of the title. The file could not be renamed, maybe because it is in use.",
+    name_shows_title: "A file in the folder still has a part of the title in its name. It could not be renamed or removed, maybe because it is in use.",
     do_process: "Process again…", do_hide: "Mark as sensitive", do_delete: "Delete",
     edit_busy: "The recording is in use, here or in the terminal. Try again when that is done.",
     edit_conflict: "The file keeps changing. Try again in a while.",
@@ -134,6 +134,7 @@ addStrings({
     redo_summary: "Summarize", redo_summary_help: "Writes a new summary.",
     step_edited: "You have changed this text. Your changes are replaced.", redo_none: "Choose at least one step.",
     replace_title: "Replace your changes?", replace_text: "You have changed the text or the summary yourself. Processing it again replaces what you wrote.", replace_yes: "Replace my changes",
+    error_would_replace_edited: "You changed the text or the summary while the processing waited, so it was not replaced.",
     process_conflict: "The recording is already being processed.",
     where_cloud: "The text is sent to {backend}. The audio is never sent.",
     deleted: "“{title}” is deleted.", undo_delete: "Undo", deleted_title: "Just deleted",
@@ -159,7 +160,7 @@ addStrings({
     import_unreadable: "The file could not be read.", import_encoding: "The file is not plain UTF-8 text. Save it as UTF-8 and try again.",
     import_date: "The date in the text can't be read. Fill in the date and time here.", import_invalid: "The server did not accept the text. Is there any text below the details at the top?",
 
-    glossary: "Glossary and templates", glossary_words: "Glossary", glossary_label: "Names and terms to spell right",
+    glossary: "Glossary and templates", menu_glossary: "Glossary", glossary_words: "Glossary", glossary_label: "Names and terms to spell right",
     glossary_help: "One word or name per line. Lines that begin with # are comments. Used from the next recording and processing.",
     glossary_locked: "mic2md web was started with another glossary (--glossary), so it can only be read here.",
     glossary_invalid: "A word or name can have at most 100 characters, and all of them together at most 12,000.",
@@ -204,4 +205,4 @@ addStrings({
     file_title: "Not everything in settings.json is used", file_problem: "{name} ({key}) is not used.", file_unreadable: "The file can't be read, so the defaults apply. Correct it in a text editor.",
     change_where: "Change it in the settings",
   },
-});
+};

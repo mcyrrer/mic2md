@@ -23,7 +23,7 @@ export async function deleteSession(session) {
   const item = { trash_id: saved.trash_id, id: session.id, title: listTitle(session) };
   deleted.unshift(item);
   changed();
-  toast(t("deleted", { title: item.title }), { action: { text: t("undo"), run: () => restore(item, { show: true }) } });
+  toast(t("deleted", { title: item.title }), { undo: () => restore(item, { show: true }) });
 }
 
 async function restore(item, { show = false } = {}) {

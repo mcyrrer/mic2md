@@ -1,11 +1,14 @@
+import { actionList } from "../actions.js";
 import { get, sessionPath } from "../api.js";
 import { fill, h, icon, keepFocus, serverHtml } from "../dom.js";
 import { clock, day, duration, failedText, marked, time } from "../format.js";
 import { plural, t } from "../i18n.js";
 import { followJob, isBusy, jobMessage, jobProgress, retrySession, stepsFor } from "../process.js";
+import { findPlace, highlight, take } from "../place.js";
 import { overviewHash, sessionHash } from "../router.js";
 import { newId, sessionTools } from "../session-tools.js";
 import { currentRecording, pageTitle, recordingNotice, refreshJobs, toast } from "../shell.js";
+import { timeline } from "../timeline.js";
 
 const TABS = [
   ["sammanfattning", "tab_summary"], ["putsad", "tab_polished"], ["original", "tab_original"], ["anteckningar", "tab_notes"],
@@ -23,6 +26,8 @@ export default {
     let retry = ""; // why the last try gave nothing, if the session can't tell
     let gone = null; // id of a job that has stopped, whatever the session says
     let following = false;
+    let place = take(params.id, params.tab); // the search hit that led here
+    let changes = 0; // that were made here
     const progress = jobProgress();
     let asked = 0; // for the session; only the newest answer counts
     const live = () => currentRecording()?.session_id === session.id;
@@ -41,7 +46,13 @@ export default {
     const edited = h("p", { id: "edited", class: "note split warn", role: "status", hidden: true });
     const tabs = h("div", { class: "tabs", role: "tablist", "aria-label": t("session_tabs") });
     const panel = h("div", { class: "panel", role: "tabpanel", id: "panel", tabindex: "0" });
-    fill(ctx.el, head, tools.form, tools.note, edited, notice, tabs, panel);
+    const line = timeline(ctx, { again: focusLine });
+    fill(ctx.el, head, tools.form, tools.note, edited, notice, line.el, tabs, panel);
+    const actions = actionList(ctx, { id: session.id, language: session.language, people: session.participants, timeLink: when, stale: reload, changed({ revision, action }) {
+      changes++;
+      Object.assign(session, { revision, actions: session.actions.map((old) => (old.n === action.n ? action : old)) });
+      line.update(session, { tab: shown(), at });
+    } });
 
     // Decisions and actions are in that tab, too.
     const inSummary = (s) => s.has_summary || s.actions.length > 0 || s.decisions.length > 0;
@@ -63,6 +74,7 @@ export default {
             s.sensitive && h("span", { class: "tag" }, icon("lock"), t("sensitive_mark")))), tools.bar));
         drawNotice();
         drawTabs();
+        actions.update(s.actions, s.revision);
         drawPanel();
       });
     }
@@ -113,6 +125,7 @@ export default {
       panel.setAttribute("aria-labelledby", `tab-${now}`);
       // On a narrow screen the row of tabs scrolls: keep the chosen one in view.
       const chosen = tabs.querySelector("[aria-selected=true]");
+      line.update(session, { tab: now, at });
       const right = chosen.offsetLeft + chosen.offsetWidth - tabs.offsetLeft;
       tabs.scrollLeft = Math.max(0, right - tabs.clientWidth);
     }
@@ -155,22 +168,16 @@ export default {
     function summary() {
       const s = session;
       const text = s.summary_html ? html(s.summary_html) : h("p", { class: "dim" }, t("no_summary"));
-      if (!s.actions.length && !s.decisions.length) return text;
+      if (!s.actions.length && !s.decisions.length && !actions.editing()) return text;
       return h("div", { class: "cols" }, text, h("div", { class: "stack big" },
-        s.actions.length > 0 && h("section", { class: "stack" }, h("h2", null, t("actions")), h("ul", { class: "plain acts" }, s.actions.map(action))),
+        (s.actions.length > 0 || actions.editing()) && h("section", { class: "stack" }, h("h2", null, t("actions")), actions.el),
         s.decisions.length > 0 && h("section", { class: "stack" }, h("h2", null, t("decisions")), h("ul", { class: "plain" }, s.decisions.map((d) =>
-          h("li", null, d.text, " ", when(d.at)))))));
+          h("li", { "data-at": d.at }, h("span", { lang: s.language }, d.text), " ", when(d.at)))))));
     }
 
-    function action(a) {
-      const owner = !a.owner ? t("no_owner") : a.owner_confirmed ? a.owner : t("owner_unconfirmed", { owner: a.owner });
-      return h("li", { class: a.done && "done" }, h("span", { "aria-hidden": "true" }, a.done ? "✓" : "○"),
-        h("div", null, h("span", { class: "sr" }, t(a.done ? "action_done" : "action_open"), " "), h("strong", null, a.text),
-          h("small", null, owner, a.due && `, ${t("due", { due: a.due })}`, " ", when(a.at))));
+    function when(seconds) {
+      return seconds !== null && seconds !== undefined && h("small", null, timeLink(seconds, clock(seconds)) ?? clock(seconds));
     }
-
-    const when = (seconds) => seconds !== null && seconds !== undefined
-      && h("small", null, timeLink(seconds, clock(seconds)) ?? clock(seconds));
 
     function polished() {
       if (!session.polished) return h("p", { class: "dim" }, t("not_polished"));
@@ -190,16 +197,22 @@ export default {
 
     function notes() {
       if (!session.notes.length) return h("p", { class: "dim" }, t("no_notes"));
-      return session.notes.map((note) => h("div", { class: "tr" },
+      return session.notes.map((note) => h("div", { class: "tr", "data-at": note.at },
         h("span", { class: "ts" }, note.at === null ? "" : timeLink(note.at, clock(note.at)) ?? clock(note.at)), h("p", null, note.text)));
     }
 
-    /** Go to the line a time link points at. */
+    /** Go to the place that a time link, a station or a search hit points at. */
     function focusLine() {
-      const line = shown() === "original" && at !== null && panel.querySelector(".tr.on");
-      if (!line) return false;
-      line.focus({ preventScroll: true });
-      line.scrollIntoView({ block: "center" });
+      const target = (!place && shown() === "original" && panel.querySelector(".tr.on")) || findPlace(panel, at, place);
+      const words = target && highlight(target, place?.match);
+      place = null;
+      if (!target) return false;
+      panel.querySelectorAll(".on").forEach((el) => el.classList.remove("on"));
+      target.classList.add("on");
+      target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+      const { top, height } = (words ?? target).getBoundingClientRect();
+      scrollBy(0, top - Math.max(16, (innerHeight - height) / 2));
       return true;
     }
 
@@ -252,6 +265,7 @@ export default {
     async function reload() {
       let next;
       const mine = ++asked;
+      const before = changes;
       try {
         next = await get(sessionPath(session.id), { signal: ctx.signal });
       } catch (error) {
@@ -259,6 +273,7 @@ export default {
         return;
       }
       if (mine !== asked) return;
+      if (before !== changes) return reload(); // it may be from before the change
       if (next.job?.id === gone && isBusy(next.job)) next.job = null;
       const same = next.revision !== undefined && next.revision === session.revision;
       // A step may have gone further while this answer was on its way.
@@ -292,20 +307,22 @@ export default {
     });
     ctx.listen(window, "mic2md:jobs", () => following || catchUp());
     ctx.interval(() => (live() || session.unsaved?.length) && !document.hidden && catchUp(), 3000);
+    ctx.listen(window, "mic2md:actions", (e) => e.detail.id === session.id && e.detail.from !== actions.el && reload());
     ctx.listen(window, "mic2md:session", (e) => e.detail === session.id && reload());
     draw();
     follow();
     return {
-      focus: focusLine,
+      focus: () => (at !== null || place !== null) && focusLine(),
       update(next) {
         const from = at;
         const inPanel = panel.contains(document.activeElement);
         ({ tab, at } = next);
+        place = take(session.id, tab);
         keepFocus(() => {
           drawTabs();
           drawPanel();
         });
-        if (focusLine() || !inPanel) return;
+        if (((at !== null || place) && focusLine()) || !inPanel) return;
         // Back from a line: to the time that led there.
         const href = from !== null && sessionHash(session.id, "original", from);
         const link = [...panel.querySelectorAll("a")].find((a) => a.getAttribute("href") === href);

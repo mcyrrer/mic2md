@@ -372,7 +372,10 @@ test("import and process, change the summary, and process again over it", async 
   await page.click("dialog .pri");
   await page.click("dialog button:has-text('Replace my changes')");
   await see(page, "#panel", "The summary.");
-  assert.ok(!Object.values(server.files()).join().includes("My own words."));
+  // Replaced in the session, but a copy of it is kept beside it.
+  const holding = Object.entries(server.files()).filter(([, text]) => text.includes("My own words.")).map(([name]) => name);
+  assert.equal(holding.length, 1);
+  assert.match(holding[0], /\.raw\.\d+\.md$/);
 }, { noise: ["409"] });
 
 test("exports: Markdown, Word and the printed page", async (page, server) => {
@@ -454,6 +457,121 @@ test("Ctrl+C in the terminal saves the recording first", async (page, server) =>
   assert.ok(server.stderr.includes(`Saved as ${name.replace(".md", "")}`), server.stderr);
   assert.ok(!server.stderr.includes("Traceback"), server.stderr);
 }, { noise: ["ERR_CONNECTION_REFUSED", "ERR_INCOMPLETE", "ERR_EMPTY_RESPONSE", "ERR_CONNECTION_RESET"] });
+
+const PWNED = '<img src=x onerror="window.pwned=1"><script>window.pwned=1</script>';
+
+/** Session files in the output folder, as `mic2md` writes them. Gives the path of the first. */
+function writeSessions(server) {
+  const folder = path.join(server.output_dir, "transcripts", "meeting", "2026-12");
+  fs.mkdirSync(folder, { recursive: true });
+  const write = (name, text) => fs.writeFileSync(path.join(folder, name), text);
+  const front = (name, more) => `---\ndate: ${name.slice(0, 10)} ${name.slice(11, 19).replaceAll("-", ":")}\nlanguage: sv\ntype: meeting\nllm_model: x\nduration: 00:40:00\n${more}---\n\n`;
+  const release = "2026-12-22T10-00-00-release";
+  write(`${release}.md`, `${front(release, "meeting: Releaseplanering\nparticipants: Anna Berg, Erik Lund\n")}<!-- mic2md:actions -->
+## Åtgärder
+
+- [ ] Rätta inloggningen (owner: Erik Lund; due: 2027-01-08; at: 00:09:20)
+- [ ] Boka testperiod (owner: Anna Berg?; at: 00:16:30)
+- [ ] ${PWNED} (at: 00:20:00)
+
+## Beslut
+
+- Releasen flyttas (at: 00:16:20)
+<!-- /mic2md:actions -->
+
+## Inloggningen (00:03:15)
+
+Många ärenden om inloggningen i går.
+
+## Nytt datum (00:16:20)
+
+Vi flyttar releasen av mjölkappen till januari.
+
+<!-- mic2md:notes -->
+## Anteckningar
+
+- **00:10:00** Fråga supporten om räksmörgåsen
+<!-- /mic2md:notes -->
+`);
+  write(`${release}.raw.md`, "[00:03:20] Många ärenden om inloggningen.\n\n[00:09:20] Erik du tar felet.\n\n[00:16:20] Då flyttar vi.\n");
+  const secret = "2026-12-18T13-00-00";
+  write(`${secret}.md`, `${front(secret, "meeting: Lönesamtal\nsensitive: true\n")}<!-- mic2md:actions -->\n## Åtgärder\n\n- [ ] Höja lönen (at: 00:01:00)\n<!-- /mic2md:actions -->\n\nOm räksmörgåsen.\n`);
+  return path.join(folder, `${release}.md`);
+}
+
+test("search in real files leads to the place, and hides sensitive text", async (page, server) => {
+  writeSessions(server);
+  await page.goto(`${server.url}/#oversikt`);
+  await page.reload();
+  await see(page, ".line", "Releaseplanering");
+  await page.keyboard.press("/");
+  await page.keyboard.type("räksm");
+  await page.keyboard.press("Enter");
+  await see(page, "#q-status", "2 recordings");
+  await see(page, ".found", /Note 00:10:00[^]*räksmörgåsen/);
+  await see(page, ".found", "only shown on the recording's own page");
+  assert.ok(!(await page.innerText("main")).includes("Lönesamtal"));
+  await page.fill("#q", "MJÖLK");
+  await see(page, "#q-status", "1 recording");
+  await page.click(".hits a");
+  await see(page, "[aria-selected=true]", "Polished text");
+  await see(page, ".panel .on", "Vi flyttar releasen av mjölkappen");
+  await page.goBack();
+  await page.fill("#q", "ink erik"); // the beginning of words
+  await see(page, "#q-status", "No recordings");
+  await page.fill("#q", "rätta");
+  await page.click(".hits a:has-text('Actions')");
+  await see(page, ".panel .on", "Rätta inloggningen");
+  assert.ok(!page.url().toLowerCase().includes("r%c3%a4tta"));
+});
+
+test("actions are changed in the file, and never over someone else's change", async (page, server) => {
+  const file = writeSessions(server);
+  const text = () => fs.readFileSync(file, "utf8");
+  const act = (what) => page.locator(".acts > li", { hasText: what });
+  await page.goto(`${server.url}/#atgarder`);
+  await see(page, "main", "Rätta inloggningen");
+  await see(page, "main", "<script>window.pwned=1</script>");
+  assert.equal(await page.locator("main :is(img, script)").count(), 0);
+  assert.ok(!/Höja|Lönesamtal/.test(await page.innerText("main")));
+  const before = text();
+  await act("Rätta inloggningen").locator("input").click();
+  await see(page, "#toast", "The action is done");
+  assert.equal(text(), before.replace("[ ] Rätta", "[x] Rätta"));
+  await page.click("#undo");
+  await see(page, "#toast", "undone");
+  assert.equal(text(), before);
+  await act("Boka testperiod").getByRole("button", { name: "Confirm Anna Berg" }).click();
+  await eventually(() => assert.match(text(), /owner: Anna Berg;/));
+  // Another line is new, as if written in Obsidian: the tick lands on the right one.
+  fs.writeFileSync(file, text().replace("- [ ] Rätta", "- [ ] Skriven i Obsidian\n- [ ] Rätta"));
+  await act("Boka testperiod").getByRole("button", { name: "Edit" }).click();
+  await page.fill(".editing textarea", "Boka testperioden");
+  await page.locator(".editing").getByLabel("Due").fill("2027-02-01");
+  await page.keyboard.press("Enter");
+  await eventually(() => assert.match(text(), /- \[ \] Boka testperioden \(owner: Anna Berg; due: 2027-02-01; at: 00:16:30\)/));
+  assert.ok(text().includes("Skriven i Obsidian"));
+  // The same line: nothing is written.
+  const theirs = text().replace("Rätta inloggningen (", "Rätta allt (");
+  fs.writeFileSync(file, theirs);
+  await act("Rätta inloggningen").locator("input").click();
+  await see(page, "main [role=alert]", "changed somewhere else");
+  await see(page, "main", "Rätta allt");
+  assert.equal(text(), theirs);
+}, { noise: ["409"] });
+
+test("the timeline of a real session", async (page, server) => {
+  writeSessions(server);
+  await page.goto(`${server.url}/#mote-2026-12-22T10-00-00-release`);
+  await see(page, "#timeline summary", "7 places");
+  await page.focus("#stop-0");
+  await page.keyboard.press("ArrowRight");
+  await see(page, ".caption", "Rätta inloggningen");
+  await page.keyboard.press("Enter");
+  await see(page, ".tr.on", "Erik du tar felet");
+  await page.click("#timeline li.k-section a >> nth=1");
+  await see(page, ".prose .on", "Nytt datum");
+});
 
 // ---------------------------------------------------------------- runner
 

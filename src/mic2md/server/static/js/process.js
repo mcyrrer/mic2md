@@ -153,8 +153,9 @@ export async function chooseSteps(session) {
   return yes ? { steps: chosen(), status } : null;
 }
 
-/** Where the text goes when it is processed, in a sentence. */
-export const whereText = (status) => (status ? t(status.cloud ? "where_cloud" : "before_local", { backend: destination(status) }) : t("mode_unknown"));
+/** Where the text goes when it is processed. `cloud` is the key of the sentence about a cloud. */
+export const whereText = (status, cloud = "where_cloud") => (!status ? t("mode_unknown")
+  : [t(status.cloud ? cloud : "before_local", { backend: destination(status) }), status.backend === "copilot" && t("copilot_text")].filter(Boolean).join(" "));
 
 /** Start steps: those it needs, or `choice`. Resolves to a Job, a message (string), or null for "no". */
 export async function startSteps(session, choice = null) {

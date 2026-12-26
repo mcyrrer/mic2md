@@ -1,10 +1,10 @@
 // New recording: the form, the wait for the model, the live view, the end and a failed recording.
 import { errorText, get, post } from "../api.js";
 import { fill, h, icon, keepFocus } from "../dom.js";
-import { clock, destination, marked, number } from "../format.js";
+import { clock, marked, number } from "../format.js";
 import { lang, plural, t } from "../i18n.js";
 import * as notes from "../notes.js";
-import { askCloudConsent } from "../process.js";
+import { askCloudConsent, whereText } from "../process.js";
 import { focusHeading, sessionHash } from "../router.js";
 import * as shell from "../shell.js";
 import { tagPicker } from "../tags.js";
@@ -167,7 +167,7 @@ function showForm(page, message) {
   const where = h("p", { id: "where" });
   function showWhere() {
     shown = shell.currentStatus();
-    where.textContent = !shown ? t("mode_unknown") : t(shown.cloud ? "before_cloud" : "before_local", { backend: destination(shown) });
+    where.textContent = whereText(shown, "before_cloud");
     where.className = shown && !shown.cloud ? "" : "warn";
   }
   ctx.listen(window, "mic2md:status", showWhere);

@@ -1,4 +1,7 @@
 // UI strings. Every key must exist in both languages (checked by the UI test).
+import work from "./i18n/work.js";
+import manage from "./i18n/manage.js";
+
 export const STRINGS = {
   sv: {
     main_menu: "Huvudmeny", overview: "Översikt",
@@ -61,7 +64,7 @@ export const STRINGS = {
     empty_text_body: "Inspelningen innehåller ingen text.",
     original_help: "Exakt det som transkriberades. Osäkra ord är understrukna.", uncertain: "Osäkert ord",
     time_link: "Visa {time} i originaltexten", actions: "Åtgärder", decisions: "Beslut", no_owner: "Ingen ägare",
-    owner_unconfirmed: "{owner} (ej bekräftad)", due: "senast {due}", action_done: "Klar:", action_open: "Öppen:",
+    owner_unconfirmed: "{owner} (ej bekräftad)", due: "senast {due}",
     backend_ollama_local: "Ollama på den här datorn",
     backend_ollama: "Ollama",
     backend_claude: "Claude (moln)",
@@ -205,7 +208,7 @@ export const STRINGS = {
     empty_text_body: "The recording has no text.",
     original_help: "Exactly what was transcribed. Uncertain words are underlined.", uncertain: "Uncertain word",
     time_link: "Show {time} in the original text", actions: "Actions", decisions: "Decisions", no_owner: "No owner",
-    owner_unconfirmed: "{owner} (not confirmed)", due: "due {due}", action_done: "Done:", action_open: "Open:",
+    owner_unconfirmed: "{owner} (not confirmed)", due: "due {due}",
     backend_ollama_local: "Ollama on this computer",
     backend_ollama: "Ollama",
     backend_claude: "Claude (cloud)",
@@ -290,10 +293,8 @@ export const STRINGS = {
   },
 };
 
-/** More strings, from a module of its own: {sv: {…}, en: {…}}. */
-export function addStrings(more) {
-  for (const [code, strings] of Object.entries(more)) Object.assign(STRINGS[code], strings);
-}
+// Parts with a file of their own in i18n/.
+for (const part of [work, manage]) for (const code of Object.keys(STRINGS)) Object.assign(STRINGS[code], part[code]);
 
 const KEY = "mic2md.lang";
 const language = (code) => (Object.hasOwn(STRINGS, code ?? "") ? code : null);

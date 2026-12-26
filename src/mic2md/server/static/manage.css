@@ -39,11 +39,7 @@ dialog small { display: block; padding-left: 34px; }
 .told { gap: 0 10px; justify-content: space-between; }
 .set .value { font-weight: 500; overflow-wrap: anywhere; min-height: 32px; }
 .set code { font: 14px ui-monospace, Menlo, monospace; overflow-wrap: anywhere; }
-summary { cursor: pointer; min-height: 44px; align-content: center; font-weight: 600; }
 #file-problems { margin-bottom: 24px; }
-@media (max-width: 860px) {
-  #work[hidden] ~ nav { grid-column: 1 / -1; flex-wrap: wrap; }
-}
 @media (max-width: 760px) {
   .set { grid-template-columns: minmax(0, 1fr); }
 }

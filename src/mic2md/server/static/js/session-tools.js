@@ -3,7 +3,7 @@
 import { get, patch, sessionPath } from "./api.js";
 import { deleteSession } from "./deleted.js";
 import { fill, h } from "./dom.js";
-import { dropDraft, getDraft, keepDraft, mayDrop } from "./drafts.js";
+import { draftsOf, dropDraft, getDraft, keepDraft, mayDrop } from "./drafts.js";
 import { problemText, saveOver, textEditor } from "./editor.js";
 import { exportMenu } from "./export.js";
 import { t } from "./i18n.js";
@@ -40,7 +40,8 @@ export function sessionTools(ctx, page) {
   const keys = { details: `details:${id}`, sammanfattning: `summary:${id}`, putsad: `body:${id}`, original: `raw:${id}` };
   let editing = Object.keys(keys).find((name) => getDraft(keys[name])) ?? null; // one at a time
   let editor = null; // of a text
-  ctx.mayLeave = () => mayDrop(Object.values(keys));
+  const mayLeave = () => mayDrop([...Object.values(keys), ...draftsOf(`action:${id}:`).map(([key]) => key)]);
+  ctx.mayLeave = mayLeave;
 
   const form = h("div");
   const note = h("div");
@@ -96,8 +97,8 @@ export function sessionTools(ctx, page) {
     dispatchEvent(new Event("mic2md:sessions"));
     if (answer.id === id) return page.changed(answer);
     moved.set(id, answer.id);
+    ctx.mayLeave = null; // what is typed goes along
     dispatchEvent(new CustomEvent("mic2md:moved", { detail: { from: id, to: answer.id } }));
-    Object.values(keys).forEach(dropDraft);
     ctx.go(sessionHash(answer.id));
   }
 
@@ -227,9 +228,9 @@ export function sessionTools(ctx, page) {
   }
 
   async function erase() {
+    if (!(await mayLeave())) return;
     try {
       await deleteSession(page.session());
-      Object.values(keys).forEach(dropDraft);
       ctx.go(overviewHash({}));
     } catch (error) {
       if (!ctx.left) toast(problemText(error));
