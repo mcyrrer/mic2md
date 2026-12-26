@@ -612,6 +612,8 @@ def _count(out):
     if not _db(out).exists():
         return 0
     with contextlib.closing(sqlite3.connect(_db(out))) as c:
+        if not c.execute("SELECT 1 FROM sqlite_master WHERE name = 'files'").fetchone():
+            return 0  # the file is there, but the thread has yet to make the tables
         return c.execute("SELECT count(*) FROM files").fetchone()[0]
 
 
