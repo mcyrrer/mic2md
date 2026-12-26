@@ -1,5 +1,6 @@
 """Changing parts of a session file, with everything else left byte for byte."""
 
+import contextlib
 import random
 import time
 
@@ -250,10 +251,8 @@ def test_two_megabytes_of_anything_are_quick(what):
     ]
     for change in changes:
         started = time.process_time()
-        try:
+        with contextlib.suppress(edit.EditError):
             change()
-        except edit.EditError:
-            pass
         assert time.process_time() - started < 6  # about 1 on a normal computer
 
 
