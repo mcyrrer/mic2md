@@ -30,6 +30,7 @@ export function keepFocus(redraw) {
 
 const ICONS = {
   home: ["M4 11l8-7 8 7v9H4z"],
+  check: ["M5 12l5 5L20 7"],
   lock: ["M6 11h12v9H6z", "M9 11V7a3 3 0 016 0v4"],
 };
 const SVG = "http://www.w3.org/2000/svg";

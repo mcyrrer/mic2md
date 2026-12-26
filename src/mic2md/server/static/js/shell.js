@@ -9,6 +9,7 @@ import { destination } from "./format.js";
 import { lang, setLanguage, t } from "./i18n.js";
 import * as notes from "./notes.js";
 import { sessionHash } from "./router.js";
+import * as search from "./search.js";
 
 export const ACTIVE = ["loading", "recording", "finishing"];
 export const LIVE = ["loading", "recording"];
@@ -17,7 +18,7 @@ const POLL_MS = 5000; // while something goes on
 const IDLE_MS = 15000; // a recording can start in another tab
 
 // Menu entries. Add one here when its view works.
-const MENU = [{ hash: "#oversikt", name: "overview", icon: "home" }];
+const MENU = [{ hash: "#oversikt", name: "overview", icon: "home" }, { hash: "#atgarder", name: "actions", icon: "check" }];
 
 let status = null; // null: not known (yet)
 let statusFailed = false;
@@ -84,7 +85,7 @@ function build() {
   parts.box = h("div", { id: "mode", hidden: true }, parts.mode, parts.where, parts.warning);
   parts.nav.append(...parts.items.map(({ el }) => el));
   fill(document.getElementById("side"), h("a", { class: "logo", href: "#oversikt", onclick: again }, "mic2md"),
-    parts.record, parts.work, parts.nav, parts.box, parts.language);
+    parts.record, parts.work, search.field(), parts.nav, parts.box, parts.language);
 }
 
 export function draw() {
@@ -98,6 +99,7 @@ export function draw() {
     parts.work.setAttribute("href", sessionHash(jobs[0].session_id));
   }
   pageTitle();
+  search.draw(nav);
   parts.nav.setAttribute("aria-label", t("main_menu"));
   for (const item of parts.items) {
     setText(item.label, t(item.name));
@@ -233,14 +235,17 @@ function closeToast() {
   fill(document.getElementById("toast"));
 }
 
-/** A short message at the bottom. Text the user wrote belongs in notes.js, not here. */
-export function toast(message, { href } = {}) {
+/** A short message at the bottom, with a link or a way to undo. Text the user wrote belongs in notes.js, not here. */
+export function toast(message, { href, undo } = {}) {
   const el = document.getElementById("toast");
   const close = closeToast;
   clearTimeout(hide);
   fill(el, h("span", null, message), href && h("a", { href, onclick: close }, t("open")),
+    undo && h("button", { type: "button", id: "undo", onclick: () => { close(); undo(); } }, t("undo")),
     h("button", { type: "button", class: "txt", onclick: close }, t("close")));
-  hide = setTimeout(close, 8000);
+  // Not while somebody is on their way to a button.
+  const later = () => (el.matches(":hover, :focus-within") ? (hide = setTimeout(later, 2000)) : close());
+  hide = setTimeout(later, undo ? 12000 : 8000);
 }
 
 // ---------------------------------------------------------------- start

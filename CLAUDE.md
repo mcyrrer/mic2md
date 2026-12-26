@@ -89,8 +89,10 @@ src/mic2md/
   server/static/  The web UI: index.html, app.css, fonts/ and ES modules in js/. No build step or
                   libraries. `app.js` has the routes, `shell.js` the menu and polling, `notes.js`
                   typed notes until the server has them, `dom.js` builds elements (`h`; `serverHtml`
-                  for `*_html` fields only), `i18n.js` all texts in Swedish and English, `views/*.js`
-                  one file per page
+                  for `*_html` fields only), `i18n.js` and `i18n/*.js` all texts in Swedish and
+                  English, `actions.js` ticking and editing actions, `timeline.js`, `search.js` the
+                  question, `place.js` scrolling to a hit, `views/*.js` one file per page.
+                  `work.css` has the styles of search, actions and the timeline
   ui.py           rich LiveView: fullscreen Layout (header, transcript panel, session sidebar
                   ≥100 cols, mic history footer) or inline partial line + status bar
 tests/            pytest; pure-logic tests with synthetic audio and httpx.MockTransport
@@ -416,6 +418,9 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   `innerHTML`. A view registers timers, listeners and event sources on its `ctx` (`router.js`), so
   they stop when the user leaves. `js/tags.js` `normalizeTag` must match `llm.normalize_tag`:
   `tests/ui/normalize_cases.json` is checked against both.
+- **Changing a session from the UI**: send the `revision` it was made from. After a 409, only repeat
+  the change if the thing itself is as it was (`js/actions.js`); else say so and keep what was typed.
+  What is searched for stays in memory (`js/search.js`): never in the address, the title or storage.
 - **Heavy imports** (`pywhispercpp`, `sounddevice`, `fastapi`/`uvicorn` for `web`, `docx` for an export) are
   imported lazily, so `--help`,
   `models` and the tests stay fast and work without audio hardware.

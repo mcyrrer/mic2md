@@ -208,8 +208,7 @@ running the server.
 - [x] SQLite FTS5 index over title, summary, notes, polished text and original, kept in the cache
   folder and rebuilt when missing or damaged.
 - [x] Notices files changed outside the app.
-- [ ] `GET /api/search` with filters for type, tag, person and date. Hits link to the place. (The API
-  is done; the search page remains.)
+- [x] `GET /api/search` with filters for type, tag, person and date. Hits link to the place.
 - [x] Sensitive sessions are found, but listed with the neutral title.
 
 **Done when:** deleting the index only costs a rebuild, and Swedish letters match correctly.
@@ -223,17 +222,17 @@ Today they are free text in the summary. The status you set must live in the Mar
 - [x] Stored in the session as an Obsidian-friendly task list between `mic2md:actions` markers.
 - [x] Owners suggested by the LLM are marked as unconfirmed.
 - [x] A re-run keeps what you ticked off, confirmed or edited.
-- [x] `GET /api/actions` and `PATCH /api/sessions/{id}/actions/{n}`. Ticking in the web UI is item 15.
+- [x] `GET /api/actions` and `PATCH /api/sessions/{id}/actions/{n}`. Ticking in the web UI is in item 15.
 
 **Done when:** an action ticked in Obsidian shows as done in the app, and the reverse.
 
 ### 15. UI: actions view and timeline (M)
 
-- [x] Read-only lists beside the summary on the session page, also without a summary.
-- [ ] All open actions, owners to confirm, done and decisions, across sessions.
-- [ ] Open actions on the overview.
-- [ ] The timeline on the session page, with decisions, actions and notes as stations. Older
-  sessions without this data show only notes.
+- [x] Lists beside the summary on the session page, also without a summary.
+- [x] All open actions, owners to confirm, done and decisions, across sessions.
+- [x] Open actions on the overview.
+- [x] The timeline on the session page, with decisions, actions, notes and sections as stations. Older
+  sessions without this data show only notes and sections; without any times there is no timeline.
 
 **Done when:** a long meeting with 20 stations is still readable on a narrow window.
 

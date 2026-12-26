@@ -3,8 +3,10 @@ import { fill, h } from "./dom.js";
 import { hasStoredLanguage, lang, setLanguage, t } from "./i18n.js";
 import { focusHeading, Router } from "./router.js";
 import * as shell from "./shell.js";
+import actions, { VIEWS } from "./views/actions.js";
 import overview from "./views/overview.js";
 import record from "./views/record.js";
+import search from "./views/search.js";
 import session from "./views/session.js";
 
 const TABS = ["sammanfattning", "putsad", "original", "anteckningar"];
@@ -18,6 +20,14 @@ const ROUTES = [
     match: (path, query) => (path === "" || path === "oversikt") && { type: TYPES.includes(query.get("type")) ? query.get("type") : "", tag: query.get("tag") ?? "" },
   },
   { name: "record", view: record, match: (path) => path === "spela-in" && {} },
+  { name: "search", view: search, match: (path) => path === "sok" && {} },
+  {
+    name: "actions", view: actions,
+    match: (path) => {
+      const [, view = ""] = /^atgarder(?:\/([a-z-]+))?$/.exec(path) ?? [null, null];
+      return view !== null && Object.hasOwn(VIEWS, view) && { view };
+    },
+  },
   {
     name: "session", nav: "overview", view: session,
     match: (path) => {

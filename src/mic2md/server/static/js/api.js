@@ -43,6 +43,8 @@ async function request(method, path, { body, signal } = {}) {
 export const get = (path, options) => request("GET", path, options);
 export const post = (path, body = {}) => request("POST", path, { body });
 
+export const patch = (path, body) => request("PATCH", path, { body });
+
 /** Path for a session's calls. */
 export const sessionPath = (id, rest = "") => `/api/sessions/${encodeURIComponent(id)}${rest}`;
 

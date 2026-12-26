@@ -31,7 +31,7 @@ def test_files_named_by_the_page_exist():
     css = (STATIC / "app.css").read_text(encoding="utf-8")
     html = (STATIC / "index.html").read_text(encoding="utf-8")
     names = re.findall(r"url\(([^)]+)\)", css) + re.findall(r'(?:href|src)="([^"]+)"', html)
-    assert len(names) == 5
+    assert len(names) >= 6
     for name in names:
         assert (STATIC / name).is_file(), name
     assert (STATIC / "fonts" / "OFL.txt").is_file()

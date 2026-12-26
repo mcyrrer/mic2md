@@ -28,6 +28,8 @@ anything else sees it (`auth.AccessMiddleware`):
   at every start, so it dies with the server. Writing with the cookie also needs the header
   `X-Mic2md: 1`. Requests that the browser marks as coming from another page (`Sec-Fetch-Site`) are
   refused, and other pages can't embed answers (`Cross-Origin-Resource-Policy`).
+- **Searches** in the page are kept in its memory only. They are not put in the address, so they don't end up
+  in the browser's history, which may be synced. The links in the result only have the session and a time.
 - **A second `mic2md web`** on the same port gets a new sign-in link from the first. Before it sends
   the key, the other side must prove that it knows the key: an HMAC of a random nonce, the port and a
   fixed purpose. The key then goes over that same connection only. Another program on the port learns

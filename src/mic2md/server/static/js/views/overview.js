@@ -1,3 +1,4 @@
+import { actionGroups } from "../actions.js";
 import { get, sessionPath } from "../api.js";
 import { fill, h, keepFocus } from "../dom.js";
 import { day, duration, failedText, listTitle, openActions, time } from "../format.js";
@@ -33,8 +34,11 @@ export default {
     drawUnsaved();
     const calendar = h("div");
     const actions = h("div");
+    const heading = h("h2", { id: "open-actions" });
     fill(aside, calendar, actions);
     loadCalendar();
+    const openOnes = actionGroups(ctx, { heading: "h3", compact: true, wanted: () => false, changed: () => loadActions({ counts: true }) });
+    loadActions();
 
     /** Text that is only in the server's memory. Without titles, as one may be sensitive. */
     function drawUnsaved() {
@@ -79,11 +83,19 @@ export default {
           : h("div", { class: "note stack tight" }, h("h3", null, t("empty_title")), h("p", null, t("empty_text")),
             h("div", null, h("a", { class: "btn", href: "#spela-in" }, t("record")))),
         items.length < total && h("p", null, h("button", { type: "button", id: "more", onclick: () => load({ more: true }) }, t("show_more"))));
+    }
 
-      const open = items.filter((item) => item.open_actions > 0 && !item.duplicate);
-      const sum = open.reduce((n, item) => n + item.open_actions, 0);
-      fill(actions, sum > 0 && h("section", { class: "stack" }, h("h2", null, openActions(sum)), h("ul", { class: "plain" }, open.slice(0, 5).map((item) =>
-        h("li", null, h("a", { href: sessionHash(item.id) }, listTitle(item)), h("br"), h("small", null, openActions(item.open_actions)))))));
+    /** The first open actions of all sessions. One that is ticked stays until the list is read again. */
+    async function loadActions({ counts = false } = {}) {
+      const answer = await get("/api/actions?status=open", { signal: ctx.signal }).catch(() => null);
+      if (!answer) return;
+      if (counts) {
+        if (heading.isConnected) heading.textContent = openActions(answer.counts.open);
+        return;
+      }
+      openOnes.show(answer.items.slice(0, 5));
+      heading.textContent = openActions(answer.counts.open);
+      keepFocus(() => fill(actions, answer.items.length > 0 && h("section", { class: "stack" }, heading, openOnes.el, h("p", null, h("a", { href: "#atgarder", id: "all-actions" }, t("all_actions"))))));
     }
 
     function drawFilters() {
@@ -140,7 +152,10 @@ export default {
     }
 
     ctx.listen(window, "mic2md:jobs", () => keepFocus(draw));
-    ctx.listen(window, "mic2md:sessions", () => load());
+    ctx.listen(window, "mic2md:sessions", () => {
+      load();
+      loadActions();
+    });
     await load();
     return {
       update(next) {

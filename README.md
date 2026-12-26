@@ -61,9 +61,10 @@ Index updated: ~/Documents/mic2md/index.md
   Each sentence is committed as soon as you pause. Pass `--transcript`/`-t` to also print each
   finished sentence to the terminal as it's saved.
 - **Local web page and API.** `mic2md web` opens a page on `127.0.0.1` where you record a meeting with
-  live text and notes, and read every session: summary, actions, text, original and notes. A recording
+  live text and notes, and read every session: summary, text, original, notes and a timeline. Search in
+  all sessions, and tick off, edit and confirm the actions from all of them. A recording
   goes on if you close the page. Other programs on this computer can do the same with a key. The API can
-  also search in all sessions, import texts, and export a session to Markdown, Word or a page to print;
+  also import texts, and export a session to Markdown, Word or a page to print;
   see [docs/api.md](docs/api.md).
 - **Neural speech detection.** [Silero VAD](https://github.com/snakers4/silero-vad) decides
   when you're speaking, so fans, typing and room noise don't start or cut off sentences.
