@@ -131,7 +131,9 @@ _SENSITIVE = re.compile(r"[\s\-\"'{?]*sensitive\b[\s\"']*(.*)\Z", re.I | re.S)
 
 def _sensitive_value(line: str) -> str | None:
     """What a line (or key) that starts with the word sensitive says after it; else None."""
-    m = _SENSITIVE.match(INVISIBLE.sub("", line))
+    if not line.isascii():
+        line = INVISIBLE.sub("", line)
+    m = _SENSITIVE.match(line)
     return m[1].strip().lstrip(":\uff1a=").strip().strip("\"'") if m else None
 
 
@@ -327,7 +329,7 @@ def _read_head(lines: Iterable[str]) -> tuple[list[str], int | None, bool]:
     opened: int | None = None
     for line in lines:
         head.append(line)
-        visible = INVISIBLE.sub("", line)
+        visible = line if line.isascii() else INVISIBLE.sub("", line)
         if _FENCE.fullmatch(visible):
             if opened is not None:
                 return head, opened, True
@@ -369,8 +371,10 @@ def _parse_block(block: str) -> dict[str, str] | None:
     lists: dict[str, list[str]] = {}
     last = ""
     for line in lines:
-        key, sep, value = (part.strip() for part in line.partition(":"))
-        key = INVISIBLE.sub("", key).strip()
+        key, sep, value = line.partition(":")
+        key, value = key.strip(), value.strip()
+        if not key.isascii():
+            key = INVISIBLE.sub("", key).strip()
         if (mark := _sensitive_value(line)) is not None:
             # With duplicates, one that says yes wins.
             if not is_sensitive(meta):
@@ -670,6 +674,19 @@ def set_aside_raw(path: Path) -> Path:
         n += 1
     raw_path(path).rename(target)
     return target
+
+
+def keep_replaced(path: Path, text: str) -> Path:
+    """Save a text that you changed, and that is about to be replaced, as the next free
+    ``<name>.raw.<n>.md``: beside the originals, so that it goes where the session goes."""
+    n = 1
+    while True:
+        target = path.with_name(f"{path.stem}.raw.{n}.md")
+        try:
+            atomic_write(target, text.strip() + "\n", sync=True, new=True)
+            return target
+        except FileExistsError:
+            n += 1
 
 
 class PolishSource(NamedTuple):

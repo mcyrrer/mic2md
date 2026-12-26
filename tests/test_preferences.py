@@ -583,6 +583,25 @@ def test_first_time_a_saved_setting_sends_text_out(polish, setting):
     assert polish().sent and polish(answers=[]).sent  # remembered
 
 
+def test_a_model_that_nobody_can_say_where_it_runs(polish, monkeypatch):
+    preferences.change({"llm_model_ollama": "copy"})
+    answers = []
+
+    def is_remote_model(url, model, **kwargs):
+        if isinstance(found := answers.pop(0), Exception):
+            raise found
+        return found
+
+    monkeypatch.setattr(llm, "is_remote_model", is_remote_model)
+    down = llm.LLMError("Ollama didn't say where copy runs.")
+    for answers[:], sent in (([down, down], False), ([down, True], False), ([down, False], True)):
+        run = polish()
+        assert run.sent == sent and not answers, run.output
+    answers[:] = [False, True]  # it became a cloud model in the meantime
+    run = polish()
+    assert not run.sent and "you haven't said yes" in run.output
+
+
 def test_what_you_decide_yourself_is_not_asked_about(polish):
     preferences.change({"backend": "claude"})
     assert polish("-b", "claude").sent and polish(env={"MIC2MD_BACKEND": "claude"}).sent

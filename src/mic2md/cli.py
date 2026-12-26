@@ -26,6 +26,7 @@ from typer.core import TyperGroup
 from mic2md import __version__, index, keys, llm, models, pipeline, preferences
 from mic2md import engine as engine_module
 from mic2md.audio import MicStream, list_input_devices
+from mic2md.edit import replaces_edited
 from mic2md.engine import AlreadyRecording, RecordingConfig, RecordingEngine
 from mic2md.pipeline import LlmConfig
 from mic2md.transcriber import GLOSSARY_FILE, read_glossary, word_key
@@ -168,6 +169,13 @@ AllowCloudOpt = Annotated[
     typer.Option(
         "--allow-cloud",
         help="Let this run send sensitive sessions to a cloud LLM without asking.",
+    ),
+]
+ReplaceEditedOpt = Annotated[
+    bool,
+    typer.Option(
+        "--replace-edited",
+        help="Replace a text or summary that you changed on the web page without asking.",
     ),
 ]
 GlossaryOpt = Annotated[
@@ -672,17 +680,45 @@ class StepPrinter:
 
 
 def _process(
-    path: Path, output_dir: Path, cfg: LlmConfig, steps: list[pipeline.Step], **options
+    path: Path,
+    output_dir: Path,
+    cfg: LlmConfig,
+    steps: list[pipeline.Step],
+    *,
+    place_is_saved: bool = False,
+    allow_cloud: bool = False,
+    **options,
 ) -> pipeline.Result | None:
     """Run LLM steps on a session file and show them. None if the text may not be sent.
     Call ``_exit_if_ended`` afterwards."""
+
+    def before_send() -> None:
+        # Ollama may not have answered when `_may_go_there` asked it, or have another model by now.
+        if place_is_saved and not allow_cloud:
+            place = _saved_place(cfg)
+            if place and place not in _agreed and not preferences.destination_allowed(place):
+                raise llm.LLMError(
+                    f"The text would go to {llm.destination(cfg.backend, cfg.model, cfg.url)}, and "
+                    "you haven't said yes to that. Run it again in a terminal, or use --allow-cloud"
+                )
+
     cancel = threading.Event()
     label = llm.described_with_place(cfg.backend, cfg.model, cfg.url)
     with StepPrinter(label) as printer, _saves_when_ended(cancel.set):
         try:
             return pipeline.process_session(
-                path, output_dir, cfg, steps, on_event=printer, cancel=cancel, **options
+                path,
+                output_dir,
+                cfg,
+                steps,
+                on_event=printer,
+                cancel=cancel,
+                allow_cloud=allow_cloud,
+                before_send=before_send,
+                **options,
             )
+        except pipeline.EditedText:
+            _say_edited()
         except pipeline.ConsentRequired as e:
             _say_not_sent(e)
         except pipeline.NoTranscript as e:
@@ -718,6 +754,41 @@ def _may_send(
         return None
 
 
+def _may_replace(file: Path, steps: list[pipeline.Step], replace_edited: bool) -> bool | None:
+    """Whether the steps may replace what you changed on the web page. None: no. Otherwise what to
+    give the pipeline as ``replace_edited``: True only if you said yes."""
+    edited = replaces_edited(split_front_matter(_read_session(file))[0], steps)
+    if replace_edited or not edited:
+        return replace_edited
+    if _interactive():
+        what = "summary" if edited == ["summary"] else "text"
+        question = f"You have changed the {what} of this session on the web page. Replace it?"
+        if _ask(f"{question} (y/n)", "n").lower() in ("y", "yes", "j", "ja"):
+            return True
+    _say_edited()
+    return None
+
+
+def _say_edited() -> None:
+    _say(
+        "[yellow]⚠ You have changed this session on the web page, so nothing was replaced.[/] "
+        "[dim]Use --replace-edited to replace it anyway.[/]",
+        soft_wrap=True,
+    )
+
+
+# Yes in this run, for when the answer couldn't be saved.
+_agreed: set[str] = set()
+
+
+def _saved_place(cfg: LlmConfig) -> str | None:
+    """The name under which a yes to this destination is remembered; None if the text stays on
+    this computer. Raises LLMError if that can't be found out."""
+    if place := preferences.destination(cfg.backend, cfg.model, cfg.url):
+        return place
+    return preferences.OLLAMA_CLOUD if llm.is_remote_model(cfg.url, cfg.model) else None
+
+
 def _place_is_saved(ctx: typer.Context, cfg: LlmConfig) -> bool:
     """Whether settings.json, and no option or variable, decides that text goes where it does."""
     now = _saved(ctx).effective(_fixed_settings(ctx))
@@ -730,12 +801,13 @@ def _may_go_there(saved: bool, cfg: LlmConfig, allow_cloud: bool) -> bool:
     page can change it, and it then counts here too. The answer is remembered if it is yes."""
     if not saved or allow_cloud:
         return True
-    place = preferences.destination(cfg.backend, cfg.model, cfg.url)
-    if not place:
-        with suppress(llm.LLMError):  # it doesn't answer, so nothing is sent
-            if llm.is_remote_model(cfg.url, cfg.model):
-                place = preferences.OLLAMA_CLOUD
-    if not place or preferences.destination_allowed(place):
+    try:
+        place = _saved_place(cfg)
+    except llm.LLMError:
+        # It doesn't answer now, and may when a recording ends. `_process` asks it again just before
+        # the text is sent, and sends nothing without an answer.
+        return True
+    if not place or place in _agreed or preferences.destination_allowed(place):
         return True
     where = escape(llm.destination(cfg.backend, cfg.model, cfg.url))
     if _interactive():
@@ -744,6 +816,7 @@ def _may_go_there(saved: bool, cfg: LlmConfig, allow_cloud: bool) -> bool:
             try:
                 preferences.allow_destination(place)
             except OSError as e:
+                _agreed.add(place)
                 console.print(f"[yellow]⚠ The answer could not be saved:[/] {escape(str(e))}")
             return True
     _say(
@@ -1430,6 +1503,7 @@ def _record(
             cfg,
             ["polish", "tags"] if tag else ["polish"],
             terms=terms or [],
+            place_is_saved=opts.place_is_saved,
             allow_cloud=opts.allow_cloud,
             keep_original=opts.keep_raw,
         )
@@ -1515,11 +1589,13 @@ def polish(
     tags: TagsOpt = "",
     sensitive: SensitiveOpt = False,
     allow_cloud: AllowCloudOpt = False,
+    replace_edited: ReplaceEditedOpt = False,
 ) -> None:
     """Re-run the LLM polish on a session file, from the original transcript if it was kept.
 
     The first polish of a raw transcript saves it as <name>.raw.md. Later runs start from that
-    file and never change it, so edits made by hand to the polished text are replaced.
+    file and never change it, so edits made by hand to the polished text are replaced. For those
+    made on the web page you are asked first, and they are kept as <name>.raw.1.md (.2 and so on).
 
     A file from outside the output folder is copied into transcripts/<type>/YYYY-MM/ first,
     with front matter you are asked for (--type sets the default type); the original is left
@@ -1552,17 +1628,22 @@ def polish(
         raise typer.Exit(1)
     cfg = LlmConfig(backend.value, llm_model or _saved(ctx).llm_model(backend.value), ollama_url)
     result = None
-    allowed = _may_send(meta, cfg, allow_cloud)
-    if allowed is not None and _may_go_there(_place_is_saved(ctx, cfg), cfg, allowed):
+    steps: list[pipeline.Step] = ["polish", "tags"]
+    saved = _place_is_saved(ctx, cfg)
+    replace = _may_replace(file, steps, replace_edited)
+    allowed = None if replace is None else _may_send(meta, cfg, allow_cloud)
+    if allowed is not None and _may_go_there(saved, cfg, allowed):
         result = _process(
             file,
             output_dir,
             cfg,
-            ["polish", "tags"],
+            steps,
             terms=terms,
             language=lang.value if lang else None,
             keep_original=keep_raw,
+            place_is_saved=saved,
             allow_cloud=allowed,
+            replace_edited=replace,
         )
         _exit_if_ended()
     if result is None or result.polished is None:
@@ -1782,6 +1863,7 @@ def summarize(
     tags: TagsOpt = "",
     sensitive: SensitiveOpt = False,
     allow_cloud: AllowCloudOpt = False,
+    replace_edited: ReplaceEditedOpt = False,
 ) -> None:
     """Add a summary, and a list of actions and decisions, to the top of a session file.
 
@@ -1792,7 +1874,8 @@ def summarize(
     The summary follows the session's type (front matter `type:`): meeting notes for meetings,
     key ideas and next steps for thoughts. --type picks the type of a new recording or import.
 
-    Running it again replaces the previous summary. In the list of actions, what you ticked off,
+    Running it again replaces the previous summary; you are asked first if you changed it on the
+    web page. In the list of actions, what you ticked off,
     edited or added stays. A file from outside the output folder is
     copied into transcripts/<type>/YYYY-MM/ first, with front matter you are asked for; the
     original is left untouched.
@@ -1822,6 +1905,7 @@ def summarize(
             sensitive,
             allow_cloud,
             tags,
+            replace_edited,
         )
         _done()
     _emit_stdout(summary)
@@ -1841,6 +1925,7 @@ def _summarize(
     sensitive: bool = False,
     allow_cloud: bool = False,
     tags: str = "",
+    replace_edited: bool = False,
 ) -> str:
     """The body of `summarize`; returns the summary, and the decisions and actions after it."""
     imported = False
@@ -1875,16 +1960,22 @@ def _summarize(
         raise typer.Exit(1)
     cfg = LlmConfig(backend.value, llm_model, ollama_url)
     result = None
-    allowed = _may_send(meta, cfg, allow_cloud)
-    if allowed is not None and _may_go_there(_place_is_saved(ctx, cfg), cfg, allowed):
+    steps: list[pipeline.Step] = ["tags", "actions", "summary"]
+    saved = _place_is_saved(ctx, cfg)
+    replace = _may_replace(file, steps, replace_edited)
+    allowed = None if replace is None else _may_send(meta, cfg, allow_cloud)
+    if allowed is not None and _may_go_there(saved, cfg, allowed):
         result = _process(
             file,
             output_dir,
             cfg,
-            ["tags", "actions", "summary"],
+            steps,
             terms=terms,
             language=lang.value if lang else None,
+            keep_original=(ctx.obj or {}).get("keep_raw", True),
+            place_is_saved=saved,
             allow_cloud=allowed,
+            replace_edited=replace,
         )
         _exit_if_ended()
     if result is None or result.summary is None:
@@ -2017,10 +2108,19 @@ def tag(
         if (allowed := _may_send(meta, cfg, allow_cloud, ask=ask)) is None:
             failed += ask
             continue
-        if not _may_go_there(_place_is_saved(ctx, cfg), cfg, allowed):
+        saved = _place_is_saved(ctx, cfg)
+        if not _may_go_there(saved, cfg, allowed):
             failed += 1
             break  # the same goes for the others
-        result = _process(path, output_dir, cfg, ["tags"], allow_cloud=allowed, update_index=False)
+        result = _process(
+            path,
+            output_dir,
+            cfg,
+            ["tags"],
+            place_is_saved=saved,
+            allow_cloud=allowed,
+            update_index=False,
+        )
         failed += result is None or not result.done
         if _ended_by:
             _update_index(output_dir)

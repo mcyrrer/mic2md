@@ -126,6 +126,15 @@ def _remove_cut_off(folder: Path, name: str) -> None:
             left.unlink(missing_ok=True)
 
 
+def _remove_if_empty(folder: Path) -> None:
+    try:
+        folder.rmdir()
+    except OSError:
+        if not any(folder.iterdir()):
+            raise
+        # Files that others put there, such as .DS_Store, stay.
+
+
 def _remove_entry(folder: Path, names: list[str]) -> None:
     """Remove what this program put in an entry. Anything else stays, and then its folder too."""
     names = [*names, _ENTRY]  # that one last: without it nobody knows what the others are
@@ -133,7 +142,7 @@ def _remove_entry(folder: Path, names: list[str]) -> None:
         _remove_cut_off(folder, name)
         if _is_file(folder / name):
             (folder / name).unlink(missing_ok=True)
-    folder.rmdir()
+    _remove_if_empty(folder)
 
 
 def _lock(output_dir: Path, timeout: float = 10.0) -> contextlib.AbstractContextManager[None]:
@@ -160,7 +169,8 @@ def _delete(output_dir: Path, path: Path, data: bytes) -> str:
     root.mkdir(mode=0o700, exist_ok=True)
     if not _is_folder(root):
         raise TrashError("The trash folder is a link.")
-    root.chmod(0o700)
+    with contextlib.suppress(OSError):  # not everywhere; what is in it is private by itself
+        root.chmod(0o700)
     folder = root / f"{datetime.now(UTC).strftime(_TIME)}-{secrets.token_hex(8)}"
     folder.mkdir(mode=0o700)
     names = [p.name for p in found]
@@ -280,7 +290,7 @@ def _clean(output_dir: Path, root: Path, now: datetime) -> None:
                     _remove_entry(folder, list(entry.files))
                 else:  # cut off before entry.json was there; not removed if it has files
                     _remove_cut_off(folder, _ENTRY)
-                    folder.rmdir()
+                    _remove_if_empty(folder)
         except (OSError, ValueError) as e:
             log.warning("The trash could not be cleaned (%s)", type(e).__name__)
 

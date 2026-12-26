@@ -13,6 +13,7 @@ from mic2md.pipeline import ConsentRequired, LlmConfig, process_session
 from mic2md.writer import (
     extract_notes,
     extract_summary,
+    originals,
     parse_document,
     raw_path,
     split_front_matter,
@@ -509,7 +510,35 @@ def test_the_marks_of_an_edit_go_away_with_it(tmp_path, session, model):
     session.write_text(edit.set_keys(session.read_text(), marks))
     process_session(session, tmp_path, CFG, ["tags"])
     assert marks.items() <= _meta(session).items()
-    process_session(session, tmp_path, CFG, ["polish"])
+    for step in ("polish", "summary"):
+        before, calls = session.read_bytes(), len(model.sent)
+        with pytest.raises(pipeline.EditedText):
+            process_session(session, tmp_path, CFG, ["tags", step])
+        assert session.read_bytes() == before and len(model.sent) == calls
+    session.write_text(edit.set_summary(edit.set_body(session.read_text(), "My text"), "My sum"))
+    process_session(session, tmp_path, CFG, ["polish"], replace_edited=True)
     assert "body_edited" not in _meta(session) and "summary_edited" in _meta(session)
-    process_session(session, tmp_path, CFG, ["summary"])
+    process_session(session, tmp_path, CFG, ["summary"], replace_edited=True)
     assert "summary_edited" not in _meta(session)
+    # What was replaced is beside the originals.
+    kept = [session.with_name(f"{session.stem}.raw.{n}.md").read_text() for n in (1, 2)]
+    assert kept == ["My text\n", "My sum\n"]
+    session.write_text(edit.set_keys(session.read_text(), marks))
+    process_session(session, tmp_path, CFG, ALL, replace_edited=True, keep_original=False)
+    assert len(originals(session)) == 3
+
+
+def test_edited_between_two_steps(tmp_path, session, model):
+    process_session(session, tmp_path, CFG, ALL)
+
+    def edit_meanwhile(cancel):
+        text = edit.set_summary(session.read_text(), "Mine")
+        session.write_text(edit.set_keys(text, {"summary_edited": "true"}))
+        return '["new"]'
+
+    model.answers["tags"] = edit_meanwhile
+    model.sent.clear()
+    result = process_session(session, tmp_path, CFG, ["tags", "summary"])
+    assert result.failed == ["summary"] and result.errors["summary"] == pipeline.EDITED
+    assert extract_summary(session.read_text()) == "Mine"
+    assert [step for step, *_ in model.sent] == ["tags"]

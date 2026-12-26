@@ -23,7 +23,7 @@ from starlette.exceptions import HTTPException
 from starlette.staticfiles import StaticFiles
 from starlette.types import Receive, Scope, Send
 
-from mic2md import __version__, llm, meetings, trash
+from mic2md import __version__, llm, meetings
 from mic2md.engine import RecordingConfig
 from mic2md.pipeline import LlmConfig
 from mic2md.preferences import shown_url
@@ -309,11 +309,6 @@ def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
     lifecycle.on_start(app.state.search.start)
     lifecycle.on_start(model_files.clean)
     lifecycle.on_stop(lambda: _in_thread(app.state.search.stop))
-    lifecycle.on_start(
-        threading.Thread(
-            target=trash.clean, args=(output_dir,), name="mic2md-trash", daemon=True
-        ).start
-    )
     editor = editing.Editor(
         store,
         job_manager,
@@ -321,6 +316,7 @@ def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
         refresh_search=app.state.search.refresh,
         keep_original=keep_original,
     )
+    lifecycle.on_start(threading.Thread(target=editor.tidy, name="mic2md-tidy", daemon=True).start)
     # Only for openapi.json: the middleware does the checking.
     documented = [Depends(HTTPBearer(auto_error=False, description="The key in the key file."))]
     for router in (

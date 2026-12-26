@@ -13,7 +13,7 @@ from fastapi import APIRouter
 
 from mic2md import pipeline
 from mic2md.content import decode
-from mic2md.edit import BODY_EDITED, SUMMARY_EDITED, flagged
+from mic2md.edit import replaces_edited
 from mic2md.locks import file_lock
 from mic2md.server.cloud import CloudGuard, Consent, Refused
 from mic2md.server.errors import ApiError, llm_problem
@@ -35,8 +35,9 @@ log = logging.getLogger("mic2md.server")
 
 
 class _Entry:
-    def __init__(self, job: Job, path: Path, consent: Consent) -> None:
+    def __init__(self, job: Job, path: Path, consent: Consent, replace_edited: bool) -> None:
         self.job, self.path, self.consent = job, path, consent
+        self.replace_edited = replace_edited
         self.cancel = threading.Event()
         self.ended = threading.Event()
         self.ready = False  # its steps are marked in the file, so it may run
@@ -68,7 +69,14 @@ class JobManager:
 
     # Any thread
 
-    def start(self, path: Path, steps: Sequence[StepName], consent: Consent) -> Job:
+    def start(
+        self,
+        path: Path,
+        steps: Sequence[StepName],
+        consent: Consent,
+        *,
+        replace_edited: bool = False,
+    ) -> Job:
         """Run the steps in the background, after the jobs that are waiting already. The file lists
         them as failed until they are done, so they aren't forgotten if the program is killed."""
         session_id = path.name.removesuffix(".md")
@@ -88,7 +96,7 @@ class JobManager:
             finished = [i for i, e in self._entries.items() if e.ended.is_set()]
             for old in finished[: max(0, len(finished) - KEEP_FINISHED + 1)]:
                 del self._entries[old]
-            entry = self._entries[job.id] = _Entry(job, path, consent)
+            entry = self._entries[job.id] = _Entry(job, path, consent, replace_edited)
         try:
             pipeline.mark_failed(path, steps)
         finally:
@@ -134,6 +142,13 @@ class JobManager:
             self.cancel(entry.job.id)
         end = time.monotonic() + timeout
         return all(e.ended.wait(max(0.0, end - time.monotonic())) for e in entries)
+
+    def renamed(self, old_id: str, path: Path) -> None:
+        """The session has another file name: the old one shows its title."""
+        with self._lock:
+            for entry in self._entries.values():
+                if entry.job.session_id == old_id:
+                    entry.job.session_id, entry.path = path.stem, path
 
     def latest(self, session_id: str) -> Job | None:
         """The session's job that runs or waits, or its last one if that didn't work out."""
@@ -219,6 +234,8 @@ class JobManager:
                 "cloud_consent_required",
                 "The session is sensitive, and its text would be sent to a cloud service.",
             )
+        except pipeline.EditedText as e:
+            error = llm_problem(str(e))
         except Refused as e:
             error = e.problem
         except Exception as e:
@@ -260,6 +277,7 @@ class JobManager:
             allow_cloud=allow_cloud,
             keep_original=self._keep_original(),
             before_send=before_send,
+            replace_edited=entry.replace_edited,
         )
 
     def _set_step(self, entry: _Entry, name: StepName, status: str, chars: int = 0) -> None:
@@ -299,10 +317,7 @@ def _problem(code: str, message: str) -> ErrorDetail:
 def _refuse_edited(data: bytes, body: NewJob) -> None:
     """ApiError if a step would replace what the user changed, and that wasn't agreed to."""
     meta = split_front_matter(decode(data))[0]
-    replaces = {"polish": BODY_EDITED, "summary": SUMMARY_EDITED}
-    if not body.replace_edited and any(
-        step in replaces and flagged(meta, replaces[step]) for step in body.steps
-    ):
+    if not body.replace_edited and replaces_edited(meta, body.steps):
         raise ApiError(409, "edited", "The steps would replace text that you have changed.")
 
 
@@ -331,7 +346,7 @@ def create_router(
         with store.changing:  # no edit between this look and the start
             path, data = store.read(session_id)
             _refuse_edited(data, body)
-            return jobs.start(path, body.steps, consent)
+            return jobs.start(path, body.steps, consent, replace_edited=body.replace_edited)
 
     @router.get("/jobs")
     def list_jobs() -> JobList:

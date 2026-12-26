@@ -164,7 +164,7 @@ since you read that `revision`, the answer is 409 `conflict` and nothing is chan
 - **`body`** is Markdown, as in `body_markdown`, and can't be empty. Actions, decisions, notes and the
   original aren't part of it. The `.raw.md` file is never changed. In a session that was never
   polished the text is the only copy of what was recorded, so that is first saved as `.raw.md`
-  (unless the server runs with `--no-keep-raw`). `original` then shows your corrected text, and
+  (unless `keep_raw` is off). `original` then shows your corrected text, and
   `polish` starts from it.
 - **`summary`** is Markdown; `""` removes it.
 - In both, `<!--` becomes `<! --`, so that no text can pass for a part of the file that mic2md writes.
@@ -172,7 +172,8 @@ since you read that `revision`, the answer is 409 `conflict` and nothing is chan
   cancels the session's job; run its steps again afterwards. The file name has a part of the title, so the
   session and its original get a **new id** without it: go on with `id` from the answer. The old id
   gives 404. If the file couldn't be renamed (it is being recorded, or used by another
-  program), `name_shows_title` is true: send `sensitive: true` again later.
+  program), `name_shows_title` is true: send `sensitive: true` again later. It is also true
+  if an old file with the title was left behind.
 - **`sensitive: false`** removes the mark. The file name stays.
 
 While a job runs or waits you can change all but `body` and `summary` (409 `busy`). While the session is
@@ -331,8 +332,9 @@ One whose file another program is working on lets the others pass. The steps are
 the file from the start, so they can be run after a crash; `failed_steps` leaves them out until the job has ended.
 
 If `polish` would replace a text that you changed (`body_edited`), or `summary` a summary (`summary_edited`), the
-answer is 409 `edited`, unless you send `"replace_edited": true`. Only changes through the API are known,
-not those made in an editor.
+answer is 409 `edited`, unless you send `"replace_edited": true`. The job looks again before each step, and fails with
+`would_replace_edited` if you changed it since. What is replaced is first saved beside the session as `.raw.<n>.md`, unless
+`keep_raw` is off. Only changes through the API are known, not those made in an editor.
 
 An `allow_cloud` for a session that isn't sensitive doesn't count if it is marked so before the text is sent.
 
@@ -344,7 +346,7 @@ written so far, in all parts of a long text. `error` is `{code, message}`:
 `llm_unreachable`, `llm_model_missing`, `llm_cli_missing`, `llm_timeout`, `llm_too_long` (the
 answer), `llm_text_too_long`, `llm_no_room` (because of the glossary and notes), `llm_bad_answer`, `llm_failed`,
 `cloud_consent_required`, `cloud_unknown`, `cloud_moved` (another service than when it was started),
-`file_changed`, `no_transcript`, `disk` or `internal`.
+`file_changed`, `would_replace_edited`, `no_transcript`, `disk` or `internal`.
 
 ### `GET /api/jobs`, `GET /api/jobs/{id}`, `POST /api/jobs/{id}/cancel`
 

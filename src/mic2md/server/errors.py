@@ -69,6 +69,7 @@ _LLM: tuple[tuple[str, str, str | None], ...] = (
      "llm_bad_answer", "The model's answer could not be used."),
     (r"The session is sensitive, .*", "cloud_consent_required",
      "The session is sensitive, and its text would be sent to a cloud service."),
+    (r"You have changed what this step would replace, .*", "would_replace_edited", None),
     (r"The file was (changed|moved).*", "file_changed", None),
     (r"\[Errno 28\].*|No space left.*", "disk", "The disk is full."),
     (

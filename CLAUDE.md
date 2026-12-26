@@ -178,9 +178,12 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   beside the notes.
 - **Edits** go through `edit.py`, which reads its own result again and raises `EditError` if anything
   else changed. A changed polished text or summary gets `body_edited`/`summary_edited`, which the step
-  that replaces it removes, and for which `process` answers 409 `edited`. `SessionStore.changing` is held
+  that replaces it removes. `process_session` refuses such a step without `replace_edited`: `EditedText`
+  at once, and before every step again. The CLI asks (`_may_replace`), the server answers 409 `edited`.
+  What is replaced is kept as `<name>.raw.<n>.md`. `SessionStore.changing` is held
   from the check for jobs until the file is written or the job queued. Marking a session sensitive
-  through the API also renames it (`index.hide_title`).
+  through the API also renames it (`index.hide_title`; `finish_renames` cleans up an interrupted one, and
+  only ever removes a file whose bytes are in one that stays).
 - **Trash**: `<output_dir>/.mic2md-trash/<trash_id>/`. Copy, sync, then remove, the session file first;
   `clean` only removes what `entry.json` lists. Nothing else may read that folder.
 - **Kept original**: `<name>.raw.md` beside the session (`writer.raw_path`/`read_raw`/`keep_raw`):
@@ -284,7 +287,8 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   `preferences.shown_url`.
 - **Saved places**: before text goes where only `settings.json` says so, a command asks once
   (`cli._may_go_there`, remembered in `<config_dir>/allowed-destinations`), after `_may_send`. A new command
-  that sends text calls both. Flags, variables, `--allow-cloud` and `mic2md settings set` count as a yes.
+  that sends text calls both, and gives `_process` `place_is_saved=`: it checks again just before the
+  sending, since Ollama may not have answered. Flags, variables, `--allow-cloud` and `mic2md settings set` count as a yes.
   `ollama_url` can't be changed with a cookie (`server/preferences._KEY_ONLY`).
 - **A new API key**: `Auth.rotate` sets `revoked`, which ends every `lifecycle.stream(...)` of a request
   that came with the old key or cookie (`lifecycle.REVOKED`), and `limits.py` refuses one whose body comes
