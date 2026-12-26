@@ -368,6 +368,12 @@ test("the form offers to fetch a model that is missing", async (page) => {
   assert.equal(await focused(page), "model-button");
   await page.click("#model-button"); // cancel
   await see(page, "#model", "Hämta nu");
+  await cmd("set", { models: [{ ...model, error: { code: "download_damaged", message: "x" } }] });
+  await page.reload();
+  await see(page, "#model", "var skadad eller utbytt och har tagits bort");
+  await page.click("#lang");
+  await see(page, "#model", "was damaged or replaced, and has been deleted");
+  await page.click("#lang");
   await cmd("set", { models: [{ ...model, error: { code: "download", message: "x" } }] });
   await page.reload();
   await see(page, "#model", "Är datorn ansluten till internet?");
@@ -1066,12 +1072,34 @@ test("narrow in English: the menu fits while recording, and the next recording t
   await page.click("#lang");
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await shot(page, "narrow-menu-en");
+  await page.click("#recbtn"); // from the session's page, which tells about the job itself
+  await page.waitForSelector("#start");
   await cmd("job", { status: "done" });
-  await page.click("#recbtn");
+  await see(page, "#toast", "The text has been processed");
   await page.click("#start");
   await page.waitForSelector("#stage");
-  assert.equal(await page.locator("#toast button").count(), 0);
+  await page.waitForSelector("#toast button", { state: "detached" });
   await page.click("#lang");
+});
+
+test("news about the last recording that comes during the next one is shown beside its controls", async (page) => {
+  await page.setViewportSize({ width: 380, height: 800 });
+  await startRecording(page);
+  await emit("line", { id: 1, at: 1, text: "Hej.", uncertain: [] });
+  await cmd("finish");
+  await see(page, "#work", "Bearbetar texten");
+  await page.click("#recbtn");
+  await page.waitForSelector("#start");
+  const release = await hold(page, "**/api/jobs/1", "GET"); // slow: it is answered when the recording is on
+  await cmd("job", { status: "done" });
+  await page.click("#start");
+  await page.waitForSelector("#stage");
+  release();
+  await see(page, "#toast", "Texten är bearbetad");
+  const [message, stop] = [await page.locator("#toast").boundingBox(), await page.locator("#stop").boundingBox()];
+  assert.ok(stop.y + stop.height <= message.y);
+  await page.click("#toast button");
+  await page.waitForSelector("#toast button", { state: "detached" });
 });
 
 test("retry on the session page", async (page) => {

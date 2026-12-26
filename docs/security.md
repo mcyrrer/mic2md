@@ -71,7 +71,9 @@ anything else sees it (`auth.AccessMiddleware`):
   the browser is closed, so look at the terminal or the page to know that it has stopped. The terminal
   says when the microphone goes on and off, and every page has a dot first in its title meanwhile.
 - **Cloud**: the server decides, not the page (`server/cloud.py`). A request says what the user was
-  shown, and is refused if that is no longer true; a sensitive session also needs `allow_cloud`. It
+  shown (`cloud_shown`, and `llm_shown`: the program, model and address). It is refused with `cloud_changed` if
+  any of them is another now, or if `llm_shown` is missing for a cloud, so a yes to one service never counts for
+  another. A sensitive session also needs `allow_cloud`. It
   is checked again just before each step, and each part of a long text, is sent: if the backend, model or address is another one
   than the user accepted, or Ollama doesn't say where the model runs, nothing is sent. `allow_cloud`
   doesn't cover a cloud that shows up after a start when the text was to stay here. What remains is the
@@ -209,6 +211,8 @@ session list of `mic2md web` and the "existing tags" sent along when other notes
   type. Anyone who can read the folder can read the title inside the file.
 - Marking an existing session by hand doesn't rename it, so a title in its file name stays.
 - Consent isn't saved, but text already sent can't be called back.
+- In `mic2md web` the address is compared as it is shown. Two Ollama addresses that differ only in what isn't
+  shown, a password or a path, count as the same one when you say yes.
 - The check reads the front matter and fails closed: only `false`, `no`, `off` or `0` is a no, any
   line that starts with the word `sensitive` counts, and so does a block that starts with `---` (or
   more dashes) but can't be read. If the `---` or the key
