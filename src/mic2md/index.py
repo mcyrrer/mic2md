@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import time
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -15,11 +16,13 @@ from mic2md import REPO_URL
 from mic2md.locks import file_lock
 from mic2md.writer import (
     DEFAULT_TYPE,
+    INVISIBLE,
     MAX_TAGS,
     RAW_NAME,
     TRANSCRIPTS_DIR,
     SessionType,
     atomic_write,
+    cut_off_writes,
     is_raw_path,
     is_sensitive,
     move_to_new,
@@ -30,6 +33,7 @@ from mic2md.writer import (
     read_front_matter,
     session_filename,
     session_type,
+    split_front_matter,
     user_tags,
 )
 
@@ -310,6 +314,11 @@ def hide_title(output_dir: Path, path: Path) -> Path:
             mode = raw.stat().st_mode & 0o777
             atomic_write(copy, raw.read_bytes(), sync=True, mode=mode, new=True)
             copied.append(copy)
+        # Before the rename: if it is interrupted, the title is still in the session's name, and
+        # marking it again finishes this.
+        if path.read_bytes().strip():  # else its text may only be in such a file
+            for left in cut_off_writes(path):
+                left.unlink(missing_ok=True)
         move_to_new(path, new)
     except BaseException:
         if path.exists():
@@ -323,6 +332,59 @@ def hide_title(output_dir: Path, path: Path) -> Path:
         with contextlib.suppress(OSError):
             raw.unlink()
     return new
+
+
+# Front matter that isn't the user's.
+_OUR_KEYS = re.compile(r"(?:failed|duration|\w+_model|\w+_edited|\w+_hash):")
+LEFTOVER_AGE_S = 24 * 3600.0
+
+
+def _lines(text: str) -> Counter[str]:
+    body = split_front_matter(text)[1]
+    head = text[: len(text) - len(body)].splitlines()
+    lines = [line for line in head if not _OUR_KEYS.match(line)] + body.splitlines()
+    return Counter(line for raw in lines if (line := INVISIBLE.sub("", raw).strip()))
+
+
+def _adds_nothing(left: Path, session: Path) -> bool:
+    """Whether all that a cut-off write holds is in the session or its originals as well."""
+    texts = [p.read_bytes() for p in (left, session, *originals(session))]
+    try:
+        new, *there = (text.decode("utf-8") for text in texts)
+    except UnicodeDecodeError:
+        return False
+    more = _lines(new) - sum((_lines(text) for text in there), Counter())
+    last = new.rstrip().rpartition("\n")[2].strip()  # may be half a line
+    if last and more == Counter([last]):
+        return any(
+            line != last and line.startswith(last) for text in there for line in _lines(text)
+        )
+    return not more
+
+
+def remove_leftovers(folder: Path) -> None:
+    """Remove temp files that a killed program left a day ago or more for a session in ``folder``
+    (also under the name it had before :func:`hide_title`), if all in them is in the session too."""
+    names: dict[str, None] = {}
+    with contextlib.suppress(OSError), os.scandir(folder) as entries:
+        for entry in entries:
+            if entry.name.endswith(".tmp"):
+                stem = entry.name.split(".", 1)[0]
+                if _SESSION_NAME.match(stem + ".md"):
+                    names[stem] = None
+    for stem in sorted(names):
+        path = folder / f"{stem}.md"
+        session = path
+        if not path.exists():
+            session = folder / (_SESSION_NAME.match(path.name)[1] + ".md")
+            if not session.is_file() or not is_sensitive(read_front_matter(session)):
+                continue
+        with contextlib.suppress(OSError), file_lock(session, timeout=5.0):
+            for left in cut_off_writes(path):
+                if time.time() - left.stat().st_mtime > LEFTOVER_AGE_S and _adds_nothing(
+                    left, session
+                ):
+                    left.unlink()
 
 
 def rename_leftovers(folder: Path, name: str = "") -> list[tuple[Path, Path]]:
@@ -352,16 +414,16 @@ def rename_leftovers(folder: Path, name: str = "") -> list[tuple[Path, Path]]:
         return _same_content(folder / a, folder / b)
 
     found = []
-    for time, stems in sessions.items():
-        there = raws.get(time, [])
-        for stem in sorted(stems - {time}):
-            kept = {suffix for s, suffix in there if s == time}
+    for moment, stems in sessions.items():
+        there = raws.get(moment, [])
+        for stem in sorted(stems - {moment}):
+            kept = {suffix for s, suffix in there if s == moment}
             if (
-                time in stems
-                and same(f"{stem}.md", f"{time}.md")
-                and is_sensitive(read_front_matter(folder / f"{time}.md"))
+                moment in stems
+                and same(f"{stem}.md", f"{moment}.md")
+                and is_sensitive(read_front_matter(folder / f"{moment}.md"))
                 and all(
-                    suffix in kept and same(stem + suffix, time + suffix)
+                    suffix in kept and same(stem + suffix, moment + suffix)
                     for s, suffix in there
                     if s == stem
                 )
@@ -373,9 +435,9 @@ def rename_leftovers(folder: Path, name: str = "") -> list[tuple[Path, Path]]:
             if stem in stems:
                 continue
             for other in stems:
-                titled = other if stem == time else stem
+                titled = other if stem == moment else stem
                 if (
-                    time in (stem, other)
+                    moment in (stem, other)
                     and (other, suffix) in there
                     and same(stem + suffix, other + suffix)
                 ):

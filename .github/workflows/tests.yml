@@ -17,10 +17,12 @@ jobs:
         python-version: ["3.11", "3.13"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: pip install uv
+      - run: pip install uv==0.11.32
       - run: uv sync --locked --python ${{ matrix.python-version }}
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync ruff format --check .
@@ -50,7 +52,7 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('tests/ui/package-lock.json') }}
-      - run: pip install uv
+      - run: pip install uv==0.11.32
       - run: uv sync --locked --python 3.13
       - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: tests/ui

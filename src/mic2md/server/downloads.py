@@ -12,7 +12,7 @@ from fastapi import APIRouter
 
 from mic2md import models
 from mic2md.engine import RecordingConfig
-from mic2md.models import DownloadCancelled, ModelDamaged, ModelSpec
+from mic2md.models import CachedModelWrong, DownloadCancelled, ModelDamaged, ModelSpec
 from mic2md.server.errors import ApiError, public_text
 from mic2md.server.schemas import Download, ErrorBody, ErrorDetail, Language, Model, ModelList
 
@@ -21,6 +21,7 @@ FAILED = ErrorDetail(
     message="The speech recognition model could not be downloaded. Is the computer online?",
 )
 DAMAGED = ErrorDetail(code="download_damaged", message=str(ModelDamaged()))
+WRONG = ErrorDetail(code="model_wrong", message=str(CachedModelWrong()))
 log = logging.getLogger("mic2md.server")
 
 
@@ -75,14 +76,16 @@ class Downloads:
         with self._lock:
             task = self._tasks.get(spec)
         running = task is not None and not task.ended.is_set() and not task.cancel.is_set()
-        here = models.local_path(spec).exists()
+        error = task.error if task else None
+        if error is None and models.is_wrong(spec):  # found by a server before this one
+            error = WRONG
         return Model(
             language=language,
             name=spec.size,
             size_mb=spec.size_mb,
-            downloaded=here,
+            downloaded=models.is_here(spec),
             download=task.progress if running else None,
-            error=task.error if task and not here else None,
+            error=None if running else error,
         )
 
     def _begin(self, spec: ModelSpec) -> tuple[_Task, bool]:
@@ -109,6 +112,10 @@ class Downloads:
         except ModelDamaged:
             log.error("Model %s: the downloaded file has the wrong checksum", spec.size)
             task.error = DAMAGED
+        except CachedModelWrong as e:
+            why = public_text(str(e.__cause__))
+            log.error("Model %s: wrong checksum, and no new download: %s", spec.size, why)
+            task.error = WRONG
         except Exception as e:
             log.error("Model %s could not be downloaded: %s", spec.size, public_text(str(e)))
             task.error = FAILED

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -622,3 +623,35 @@ def test_changed_while_the_job_waited(client, out, path, model):
     job = ended(client, second)
     assert job["error"]["code"] == "would_replace_edited" and model.calls == 1
     assert "The summary." in path.read_text()
+
+
+def test_leftovers_of_a_killed_program_do_not_keep_the_title(client, out, path):
+    left = [path.with_name(f"{n}.abcd_123.tmp") for n in (path.name, raw_path(path).name)]
+    for file in left:
+        file.write_text("[00:00:01] Raw words.")
+    assert patch(client, path, sensitive=True).status_code == 200
+    assert not [p for p in out.rglob("*") if "merger" in p.name]
+
+
+def test_old_leftovers_go_when_the_server_starts(client, out, path):
+    left = path.with_name(raw_path(path).name + ".abcd_123.tmp")
+    left.write_text("[00:00:01] Raw words.")
+    os.utime(left, (0, 0))
+    client.app.state.editor.tidy()
+    assert not left.exists()
+
+
+def test_an_edit_in_an_editor_is_known(client, out, path, model, monkeypatch):
+    model.go.set()
+    assert not get(client, path.stem)["body_edited"]
+    path.write_text(path.read_text().replace("Polished body", "HANDWRITTEN body"))
+    s = get(client, path.stem)
+    assert s["body_edited"] and not s["summary_edited"]
+    r = process(client, path, "polish")
+    assert r.status_code == 409 and r.json()["error"]["code"] == "edited"
+    monkeypatch.setattr(cli, "_interactive", lambda: False)
+    r = CliRunner().invoke(cli.app, ["polish", str(path), "-o", str(out)])
+    assert r.exit_code == 1 and "--replace-edited" in r.output and not model.calls
+    ended(client, process(client, path, "polish", replace_edited=True))
+    assert "HANDWRITTEN" in path.with_name(path.stem + ".raw.1.md").read_text()
+    assert not get(client, path.stem)["body_edited"]

@@ -27,7 +27,6 @@ from mic2md.server.schemas import (
     StepName,
 )
 from mic2md.server.sessions import ACTIVE, SessionStore
-from mic2md.writer import split_front_matter
 
 KEEP_FINISHED = 200
 LOOK_AGAIN_S = 0.5  # for a file that another process works on
@@ -316,8 +315,7 @@ def _problem(code: str, message: str) -> ErrorDetail:
 
 def _refuse_edited(data: bytes, body: NewJob) -> None:
     """ApiError if a step would replace what the user changed, and that wasn't agreed to."""
-    meta = split_front_matter(decode(data))[0]
-    if not body.replace_edited and replaces_edited(meta, body.steps):
+    if not body.replace_edited and replaces_edited(decode(data), body.steps):
         raise ApiError(409, "edited", "The steps would replace text that you have changed.")
 
 

@@ -167,6 +167,11 @@ what the session files say, as plain text, so protect the disk and backups the s
   start of `mic2md web` after that. They are synced and backed up like the rest of it. Delete that folder to get rid
   of them at once.
 
+- If the program is killed while it writes, a temp file with the text (`<name>.md.<8 characters>.tmp`) can stay
+  beside the session. It goes when the session is deleted or gets a name without its title, and otherwise when
+  `mic2md web` starts, if it is a day old and all of its text is in the session too. One that holds anything else
+  stays, and so does one whose session is gone: remove those by hand.
+
 ## Data sensitivity
 
 - **Audio**: raw mic input, only ever held in memory (`audio.py`), never written to disk.
@@ -278,7 +283,8 @@ Checked directly in `src/mic2md/llm.py`:
   (`lfs.oid`), read on 2026-12-26, so they protect against later changes and damage, not against a file that was
   already bad then. A model that an older version downloaded is checked before its first use. After that
   `<file>.sha256` beside it says which size, time and inode were checked, so that 1 GB isn't read at every
-  start; a program running as you could change both. A file given with `--model-path` isn't checked.
+  start; a program running as you could change both. A cached file
+  with the wrong checksum is never used, also not offline. A file given with `--model-path` isn't checked.
 - **Python packages**: `uv.lock` has exact versions and hashes, all from pypi.org (`scripts/check_uv_lock.py` in CI),
   and is used by `uv sync` and CI. **`uv tool install` doesn't read it**: it takes the newest versions that
   `pyproject.toml` allows, so an installed mic2md can have newer packages than the ones tested here.

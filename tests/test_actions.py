@@ -6,7 +6,7 @@ from datetime import date
 
 import pytest
 
-from mic2md import actions, deadlines, llm, pipeline
+from mic2md import actions, deadlines, edit, llm, pipeline
 from mic2md.actions import Item, merge, parse_answer, read
 from mic2md.writer import (
     ACTIONS_CLOSE,
@@ -656,8 +656,11 @@ def test_task_lines_moved_into_the_summary_survive(tmp_path, session, model, ste
     moved = text.replace(f"{line}\n", "").replace(
         "## Sum\n", f"## Sum\n\n{done}\n  - how\n\nEnd.\n"
     )
+    only_moved = moved.replace("End.\n", "")
+    assert edit.replaces_edited(only_moved, ["summary"]) == []
+    assert edit.replaces_edited(moved, ["summary"]) == ["summary"]  # "End."
     session.write_text(moved)
-    assert _run(session, tmp_path, steps).done == steps
+    assert _run(session, tmp_path, steps, replace_edited=True).done == steps
     text = session.read_text()
     assert f"{done}\n  - how\n" in extract_actions(text) and text.count("Fix the login bug") == 1
     assert "[x]" not in extract_summary(text)
@@ -667,7 +670,7 @@ def test_task_lines_moved_into_the_summary_survive(tmp_path, session, model, ste
     session.write_text(
         moved.replace(extract_actions(moved), "").replace(f"{ACTIONS_OPEN}\n\n{ACTIONS_CLOSE}", "")
     )
-    assert _run(session, tmp_path, ["summary"]).done == ["summary"]
+    assert _run(session, tmp_path, ["summary"], replace_edited=True).done == ["summary"]
     assert extract_actions(session.read_text()) == f"## Actions\n\n{done}\n  - how"
 
 
@@ -685,7 +688,7 @@ def test_a_list_after_a_block_without_its_end_is_there_once(tmp_path, session, m
     damaged = session.read_text().replace(f"{ACTIONS_CLOSE}\n\n---\n\n# Shipping\n\n", "")
     for steps in (["polish"], ["actions"], ["summary"]):
         session.write_text(damaged)
-        assert _run(session, tmp_path, steps).done == steps
+        assert _run(session, tmp_path, steps, replace_edited=True).done == steps
         text = session.read_text()
         assert text.count("- first point") == text.count("- by Friday") == 1
         assert text.count("Fix the login bug") == 1

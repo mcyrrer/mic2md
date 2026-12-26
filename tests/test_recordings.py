@@ -1557,6 +1557,26 @@ def test_a_model_with_the_wrong_checksum_is_not_used(client, studio, host, monke
     assert not list(models.cache_dir().iterdir())
 
 
+def test_a_wrong_model_that_can_not_be_fetched_again(client, studio, host):
+    spec = models.get_spec("en", "base.en")
+    file = models.local_path(spec)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_bytes(b"old")
+    assert english(client)["downloaded"]  # not looked at yet
+    host.status = 503
+    client.post("/api/recordings", json={"cloud_shown": False})
+    failed = client.wait_for("done", "failed")
+    assert failed["error"]["code"] == "model_wrong" and studio.opened == 0
+    now = english(client)
+    assert not now["downloaded"] and now["error"] == failed["error"]
+    assert "checksum" in now["error"]["message"] and "--model-path" in now["error"]["message"]
+    host.status = 200
+    host.go.set()
+    client.post("/api/models/en/download")
+    until(lambda: english(client)["downloaded"])
+    assert english(client)["error"] is None and file.read_bytes() == b"x" * 2000
+
+
 def test_shutdown_ends_a_download(client, host):
     client.post("/api/models/en/download")
     until(lambda: (english(client)["download"] or {}).get("done"))

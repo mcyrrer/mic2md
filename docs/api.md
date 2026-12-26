@@ -96,6 +96,7 @@ once. The call answers within about 2 seconds even if the checks take longer.
 | `llm_cli_missing` | `backend`, `model` | The `claude` or `copilot` command isn't installed |
 | `llm_checking`, `llm_failed` | `backend`, `model` | Not known yet; another failure |
 | `whisper_model_missing` | `language`, `model` | For the language in the settings. The first recording downloads it |
+| `whisper_model_wrong` | `language`, `model` | The file is there, but has the wrong checksum and isn't used. The next recording downloads it again |
 | `microphone_missing` | | None connected, or not allowed |
 | `whisper_file_missing` | | The file given as `--model-path` isn't there |
 | `microphone_not_found` | `name` | The one in the settings isn't connected |
@@ -134,7 +135,7 @@ The id is the file name without `.md`. Everything in the list item, plus:
 | `user_tags` | The tags you chose yourself |
 | `revision` | Changes whenever the session file does. It doesn't cover the `.raw.md` file behind `original` |
 | `llm_model`, `summary_model`, `whisper_model` | `null` when unknown |
-| `body_edited`, `summary_edited` | You changed the polished text or the summary through the API, and a new `polish` or `summary` would replace that |
+| `body_edited`, `summary_edited` | You changed the polished text or the summary, through the API or in an editor, and a new `polish` or `summary` would replace that |
 | `name_shows_title` | The session is sensitive, but its id still has a part of the title: see [`PATCH`](#patch-apisessionsid) |
 | `missing` | Sentences that could not be transcribed |
 | `unsaved` | Lines that aren't in the file, `[{at, text, uncertain}]`, since the disk is full. The server writes them when it can |
@@ -238,7 +239,8 @@ it first, then most used, then alphabetical with å, ä, ö last. `limit` is 8 b
 
 The speech recognition model for each language:
 `{"items": [{language, name, size_mb, downloaded, download: {done, total}|null, error: {code, message}|null}]}`.
-A recording downloads its model by itself; cancelling that download cancels the start. `download` (202) does it beforehand; follow it with
+`downloaded` is false for a file with the wrong checksum; `error` then says so (`model_wrong`). One that hasn't been used yet
+is checked first. A recording downloads its model by itself; cancelling that download cancels the start. `download` (202) does it beforehand; follow it with
 `GET /api/models`. The list is empty, and `download` answers 409, if the server was started with a
 model file of its own.
 
@@ -296,7 +298,7 @@ The recording in progress, or how the last one ended (until the next one starts 
 | `use_llm` | Whether the LLM steps run afterwards, as a job |
 | `download` | `{done, total}` in bytes while the model is downloaded, else `null` |
 | `missing` | Sentences that could not be transcribed. The text has a line where they were said |
-| `error` | `{code, message}` or `null`. `code`: `model`, `download`, `download_damaged` (the model had the wrong checksum and was deleted), `mic`, `transcription`, `disk`, `edited` (someone changed the file, and lines that were gone are saved again), `vad` or `internal`. Only the state `failed` means that the recording has ended because of it |
+| `error` | `{code, message}` or `null`. `code`: `model`, `download`, `download_damaged` (the model had the wrong checksum and was deleted), `model_wrong` (the one on the computer has the wrong checksum, and it could not be downloaded again), `mic`, `transcription`, `disk`, `edited` (someone changed the file, and lines that were gone are saved again), `vad` or `internal`. Only the state `failed` means that the recording has ended because of it |
 
 The LLM steps are not a part of the recording: see the session's `job` and `failed_steps`. If the disk is
 full, the server keeps the lines that aren't in the file and tries again every ten seconds, and when it
@@ -335,7 +337,8 @@ the file from the start, so they can be run after a crash; `failed_steps` leaves
 If `polish` would replace a text that you changed (`body_edited`), or `summary` a summary (`summary_edited`), the
 answer is 409 `edited`, unless you send `"replace_edited": true`. The job looks again before each step, and fails with
 `would_replace_edited` if you changed it since. What is replaced is first saved beside the session as `.raw.<n>.md`, unless
-`keep_raw` is off. Only changes through the API are known, not those made in an editor.
+`keep_raw` is off. A change in an editor is seen by a hash in the front matter (`body_hash`, `summary_hash`). Files from
+older versions have none until the step runs again; then the old text is always saved like that, without a question.
 
 An `allow_cloud` for a session that isn't sensitive doesn't count if it is marked so before the text is sent.
 
@@ -353,10 +356,6 @@ answer), `llm_text_too_long`, `llm_no_room` (because of the glossary and notes),
 
 Without an id: `{"items": [...]}`, the jobs that run or wait. How a job is doing, and stopping it. Steps that are done stay done. Jobs are forgotten when the server
 stops. The steps after a recording are also a job: find it in `job` of the session.
-
-### `GET /api/settings`
-
-`{"ui_language": null}` so far.
 
 ### `GET /api/search`
 

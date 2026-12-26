@@ -129,7 +129,7 @@ Your recordings stay in `~/Documents/mic2md`. Delete that folder too if you don'
 | No text while you talk | Allow the terminal in System Settings → Privacy & Security → Microphone, then quit and reopen the terminal. `mic2md --list-devices` shows the microphones |
 | The meeting isn't filled in | Allow the terminal under Calendars in the same place |
 | Ollama is not reachable | `brew services start ollama`. The recording is saved anyway; click **Try again**, or run `mic2md summarize FILE` |
-| The model download fails | Try again. mic2md compares the checksum and never uses a damaged file |
+| The model download fails | Try again. mic2md compares the checksum and never uses a damaged file, also not one that is already on the computer. `--model-path FILE` uses a file unchecked |
 
 ## Features
 
@@ -184,7 +184,8 @@ Your recordings stay in `~/Documents/mic2md`. Delete that folder too if you don'
   adds a title, headings and lists, and keeps the original language. Once polishing succeeds,
   the file holds only the polished text, and the original transcript is kept beside it as
   `<name>.raw.md` (turn that off with `--no-keep-raw`). `polish FILE` starts from the original
-  again, so it also replaces edits you made by hand to the polished text. Runs on local Ollama by default, or on Claude
+  again and replaces the polished text. If you have edited that, on the web page or in an editor such as Obsidian,
+  it asks first and keeps your version as `<name>.raw.1.md`. Runs on local Ollama by default, or on Claude
   (`claude -p`) or GitHub Copilot CLI (`copilot -p`) with `--backend`.
 - **Meeting notes on demand.** `mic2md summarize` records a meeting, polishes it and then
   adds meeting notes in one go; `mic2md summarize FILE` does the same for an existing file.
@@ -285,7 +286,7 @@ e.g. `mic2md -d 3 summarize`.
 
 In a script there is nobody to answer a question, so such a session is left as it is and the exit code is
 1. Add `--allow-cloud` if a sensitive session, or one that goes to a cloud service that only your saved
-settings name, may be sent, and `--replace-edited` if what you changed on the web page may be replaced.
+settings name, may be sent, and `--replace-edited` if a text or summary that you have changed may be replaced.
 A copy of that is kept beside the session as `<name>.raw.1.md` (`.2` and so on), unless you use
 `--no-keep-raw`.
 
@@ -324,7 +325,7 @@ Without a command, `mic2md` records, polishes and summarizes. `p` and `s` are sh
 | `--tags` | `MIC2MD_TAGS` | | Your own tags, comma-separated, at most 8. Kept when the LLM's tags are replaced. Also on `polish`/`summarize` for imports, and on `notes` |
 | `--sensitive` | | off | Mark a new recording or import as sensitive (see Features). Also on `polish`/`summarize` for imports, and on `notes` |
 | `--allow-cloud` | | off | Let this run send sensitive sessions to a cloud LLM without asking. Also on `polish`, `summarize` and `tag` |
-| `--replace-edited` | | off | On `polish` and `summarize`: replace a text or summary that you changed on the web page without asking |
+| `--replace-edited` | | off | On `polish` and `summarize`: replace a text or summary that you have changed, on the web page or in an editor, without asking |
 | `--session-file` | | | Write the absolute path of the session file to this file as soon as it's created, so another program can follow the transcript |
 | `--fullscreen / --no-fullscreen` | `MIC2MD_FULLSCREEN` | on | Use the whole terminal while recording; `--no-fullscreen` shows a one-line status bar instead |
 | `-t, --transcript` | | off | Also print the transcript to the terminal (in fullscreen: when recording stops, so it stays in the scrollback) |

@@ -542,3 +542,95 @@ def test_edited_between_two_steps(tmp_path, session, model):
     assert result.failed == ["summary"] and result.errors["summary"] == pipeline.EDITED
     assert extract_summary(session.read_text()) == "Mine"
     assert [step for step, *_ in model.sent] == ["tags"]
+
+
+HAND = {"polish": ("We ship.", "We ship on MONDAY."), "summary": ("Sum", "Sum by HAND")}
+
+
+def _polished(session, tmp_path, model):
+    model.answers["polish"] = "# Shipping\n\nWe ship.\n\n\n- one\n  - two\n\n---\n\nEnd."
+    model.answers["summary"] = "## Sum\n\n- [ ] [ ] not a task\n\n---\n\nmore"
+    process_session(session, tmp_path, CFG, ALL)
+    model.sent.clear()
+
+
+@pytest.mark.parametrize("step", ["polish", "summary"])
+def test_an_edit_in_an_editor_is_not_replaced_unasked(tmp_path, session, model, step):
+    _polished(session, tmp_path, model)
+    old, new = HAND[step]
+    session.write_text(session.read_text().replace(old, new))
+    before = session.read_bytes()
+    with pytest.raises(pipeline.EditedText):
+        process_session(session, tmp_path, CFG, [step])
+    assert session.read_bytes() == before and not model.sent
+    other = "summary" if step == "polish" else "polish"
+    assert process_session(session, tmp_path, CFG, [other]).failed == []
+    assert new in session.read_text()
+    assert process_session(session, tmp_path, CFG, [step], replace_edited=True).failed == []
+    copy = session.with_name(f"{session.stem}.raw.1.md")
+    assert new in copy.read_text() and new not in session.read_text()
+    # What is there now is the model's.
+    assert process_session(session, tmp_path, CFG, ALL).failed == []
+    assert len(originals(session)) == 2
+
+
+def _obsidian(text):
+    """Its properties editor writes the front matter anew."""
+    meta, body = split_front_matter(text)
+    lines = "".join(f'{k}: "{v}"\n' for k, v in meta.items() if not v.startswith("["))
+    return f"---\n{lines}tags:\n  - other\n---\n{body}"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda t: t.replace("\n", "\r\n"),
+        lambda t: t.replace("\n", "  \n"),
+        lambda t: t.rstrip() + "\n\n\n",
+        lambda t: t.rstrip(),
+        lambda t: "\ufeff" + t,
+        _obsidian,
+        lambda t: edit.add_note(t, "late", None),
+        lambda t: edit.add_note(t, "late", 3),
+        lambda t: edit.set_sensitive(edit.set_keys(t, {"meeting": "New", "tags": "[x]"}), True),
+        lambda t: t.replace("- [ ] Do it", "- [x] Do it differently"),
+        lambda t: t.replace("<!-- mic2md:actions -->", "<!-- mic2md:actions -->\n- [ ] Mine"),
+    ],
+)
+def test_these_are_no_edits_of_the_text(tmp_path, session, model, monkeypatch, change):
+    block = "## Actions\n\n- [ ] Do it (owner: Bo?)"
+    monkeypatch.setattr(pipeline.actions, "suggest", lambda *a, **k: None)
+    monkeypatch.setattr(pipeline.actions, "merge", lambda *a: block)
+    _polished(session, tmp_path, model)
+    process_session(session, tmp_path, CFG, ["actions", "tags"])
+    text = session.read_text()
+    changed = change(text)
+    assert changed != text
+    session.write_bytes(changed.encode())
+    monkeypatch.setattr(pipeline.actions, "merge", lambda there, *a: there)
+    for _ in range(2):
+        steps = ["polish", "tags", "actions", "summary"]
+        result = process_session(session, tmp_path, CFG, steps)
+        assert result.failed == [] and len(originals(session)) == 1
+
+
+def test_a_file_without_hashes_keeps_a_copy_once(tmp_path, session, model):
+    _polished(session, tmp_path, model)
+    gone = {"body_hash": None, "summary_hash": None}
+    text = session.read_text()
+    session.write_text(edit.set_keys(text, gone))
+    process_session(session, tmp_path, CFG, ALL)
+    kept = [p.read_text() for p in originals(session) if p != raw_path(session)]
+    assert [k.split("\n")[0] for k in kept] == ["# Shipping", "## Sum"]
+    process_session(session, tmp_path, CFG, ALL)
+    assert len(originals(session)) == 3
+    session.write_text(edit.set_keys(session.read_text(), gone))
+    process_session(session, tmp_path, CFG, ALL, keep_original=False)
+    assert len(originals(session)) == 3
+
+
+def test_a_text_or_summary_that_was_removed_is_no_question(tmp_path, session, model):
+    _polished(session, tmp_path, model)
+    session.write_text(edit.set_summary(session.read_text(), ""))
+    assert process_session(session, tmp_path, CFG, ["summary"]).failed == []
+    assert len(originals(session)) == 1

@@ -31,6 +31,7 @@ from mic2md.server.sessions import ACTIVE, SessionStore
 from mic2md.writer import (
     INVISIBLE,
     MAX_TAGS,
+    SUMMARY_HASH,
     TRANSCRIPTS_DIR,
     atomic_write,
     extract_notes,
@@ -220,7 +221,7 @@ class Editor:
             if new != text:
                 there = extract_summary(edit.normalize(new))
                 marks = {edit.SUMMARY_EDITED: "true"}
-                gone = {edit.SUMMARY_EDITED: None, "summary_model": None}
+                gone = dict.fromkeys((edit.SUMMARY_EDITED, SUMMARY_HASH, "summary_model"))
                 new = edit.set_keys(new, marks if there else gone)
             text = new
         return text
@@ -262,7 +263,7 @@ class Editor:
         return Note(at=0 if timed else note.at, text=words)
 
     def tidy(self) -> None:
-        """At the server's start: finish what was interrupted, and empty the trash."""
+        """At the server's start: finish and clean up what was interrupted, and empty the trash."""
         output_dir = self._store.output_dir
         root = output_dir / TRANSCRIPTS_DIR
         if root.is_dir():
@@ -270,8 +271,9 @@ class Editor:
                 with self._store.changing:
                     for folder, _, _ in os.walk(root):
                         index.finish_renames(Path(folder))
+                        index.remove_leftovers(Path(folder))
             except Exception as e:
-                log.warning("Interrupted renames could not be finished (%s)", type(e).__name__)
+                log.warning("Interrupted changes could not be finished (%s)", type(e).__name__)
             self._updated(search=False)
         try:
             trash.clean(output_dir)

@@ -1,4 +1,5 @@
 import os
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -115,7 +116,8 @@ def test_insert_summary_goes_on_top_and_replaces_previous(tmp_path):
     meta, _ = parse_document(p.read_text())
     insert_summary(p, {**meta, "summary_model": "m"}, p.read_text(), "## Executive summary\n\nA")
     text = p.read_text()
-    assert text.startswith("---\nlanguage: en\nsummary_model: m\n---\n\n<!-- mic2md:summary")
+    head = r"---\nlanguage: en\nbody_hash: h\w{16}\nsummary_model: m\nsummary_hash: h\w{16}\n---\n"
+    assert re.match(head + "\n<!-- mic2md:summary", text)
     assert text.index("## Executive summary") < text.index("# Title")
     assert parse_document(text)[1] == "# Title\n\nBody."
 

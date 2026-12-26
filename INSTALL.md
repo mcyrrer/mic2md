@@ -95,11 +95,13 @@ The first run for each language downloads its Whisper model from Hugging Face:
 | `mic2md` | `ggml-large-v3-turbo-q5_0.bin` | ~570 MB |
 | `mic2md --lang sv` | `KBLab/kb-whisper-large` `ggml-model-q5_0.bin` | ~1.1 GB |
 
-Models are cached in `~/.cache/mic2md/models/`. Each is compared with its published checksum before it is
-used the first time; a wrong one is deleted. You can change this with
-`MIC2MD_CACHE_DIR`. Run `mic2md models` to see what's downloaded.
+Models are cached in `~/.cache/mic2md/models/`; `MIC2MD_CACHE_DIR` chooses another folder. Run `mic2md models` to
+see what's downloaded.
 
-**Already have a ggml model?** Point to it instead of downloading:
+Each model is compared with its published checksum before it is used the first time. A download that is wrong is
+deleted. A file already in the cache that is wrong isn't used, but downloaded again, which needs a network.
+
+**Already have a ggml model?** Point to it instead of downloading. It is used without a check:
 
 ```bash
 mic2md --lang sv --model-path ~/models/ggml-kb-whisper-large-q5_0.bin

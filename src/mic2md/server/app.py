@@ -316,6 +316,7 @@ def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
         refresh_search=app.state.search.refresh,
         keep_original=keep_original,
     )
+    app.state.editor = editor
     lifecycle.on_start(threading.Thread(target=editor.tidy, name="mic2md-tidy", daemon=True).start)
     # Only for openapi.json: the middleware does the checking.
     documented = [Depends(HTTPBearer(auto_error=False, description="The key in the key file."))]

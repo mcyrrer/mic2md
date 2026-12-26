@@ -181,11 +181,17 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
 - **Edits** go through `edit.py`, which reads its own result again and raises `EditError` if anything
   else changed. A changed polished text or summary gets `body_edited`/`summary_edited`, which the step
   that replaces it removes. `process_session` refuses such a step without `replace_edited`: `EditedText`
-  at once, and before every step again. The CLI asks (`_may_replace`), the server answers 409 `edited`.
+  at once, and before every step again. Edits in an editor are found by `body_hash`/`summary_hash`, which
+  `write_final` and `insert_summary` compute from the finished file with the same readers as `edit.is_edited`
+  (line endings, spaces at line ends and extra empty lines don't count). So whatever we change in a file must
+  leave `readable_body` and `extract_summary` as they are. No hash (older files): no question, but a copy. The CLI asks (`_may_replace`), the server answers 409 `edited`.
   What is replaced is kept as `<name>.raw.<n>.md`. `SessionStore.changing` is held
   from the check for jobs until the file is written or the job queued. Marking a session sensitive
   through the API also renames it (`index.hide_title`; `finish_renames` cleans up an interrupted one, and
   only ever removes a file whose bytes are in one that stays).
+- **Leftover temp files** of a killed `atomic_write` (`writer.cut_off_writes`, a strict pattern) go under the
+  `write` lock with a deletion and before `hide_title` renames, unless the session file is empty; at the server's
+  start (`index.remove_leftovers`) only if a day old and all their lines are in the session or its originals.
 - **Trash**: `<output_dir>/.mic2md-trash/<trash_id>/`. Copy, sync, then remove, the session file first;
   `clean` only removes what `entry.json` lists. Nothing else may read that folder.
 - **Kept original**: `<name>.raw.md` beside the session (`writer.raw_path`/`read_raw`/`keep_raw`):
@@ -381,7 +387,8 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   polished files have; newer files contain only the polished body.
 - **Models**: add new ones only through `models.REGISTRY`, with the commit and the SHA-256 that Hugging Face
   lists (`lfs.oid` in `/api/models/<repo>/tree/<commit>`); never make one up. `ensure_model` is the only
-  way to a model: it checks the sum and leaves `<file>.sha256` as a mark (`is_checked`). KBLab repos all use the remote
+  way to a model: it checks the sum and leaves `<file>.sha256` as a mark (`is_checked`, or `is_wrong`: never used,
+  `CachedModelWrong` if it can't be downloaded again). KBLab repos all use the remote
   name `ggml-model-q5_0.bin`, so `local_file` must be unique per size.
 - **Languages**: adding one means a `Lang` enum value (cli.py), a `REGISTRY` and
   `DEFAULT_SIZE` entry (models.py), a `LANGUAGE_NAMES` entry (llm.py), and ideally

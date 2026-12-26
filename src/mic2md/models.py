@@ -42,6 +42,18 @@ class ModelDamaged(Exception):
         )
 
 
+class CachedModelWrong(Exception):
+    """The model on this computer has the wrong checksum, and no right one could be downloaded. The
+    file is left where it is, unused. ``__cause__`` is why the download failed."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The speech recognition model on this computer is not the expected file (its checksum "
+            "is wrong), so it isn't used. It has to be downloaded again, and that failed. Is the "
+            "computer online? --model-path uses a model file without checking it."
+        )
+
+
 @dataclass(frozen=True)
 class ModelSpec:
     language: str
@@ -170,24 +182,39 @@ def _mark(target: Path) -> Path:
     return target.with_name(target.name + ".sha256")
 
 
-def _mark_text(spec: ModelSpec, target: Path) -> str:
+def _mark_text(spec: ModelSpec, target: Path, right: bool = True) -> str:
     """Says which file was checked: an exchanged one has another size, time or inode."""
     info = target.stat()
-    return f"{spec.sha256} {info.st_size} {info.st_mtime_ns} {info.st_ino}\n"
+    result = "" if right else "wrong "
+    return f"{result}{spec.sha256} {info.st_size} {info.st_mtime_ns} {info.st_ino}\n"
 
 
-def is_checked(spec: ModelSpec) -> bool:
-    """Whether the model is here and its checksum was right, without reading all of it again."""
+def _has_mark(spec: ModelSpec, right: bool) -> bool:
     target = local_path(spec)
     try:
-        return _mark(target).read_text() == _mark_text(spec, target)
+        return _mark(target).read_text() == _mark_text(spec, target, right)
     except (OSError, ValueError):
         return False
 
 
-def _set_mark(spec: ModelSpec, target: Path) -> None:
+def is_checked(spec: ModelSpec) -> bool:
+    """Whether the model is here and its checksum was right, without reading all of it again."""
+    return _has_mark(spec, right=True)
+
+
+def is_wrong(spec: ModelSpec) -> bool:
+    """Whether the file that is here has been checked and had the wrong checksum."""
+    return _has_mark(spec, right=False)
+
+
+def is_here(spec: ModelSpec) -> bool:
+    """Whether the model is here, as far as is known: it may not have been checked yet."""
+    return local_path(spec).is_file() and not is_wrong(spec)
+
+
+def _set_mark(spec: ModelSpec, target: Path, right: bool = True) -> None:
     with contextlib.suppress(OSError):  # then it is checked again next time
-        _mark(target).write_text(_mark_text(spec, target))
+        _mark(target).write_text(_mark_text(spec, target, right))
 
 
 def _is_right(spec: ModelSpec, target: Path, stopped: Callable[[], bool]) -> bool:
@@ -230,8 +257,9 @@ def ensure_model(
     mic2md downloaded it. One that is wrong is downloaded again, and only replaced by a right one.
 
     Progress is shown in the terminal, or given to ``on_progress`` as (bytes, bytes in all or None).
-    Raises :class:`DownloadCancelled` soon after ``stopped()`` becomes true, and
-    :class:`ModelDamaged` if what was downloaded is wrong."""
+    Raises :class:`DownloadCancelled` soon after ``stopped()`` becomes true,
+    :class:`ModelDamaged` if what was downloaded is wrong, and :class:`CachedModelWrong` if the one
+    that is here is wrong and the download failed."""
     target = local_path(spec)
     if is_checked(spec):
         return target
@@ -241,11 +269,25 @@ def ensure_model(
         with file_lock(target, "download", stopped=stopped):
             if is_checked(spec):
                 return target
-            if not (target.exists() and _is_right(spec, target, stopped)):
+            console = console or Console(stderr=True)
+            here = target.exists()
+            wrong = here and is_wrong(spec)
+            if here and not wrong:
                 if on_progress is None:
-                    download(spec.url, target, spec.sha256, console or Console(stderr=True))
-                else:
-                    fetch(spec.url, target, spec.sha256, on_progress, stopped)
+                    console.print(f"[dim]Checking {target.name}, only this first time …[/]")
+                wrong = not _is_right(spec, target, stopped)
+            if wrong:
+                _set_mark(spec, target, right=False)
+            if wrong or not here:
+                try:
+                    if on_progress is None:
+                        download(spec.url, target, spec.sha256, console)
+                    else:
+                        fetch(spec.url, target, spec.sha256, on_progress, stopped)
+                except (httpx.HTTPError, OSError) as e:
+                    if wrong:
+                        raise CachedModelWrong from e
+                    raise
             _set_mark(spec, target)
     except TimeoutError:
         raise DownloadCancelled from None

@@ -2,6 +2,8 @@
 
 import json
 import os
+import tempfile
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -417,3 +419,90 @@ def test_two_names_of_an_ordinary_session_are_no_interrupted_rename(session):
         sensitive(p)
     index.finish_renames(session.parent)
     assert not session.exists() and neutral(session).exists()
+
+
+def left_by_kill(path, text, days=0, name=""):
+    """What ``atomic_write`` leaves when the program is killed."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=(name or path.name) + ".", suffix=".tmp")
+    os.write(fd, text.encode())
+    os.close(fd)
+    then = time.time() - days * 86400
+    os.utime(tmp, (then, then))
+    return Path(tmp)
+
+
+def test_leftovers_of_a_killed_program_go_with_the_session(out, session):
+    ours = [
+        left_by_kill(session, "text å"),
+        left_by_kill(raw_path(session), "raw"),
+        left_by_kill(session, "raw", name=session.stem + ".raw.7.md"),
+    ]
+    folder = session.parent
+    others = [
+        left_by_kill(session, "text å", name="2026-09-02T10-00-00.md"),
+        left_by_kill(session, "text å", name=session.stem + "-2.md"),
+        folder / f"{NAME}.short.tmp",
+        folder / f"{NAME}.UPPER123.tmp",
+        folder / f"{NAME}.abcd1234.tmp.md",
+        folder / f"{session.stem}.raw.x.md.abcd1234.tmp",
+    ]
+    for other in others[2:]:
+        other.write_text("text å")
+    link = folder / f"{NAME}.linklink.tmp"
+    link.symlink_to(others[0])
+    (folder / f"{NAME}.dirdirdi.tmp").mkdir()
+    delete(out, session)
+    assert not any(p.exists() for p in ours)
+    assert all(p.exists() for p in [*others, link, folder / f"{NAME}.dirdirdi.tmp"])
+
+
+def test_a_leftover_that_may_be_the_only_copy_stays(out, session):
+    left = left_by_kill(session, "the whole text")
+    session.write_text("\n")  # as on a file system without hard links
+    delete(out, session)
+    assert left.read_text() == "the whole text"
+
+
+def test_a_leftover_stays_if_the_session_does(out, session, monkeypatch):
+    left = left_by_kill(session, "text å")
+
+    def full(*a, **k):
+        raise OSError("full")
+
+    monkeypatch.setattr(trash, "atomic_write", full)
+    with pytest.raises(OSError, match="full"):
+        delete(out, session)
+    assert left.exists() and session.exists()
+
+
+def test_old_leftovers_that_add_nothing_go_at_the_start(out, session):
+    text = session.read_bytes().decode()
+    gone = [
+        left_by_kill(session, text, 2),
+        left_by_kill(session, text[:-3], 2),  # cut off
+        left_by_kill(raw_path(session), "raw", 2),
+        left_by_kill(session, text.replace("---\r", "failed: polish\n---\r"), 2),
+    ]
+    stay = [
+        left_by_kill(session, text),  # may be in use
+        left_by_kill(session, text + "\nand more", 2),
+        left_by_kill(session, text.replace("Plan", "Other plan"), 2),
+        left_by_kill(session, text + "\ntext å", 2),  # twice
+        left_by_kill(session, text, 2, name="2026-09-03T10-00-00.md"),  # no session
+    ]
+    binary = left_by_kill(session, "", 2)
+    binary.write_bytes(b"\xff\xfe raw")
+    os.utime(binary, (0, 0))
+    index.remove_leftovers(session.parent)
+    assert not any(p.exists() for p in gone)
+    assert all(p.exists() for p in [*stay, binary])
+
+
+def test_an_old_leftover_with_the_title_of_a_hidden_session(out, session):
+    hidden = session.with_name("2026-09-01T10-00-00.md")
+    text = "---\nmeeting: Plan\nsensitive: true\n---\nwords"
+    session.unlink()
+    hidden.write_text(text)
+    left = left_by_kill(session, "---\nmeeting: Plan\n---\nwords", 2)
+    index.remove_leftovers(session.parent)
+    assert not left.exists() and hidden.read_text() == text

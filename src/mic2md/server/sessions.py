@@ -18,7 +18,7 @@ from fastapi import APIRouter, Query
 
 from mic2md import actions, index
 from mic2md.content import decode, original_text
-from mic2md.edit import BODY_EDITED, SUMMARY_EDITED, flagged
+from mic2md.edit import is_edited
 from mic2md.server import markdown
 from mic2md.server.errors import ApiError
 from mic2md.server.schemas import (
@@ -325,8 +325,8 @@ class SessionStore:
             llm_model=meta.get("llm_model") or None,
             summary_model=meta.get("summary_model") or None,
             whisper_model=meta.get("whisper_model") or None,
-            summary_edited=bool(summary) and flagged(meta, SUMMARY_EDITED),
-            body_edited=item.polished and flagged(meta, BODY_EDITED),
+            summary_edited=bool(is_edited(meta, "summary", summary or "")),
+            body_edited=bool(is_edited(meta, "polish", body)),
             name_shows_title=item.sensitive and _name_shows_title(path),
             missing=len(_MISSING.findall(original or "")),
             unsaved=[_line(line) for line in self.unsaved_lines(session_id)],

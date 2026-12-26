@@ -177,7 +177,7 @@ ReplaceEditedOpt = Annotated[
     bool,
     typer.Option(
         "--replace-edited",
-        help="Replace a text or summary that you changed on the web page without asking.",
+        help="Replace a text or summary that you have changed without asking.",
     ),
 ]
 GlossaryOpt = Annotated[
@@ -757,14 +757,14 @@ def _may_send(
 
 
 def _may_replace(file: Path, steps: list[pipeline.Step], replace_edited: bool) -> bool | None:
-    """Whether the steps may replace what you changed on the web page. None: no. Otherwise what to
-    give the pipeline as ``replace_edited``: True only if you said yes."""
-    edited = replaces_edited(split_front_matter(_read_session(file))[0], steps)
+    """Whether the steps may replace what you have changed. None: no. Otherwise what to give the
+    pipeline as ``replace_edited``: True only if you said yes."""
+    edited = replaces_edited(_read_session(file), steps)
     if replace_edited or not edited:
         return replace_edited
     if _interactive():
         what = "summary" if edited == ["summary"] else "text"
-        question = f"You have changed the {what} of this session on the web page. Replace it?"
+        question = f"You have changed the {what} of this session. Replace it?"
         if _ask(f"{question} (y/n)", "n").lower() in ("y", "yes", "j", "ja"):
             return True
     _say_edited()
@@ -773,7 +773,7 @@ def _may_replace(file: Path, steps: list[pipeline.Step], replace_edited: bool) -
 
 def _say_edited() -> None:
     _say(
-        "[yellow]⚠ You have changed this session on the web page, so nothing was replaced.[/] "
+        "[yellow]⚠ You have changed this session's text or summary, so nothing was replaced.[/] "
         "[dim]Use --replace-edited to replace it anyway.[/]",
         soft_wrap=True,
     )
@@ -1446,6 +1446,12 @@ def _record(
     except models.ModelDamaged as e:
         console.print(f"[red]No model:[/] {e}")
         raise typer.Exit(1) from e
+    except models.CachedModelWrong as e:
+        why = escape(str(e.__cause__)) or type(e.__cause__).__name__
+        console.print(f"[red]No model:[/] {e}")
+        console.print(f"The file: {escape(str(models.local_path(spec)))}", soft_wrap=True)
+        console.print(f"[dim]The download: {why}[/]")
+        raise typer.Exit(1) from e
     except (httpx.HTTPError, OSError) as e:
         why = escape(str(e)) or type(e).__name__
         console.print(f"[red]The speech recognition model could not be downloaded:[/] {why}")
@@ -1604,8 +1610,8 @@ def polish(
     """Re-run the LLM polish on a session file, from the original transcript if it was kept.
 
     The first polish of a raw transcript saves it as <name>.raw.md. Later runs start from that
-    file and never change it, so edits made by hand to the polished text are replaced. For those
-    made on the web page you are asked first, and they are kept as <name>.raw.1.md (.2 and so on).
+    file and never change it, so edits to the polished text are replaced. You are asked first, also
+    about those made in an editor, and they are kept as <name>.raw.1.md (.2 and so on).
 
     A file from outside the output folder is copied into transcripts/<type>/YYYY-MM/ first,
     with front matter you are asked for (--type sets the default type); the original is left
@@ -2334,8 +2340,10 @@ def list_models() -> None:
     for language, sizes in models.REGISTRY.items():
         for size, spec in sizes.items():
             default = " [dim](default)[/]" if models.DEFAULT_SIZE[language] == size else ""
-            cached = (models.cache_dir() / spec.local_file).exists()
-            table.add_row(language, size + default, spec.repo, "[green]✔[/]" if cached else "")
+            cached = "[green]✔[/]" if models.is_here(spec) else ""
+            if models.is_wrong(spec):
+                cached = "[yellow]wrong checksum, not used[/]"
+            table.add_row(language, size + default, spec.repo, cached)
     console.print(table)
 
 

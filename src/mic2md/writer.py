@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import os
 import re
@@ -10,7 +11,7 @@ import stat
 import tempfile
 import unicodedata
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -86,6 +87,18 @@ def atomic_write(
                 os.fsync(folder)
             finally:
                 os.close(folder)
+
+
+def cut_off_writes(path: Path) -> list[Path]:
+    """Temp files of :func:`atomic_write` for the session file ``path`` and its originals, from a
+    program that was killed, or that is writing now if you don't hold the ``write`` lock."""
+    ours = re.compile(re.escape(path.stem) + r"(?:\.raw(?:\.\d+)?)?\.md\.[a-z0-9_]{8}\.tmp", re.A)
+    found = []
+    with contextlib.suppress(FileNotFoundError), os.scandir(path.parent) as entries:
+        for entry in entries:
+            if ours.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
+                found.append(path.with_name(entry.name))
+    return sorted(found)
 
 
 def move_to_new(tmp: Path, path: Path) -> None:
@@ -174,7 +187,7 @@ _LEDGER_LINE = re.compile(r"<!--[ \t]*mic2md:suggested\b.*\n?")
 # What comes after an actions block that has lost its end: the line below it, or the title.
 _AFTER_ACTIONS = re.compile(r"^(?:---[ \t]*$|# )", re.M)
 _TASK_LINE = re.compile(r"[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\[.?\](?:[ \t]|\Z)")
-_CHECKBOX = re.compile(r"^([ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+)\[.?\][ \t]+", re.M)
+_CHECKBOX = re.compile(r"^([ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+)(?:\[.?\][ \t]+)+", re.M)
 _ACTIONS_HEADINGS = {"en": "Actions", "sv": "Åtgärder"}
 # A line that belongs to the actions block, for a block that has lost one of its markers.
 _ACTIONS_LINE = re.compile(
@@ -618,6 +631,26 @@ def readable_body(text: str) -> str:
     return _TRANSCRIPT_HEADING.sub("", "".join([*parts, body[end:]])).strip()
 
 
+# A hash of what the LLM wrote, in the front matter: another text now is the user's.
+BODY_HASH = "body_hash"
+SUMMARY_HASH = "summary_hash"
+
+
+def text_hash(text: str) -> str:
+    """The same for texts that differ only in line endings, spaces at the end of lines and the
+    number of empty lines, which editors change by themselves. It begins with a letter, or YAML
+    could take it for a number and write it in another way."""
+    lines = (line.rstrip() for line in text.strip().splitlines())
+    plain = re.sub(r"\n{3,}", "\n\n", "\n".join(lines))
+    return "h" + hashlib.sha256(plain.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _render(meta: dict[str, str], content: str, key: str, read: Callable[[str], str]) -> str:
+    """The file, with a hash of what ``read`` finds in it."""
+    meta = {**meta, key: text_hash(read(render_front_matter({}) + "\n" + content))}
+    return render_front_matter(meta) + "\n" + content
+
+
 RAW_SUFFIX = ".raw.md"
 
 
@@ -1019,6 +1052,11 @@ def _rescue_actions(summary: str, actions: str, language: str) -> tuple[str, str
     return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip(), contents
 
 
+def without_tasks(summary: str) -> str:
+    """The summary but for what the user moved into it from the list of actions, which goes back."""
+    return _rescue_actions(summary, "", "en")[0]
+
+
 def _summary_block(summary: str) -> str:
     return f"{SUMMARY_OPEN}\n{safe_markdown(summary).strip()}\n{SUMMARY_CLOSE}\n\n---\n\n"
 
@@ -1062,7 +1100,11 @@ def insert_summary(path: Path, meta: dict[str, str], text: str, summary: str) ->
             at = found[0][0] if found else 0
             body = body[:at] + _actions_block(contents) + _drop_actions(body[at:]).lstrip("\n")
     summary = _CHECKBOX.sub(r"\1", summary)
-    atomic_write(path, render_front_matter(meta) + "\n" + _summary_block(summary) + body)
+    content = _summary_block(summary) + body
+    atomic_write(
+        path,
+        _render(meta, content, SUMMARY_HASH, lambda t: without_tasks(extract_summary(t) or "")),
+    )
 
 
 def update_front_matter(path: Path, meta: dict[str, str]) -> None:
@@ -1081,7 +1123,7 @@ def write_final(
     actions: str | None = None,
 ) -> None:
     """``summary`` and ``actions``, the contents of the actions block, are only carried over."""
-    content = render_front_matter(meta) + "\n"
+    content = ""
     if summary:
         summary, actions = _rescue_actions(summary, actions or "", meta.get("language", "en"))
     if summary:
@@ -1095,4 +1137,7 @@ def write_final(
         content += f"# Transcript {started}\n\n" + raw + "\n"
     if notes:
         content += "\n" + format_notes(notes, meta.get("language", "en"))
-    atomic_write(path, content)
+    if polished:
+        atomic_write(path, _render(meta, content, BODY_HASH, readable_body))
+    else:
+        atomic_write(path, render_front_matter(meta) + "\n" + content)

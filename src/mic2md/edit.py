@@ -19,9 +19,11 @@ from mic2md.writer import (
     _NOT_SENSITIVE,
     _NOTE_ITEM,
     _TRANSCRIPT_HEADING,
+    BODY_HASH,
     INVISIBLE,
     MAX_NOTE_CHARS,
     NOTE_MARK,
+    SUMMARY_HASH,
     _find_block,
     _find_notes,
     _find_raw_section,
@@ -39,6 +41,8 @@ from mic2md.writer import (
     safe_markdown,
     split_front_matter,
     strip_control,
+    text_hash,
+    without_tasks,
 )
 from mic2md.writer import _NOTES_CLOSE as NOTES_CLOSE_MARK
 from mic2md.writer import _NOTES_OPEN as NOTES_OPEN_MARK
@@ -87,18 +91,30 @@ def _splice(text: str, spans: Iterable[Span]) -> str:
     return "".join([*parts, text[at:]])
 
 
-def replaces_edited(meta: dict[str, str], steps: Iterable[str]) -> list[str]:
-    """Those of the LLM ``steps`` that would replace something the user has changed."""
+def is_edited(meta: dict[str, str], step: str, text: str) -> bool | None:
+    """Whether the user has changed ``text``, which the LLM ``step`` would replace: through the API,
+    or in an editor. None if that can't be known, in files from before the hashes."""
     # Without llm_model the edited text is what polish starts from, and it is kept as the original.
-    edited = {
-        "polish": bool(meta.get("llm_model")) and flagged(meta, BODY_EDITED),
-        "summary": flagged(meta, SUMMARY_EDITED),
-    }
-    return [step for step in steps if edited.get(step)]
+    if not text.strip() or (step == "polish" and not meta.get("llm_model")):
+        return False
+    mark, key = {
+        "polish": (BODY_EDITED, BODY_HASH),
+        "summary": (SUMMARY_EDITED, SUMMARY_HASH),
+    }[step]
+    if meta.get(mark, "").strip("\"' ").lower() not in {"", *_NOT_SENSITIVE}:
+        return True
+    if step == "summary":
+        text = without_tasks(text)
+    was = meta.get(key, "").strip("\"' ")
+    return was != text_hash(text) if was else None
 
 
-def flagged(meta: dict[str, str], key: str) -> bool:
-    return meta.get(key, "").strip("\"' ").lower() not in {"", *_NOT_SENSITIVE}
+def replaces_edited(text: str, steps: Iterable[str]) -> list[str]:
+    """Those of the LLM ``steps`` that would replace something the user has changed in the file."""
+    text = normalize(text)
+    meta = split_front_matter(text)[0]
+    read = {"polish": readable_body, "summary": lambda t: extract_summary(t) or ""}
+    return [step for step in steps if step in read and is_edited(meta, step, read[step](text))]
 
 
 def _in_body(text: str, change: Callable[[str, dict[str, str]], str]) -> str:

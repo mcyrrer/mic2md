@@ -97,3 +97,32 @@ def test_what_a_killed_download_left_is_removed(monkeypatch):
         assert part.exists()  # someone is fetching it
     models.remove_stale_parts()
     assert not part.exists()
+
+
+def test_a_wrong_model_offline_says_why(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("MIC2MD_CACHE_DIR", str(tmp_path))
+    spec = replace(models.get_spec("en", "base.en"), sha256=sha256(b"right").hexdigest())
+    file = tmp_path / spec.local_file
+    file.write_bytes(b"old")
+
+    def offline(*a, **k):
+        raise httpx.ConnectError("no network")
+
+    monkeypatch.setattr(httpx, "stream", offline)
+    assert not models.is_wrong(spec)
+    with pytest.raises(models.CachedModelWrong, match="checksum.*downloaded again.*--model-path"):
+        models.ensure_model(spec)
+    assert "Checking" in capsys.readouterr().err
+    assert models.is_wrong(spec) and not models.is_checked(spec) and file.read_bytes() == b"old"
+    # Known by now: not read again.
+    monkeypatch.setattr(models, "_is_right", lambda *a: pytest.fail("reads it all again"))
+    with pytest.raises(models.CachedModelWrong):
+        models.ensure_model(spec, on_progress=lambda *a: None)
+    assert not capsys.readouterr().err
+    file.unlink()
+    with pytest.raises(httpx.ConnectError):  # nothing here: only the network is to blame
+        models.ensure_model(spec, on_progress=lambda *a: None)
+    file.write_bytes(b"right")
+    monkeypatch.undo()
+    monkeypatch.setenv("MIC2MD_CACHE_DIR", str(tmp_path))
+    assert not models.is_wrong(spec) and models.ensure_model(spec) == file

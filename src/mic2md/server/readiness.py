@@ -93,8 +93,16 @@ def _whisper(live: LiveSettings, model_path: Path | None) -> StatusProblem | Non
     language = str(live.value("language"))
     size = live.value(f"whisper_model_{language}")
     spec = models.get_spec(language, str(size) if size else None)
-    if (models.cache_dir() / spec.local_file).is_file():
+    if models.is_here(spec):
         return None
+    if models.is_wrong(spec):
+        return _problem(
+            "whisper_model_wrong",
+            f"The file with the speech recognition model {spec.size} has the wrong checksum and "
+            "isn't used. The next recording downloads it again.",
+            language=language,
+            model=spec.size,
+        )
     return _problem(
         "whisper_model_missing",
         f"The speech recognition model {spec.size} is not downloaded. "

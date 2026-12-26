@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Literal, get_args
 
 from mic2md import actions, index, llm, templates
-from mic2md.edit import BODY_EDITED, SUMMARY_EDITED, replaces_edited
+from mic2md.edit import BODY_EDITED, SUMMARY_EDITED, is_edited, replaces_edited
 from mic2md.llm import Cancelled
 from mic2md.locks import file_lock
 from mic2md.writer import (
@@ -213,7 +213,8 @@ def process_session(
     after it fail with that reason, and nothing (more) is sent.
 
     With ``replace_edited`` a text or summary that the user changed may be replaced; a copy is kept
-    if ``keep_original``. Without it such a step fails, also when the change came during the run.
+    if ``keep_original`` (also in an old file, where a change can't be seen). Without it such a step
+    fails, also when the change came during the run.
 
     Raises before anything is sent or changed: :class:`ConsentRequired`, :class:`NoTranscript`,
     :class:`EditedText`,
@@ -239,7 +240,7 @@ def process_session(
     if not drop_gaps(run.transcript(steps[0] if steps else "summary", text)):
         raise NoTranscript(f"There is no transcript in {path.name}.")
     meta = split_front_matter(text)[0]
-    if not replace_edited and (edited := replaces_edited(meta, steps)):
+    if not replace_edited and (edited := replaces_edited(text, steps)):
         raise EditedText(edited)
     check_consent(meta, cfg, allow_cloud)
 
@@ -341,7 +342,7 @@ class _Run:
             # sensitive at any time, and what is read now is what is sent.
             text = self.path.read_text(encoding="utf-8")
             meta = split_front_matter(text)[0]
-            if not self.replace_edited and replaces_edited(meta, [step]):
+            if not self.replace_edited and replaces_edited(text, [step]):
                 raise _StepFailed(EDITED)
             self._check_allowed(meta)
             done = getattr(self, f"_{step}")(text, meta)
@@ -440,10 +441,12 @@ class _Run:
         )
 
     def _keep_edited(self, step: Step, meta: dict[str, str], text: str) -> None:
-        """A copy of what the user changed, before it is replaced."""
-        if self.keep_original and text.strip() and replaces_edited(meta, [step]):
+        """A copy of what the user changed, or may have changed, before it is replaced."""
+        edited = is_edited(meta, step, text)
+        if self.keep_original and edited is not False:
             copy = keep_replaced(self.path, text)
-            self.emit("message", step, f"What you had changed is now in {copy.name}.")
+            what = "What you had changed" if edited else "The old text, in case you had changed it,"
+            self.emit("message", step, f"{what} is now in {copy.name}.")
 
     def _known_tags(self) -> list[str]:
         try:

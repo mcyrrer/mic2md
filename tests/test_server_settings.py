@@ -231,6 +231,17 @@ def test_everything_is_missing(out):
     assert client.get("/api/status").json()["llm_code"] == "llm_model_missing"
 
 
+def test_a_model_with_the_wrong_checksum(out):
+    spec = models.get_spec("en")
+    file = models.cache_dir() / spec.local_file
+    file.write_bytes(b"wrong")
+    models._set_mark(spec, file, right=False)
+    client = _client(out)
+    assert _problems(client) == {"whisper_model_wrong": {"language": "en", "model": spec.size}}
+    (model, _) = client.get("/api/models").json()["items"]
+    assert not model["downloaded"] and model["error"]["code"] == "model_wrong"
+
+
 def test_model_file_of_your_own(out, tmp_path):
     """--model-path: "custom" is no size, and nothing is downloaded."""
     file = tmp_path / "custom.bin"
