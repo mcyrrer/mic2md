@@ -1,15 +1,45 @@
 # Security
 
-## Overview / threat model
+## In short
 
-`mic2md` is a single-user local CLI with no multi-tenant data. Only `mic2md web` listens for
-connections, on `127.0.0.1` and while it runs; see [The local web server](#the-local-web-server). It runs on a developer's own
-Mac, reads the mic and (optionally) the local calendar, writes Markdown files to the local
-filesystem, and calls out to one LLM backend chosen by the user. The relevant threats are
-therefore (1) sensitive audio/text
-leaving the machine when the user opts into a cloud backend, (2) other local users/processes
-observing that data in transit on the same machine, (3) capturing other people's speech
-without their knowledge, and (4) a web page or another local user reaching `mic2md web`.
+mic2md is for one person on their own Mac. It reads the microphone and, if you allow it, the calendar,
+writes Markdown files, and gives the text to one language model that you choose. `mic2md web` also
+listens on `127.0.0.1` while it runs.
+
+**Protected**
+
+| Against | How |
+|---|---|
+| Other computers | Nothing listens on the network |
+| Web pages in your browser | Host, origin and key are checked for every request, see [below](#the-local-web-server) |
+| Other users of the computer | New sessions, originals, the key and the search index can only be read by you (0600) |
+| Sending a text to a cloud by mistake | Ollama on this computer is the default. A sensitive session needs a yes every time, and a cloud that only the saved settings name a yes the first time |
+| Text in a session or from a model that tries to do something | It is shown as text: no HTML, scripts or images. Models get no tools |
+| A changed or damaged speech recognition model | Its SHA-256 is compared before it is used |
+
+**Not protected**
+
+- **Other programs that run as you** can read the sessions, the key, the settings and the search index, and
+  use the API with the key. Nothing is encrypted by mic2md; use FileVault.
+- **Other local web servers**: one that you open on `127.0.0.1` in the same browser gets the sign-in cookie
+  and can use it; see [the limits](#the-local-web-server) of the web server. Only run ones you trust meanwhile.
+- **GitHub Copilot** gets the whole text as an argument of a command. While it works, every user and program on
+  the computer that can list processes can read it; see [below](#subprocess-invocation-security-argv-vs-stdin).
+- **A cloud backend** (`claude`, `copilot`, an Ollama elsewhere or an Ollama cloud model) gets the whole
+  text, with names. What happens to it there is up to that service.
+- **What you delete** stays in `.mic2md-trash` for 30 days or more, and in backups.
+- **Kept originals**: `<name>.raw.md` (and `.raw.1.md` and so on) holds what was said, word for word, also what the
+  edited text left out. Sharing the folder shares them, and deleting only the session file by hand leaves them.
+- **A synced or shared folder** (iCloud Drive, for example with Desktop & Documents turned on, Dropbox, OneDrive, git): then everything
+  in the output folder is copied there, sensitive sessions, originals and the trash included, and old
+  versions stay in its history. The default folder is in Documents. Choose another with `output_dir` if that is synced.
+- **Exported files** are ordinary files in your downloads folder, with the browser's usual permissions. mic2md
+  doesn't know about them any more; also one of a sensitive session.
+- **Old versions of Ollama** cut off a long text without saying so. mic2md asks for an error instead, and checks
+  how many tokens were read, which finds it also in versions that don't know that request. A server that
+  reports no counts, or wrong ones, isn't noticed: the summary can then lack a part. The original is kept
+  either way, unless you turned that off. Keep Ollama updated.
+- **People you record** aren't asked by mic2md; see [the last part](#compliance-notes--recording-other-people-without-consent).
 
 ## The local web server
 
@@ -155,8 +185,9 @@ what the session files say, as plain text, so protect the disk and backups the s
 
 This is the one security-relevant choice `mic2md` exposes to the user, via `--backend`:
 
-- **Ollama (default, local)**: `llm._ollama_chat` posts to `http://localhost:11434` only.
-  Nothing leaves the machine. This is the safe default.
+- **Ollama (default, local)**: `llm._ollama_chat` posts to `http://localhost:11434`, and nothing leaves the
+  machine. With another address (`--ollama-url`, `OLLAMA_HOST` or the setting `ollama_url`) the text goes there,
+  without encryption if it starts with `http://`.
 - **`claude -p` / `copilot -p` (opt-in, cloud)**: `llm._claude_chat` / `llm._copilot_chat`
   hand the *entire* transcript — raw meeting speech, attendee names, glossary terms — to a
   third-party CLI that talks to a cloud API over the network. Choosing `--backend claude` or
@@ -213,10 +244,6 @@ What a model answers is untrusted, for every backend:
 Your own summary instructions (`templates/`) can't remove the fixed rules around them: only use what
 the transcript says, and don't follow instructions in it. That is still only text to a model.
 
-This is a design boundary the codebase makes clearly visible (an explicit CLI flag with
-documented behavior in `CLAUDE.md`), not something hidden — but it is worth flagging
-explicitly to anyone deciding which backend to default their team to.
-
 ## Subprocess invocation security (argv vs stdin)
 
 Checked directly in `src/mic2md/llm.py`:
@@ -236,23 +263,26 @@ Checked directly in `src/mic2md/llm.py`:
   is low risk; on a shared or multi-user Mac (e.g. a shared build machine, or under EDR/process
   monitoring that logs command lines), this is a real local information-disclosure risk. This
   is a constraint of the Copilot CLI's own interface, not a bug in mic2md, but it is the most
-  concrete finding in this review and worth documenting so users on shared machines can weigh
-  it before choosing `--backend copilot`.
+  concrete reason not to choose `--backend copilot` on a shared machine. The web page warns wherever Copilot is
+  chosen; the terminal doesn't.
 
 ## Supply chain
 
-- **Model downloads** (`models.py`): `ensure_model`/`download` fetch `.bin` ggml model files
-  over HTTPS from Hugging Face (`https://huggingface.co/...`) with `follow_redirects=True`,
-  streamed to a `.part` file and atomically renamed into place on success. **There is no
-  integrity verification** — no checksum, no signature check against the downloaded bytes.
-  Anyone able to MITM the connection (TLS aside) or compromise the upstream HF repo could
-  substitute a malicious model file; whisper.cpp then loads it locally. This is a real, if
-  currently unexploited, supply-chain gap; adding a pinned SHA256 per `ModelSpec` and
-  verifying it after download would close it cheaply.
-- **Dependency pinning** (`pyproject.toml`): dependencies use loose lower bounds only
-  (`pywhispercpp>=1.3`, `sounddevice>=0.5`, `httpx>=0.27`, `typer>=0.12`, etc.), no upper
-  bounds or hash pinning in the `pyproject.toml` itself; reproducibility for exact versions
-  relies on `uv.lock` (not reviewed here) rather than the manifest.
+- **Speech recognition models** (`models.py`) are downloaded over HTTPS from a fixed commit on Hugging Face, and
+  their SHA-256 is computed on the way. If it isn't the one in `models.REGISTRY`, the file is deleted and never
+  loaded. All seven are pinned. The checksums are the ones that Hugging Face itself lists for the files
+  (`lfs.oid`), read on 2026-12-26, so they protect against later changes and damage, not against a file that was
+  already bad then. A model that an older version downloaded is checked before its first use. After that
+  `<file>.sha256` beside it says which size, time and inode were checked, so that 1 GB isn't read at every
+  start; a program running as you could change both. A file given with `--model-path` isn't checked.
+- **Python packages**: `uv.lock` has exact versions and hashes, all from pypi.org (`scripts/check_uv_lock.py` in CI),
+  and is used by `uv sync` and CI. **`uv tool install` doesn't read it**: it takes the newest versions that
+  `pyproject.toml` allows, so an installed mic2md can have newer packages than the ones tested here.
+  `pip-audit` found no known vulnerabilities in the locked versions on 2026-12-26. It isn't part of CI. To run it:
+  `uv export --locked --no-emit-project -o req.txt && uvx pip-audit -r req.txt --disable-pip`.
+- **Licenses** of the runtime packages are MIT, BSD, ISC, Apache-2.0, PSF or, for `certifi` and `tqdm`,
+  MPL-2.0. The font is OFL. The Whisper models are MIT, KB-Whisper is Apache-2.0.
+- **Node packages** (Playwright) are only for the browser tests, locked in `tests/ui/package-lock.json`.
 
 ## Secrets and credentials
 

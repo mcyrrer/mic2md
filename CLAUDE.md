@@ -40,7 +40,7 @@ src/mic2md/
                   speech decided by a detector, or an energy threshold without one)
   vad.py          SileroDetector (pysilero-vad): 30 ms frames → 512-sample chunks, hysteresis
   transcriber.py  pywhispercpp wrapper; clean_text() strips [BLANK_AUDIO] & known hallucinations
-  models.py       REGISTRY of ggml models per language, cache dir, httpx downloader
+  models.py       REGISTRY of ggml models per language, cache dir, httpx downloader, checksums
   llm.py          chat() → Ollama /api/chat, `claude -p` (stream-json) or `copilot -p`
                   (text; all CLIs via _run_cli from an empty temp dir), SYSTEM_PROMPT
                   (polish), SUMMARY_PROMPT (summarize), check(), strip_wrapping(). Every call
@@ -379,7 +379,9 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   depends on
   that format. It still reads the `<summary>Raw transcript</summary>` section that older
   polished files have; newer files contain only the polished body.
-- **Models**: add new ones only through `models.REGISTRY`. KBLab repos all use the remote
+- **Models**: add new ones only through `models.REGISTRY`, with the commit and the SHA-256 that Hugging Face
+  lists (`lfs.oid` in `/api/models/<repo>/tree/<commit>`); never make one up. `ensure_model` is the only
+  way to a model: it checks the sum and leaves `<file>.sha256` as a mark (`is_checked`). KBLab repos all use the remote
   name `ggml-model-q5_0.bin`, so `local_file` must be unique per size.
 - **Languages**: adding one means a `Lang` enum value (cli.py), a `REGISTRY` and
   `DEFAULT_SIZE` entry (models.py), a `LANGUAGE_NAMES` entry (llm.py), and ideally

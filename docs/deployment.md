@@ -8,10 +8,8 @@ conventional dev/test/stage/prod split onto what actually exists here.
 
 ## CI/CD
 
-**None.** There is no `.github/workflows/` directory or any other CI/CD configuration
-in this repository. `make check` (`ruff check`, `ruff format --check`, `pytest`) is run
-manually/locally before committing; there is no automated pipeline that runs it on
-push or PR, and no automated release/publish job.
+GitHub Actions run ruff, pytest and the browser tests on every pull request and on `main`; see
+[testing.md](testing.md#ci). There is no automated release or publish job.
 
 ## Deployable units
 
@@ -48,7 +46,7 @@ Build backend is `hatchling`; the wheel packages `src/mic2md`. Versioning is a s
 `version = "0.1.0"` field in `pyproject.toml` — bumped manually, no changelog
 automation or tag-triggered release process exists.
 
-Style/correctness gate before any build/release (manual, not enforced by CI):
+Style/correctness gate before any build/release:
 
 ```bash
 uv run ruff check . && uv run ruff format --check .

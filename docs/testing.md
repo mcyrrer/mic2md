@@ -2,7 +2,7 @@
 
 ## Test types
 
-All tests are pure-logic unit tests (`tests/`, 9 files, 88 tests total, ~5s runtime).
+The Python tests (`tests/`) take about four minutes, or two in three processes.
 No microphone, downloaded Whisper model, or running Ollama instance is required.
 
 - **`test_audio.py`** — `Segmenter` fed synthetic audio: numpy arrays of Gaussian noise
@@ -40,7 +40,7 @@ No microphone, downloaded Whisper model, or running Ollama instance is required.
   on disk (`tmp_path`), no external services.
 - **`test_index.py`** — `index.md` generation from front matter across synthetic session
   files, `migrate_flat()` for legacy flat layouts.
-- **`test_models.py`** — `models.REGISTRY` shape/consistency checks (no actual downloads).
+- **`test_models.py`** — `models.REGISTRY`, and downloads from a fake server: cancelled, wrong checksum, already here.
 - **`test_meetings.py`** — EventKit meeting lookup logic with fakes; no real Calendar access.
 - **`test_web_static.py`** — the web UI's files: no inline code, nothing from the internet, and
   the tag cases in `tests/ui/normalize_cases.json` give what `llm.normalize_tag` returns.
@@ -93,8 +93,7 @@ make test             # same, via Makefile
 
 Not needed to run the suite: a microphone/audio device, a downloaded whisper.cpp/ggml
 model, a running Ollama server, or the real `claude`/`copilot` CLIs — everything is faked
-or synthesized in-process, which is why `pytest` runs in a few seconds and works in CI-less,
-headless, or offline environments.
+or synthesized in-process, so `pytest` also works headless and offline.
 
 ## Linting / static analysis
 
@@ -129,12 +128,24 @@ No type checker (mypy, pyright, pyrefly, etc.) is configured anywhere in the rep
 codebase uses type hints throughout (per CLAUDE.md conventions, with
 `from __future__ import annotations`), but nothing currently enforces them statically.
 
-## CI/CD test automation
+## CI
 
-**No CI exists.** There is no `.github/workflows/` directory (or any other CI config —
-no `.gitlab-ci.yml`, `.circleci/`, Travis, etc.) in this repository. `make check` (lint +
-test) is the closest thing to a gate, and per CLAUDE.md's Commands section it's intended to
-be run manually/locally before committing; nothing runs it automatically on push or PR.
+`.github/workflows/tests.yml` runs on every pull request and on `main`:
+
+- **check**: ruff and pytest on Python 3.11 and 3.13.
+- **ui**: `ui.test.js` and `real.test.js`, each in a job of its own, in the Chromium that belongs to the Playwright in
+  `tests/ui/package-lock.json`. To change the version, edit `tests/ui/package.json` and run
+  `npm install --package-lock-only` in `tests/ui`. For the same setup on your computer: `npm ci` and
+  `npx playwright install chromium` there. Nothing is uploaded: no traces, videos or screenshots.
+
+`uv-lock.yml` checks that `uv.lock` only points at pypi.org.
+
+pytest shows one warning, about `httpx` in Starlette's `TestClient`. It wants the package `httpx2`, which
+nothing else here needs and isn't in `uv.lock`. The warning is harmless until Starlette drops `httpx`; then add
+`httpx2` to the `dev` group.
+
+In a script, don't start pytest with `&`: the shell then makes it ignore SIGINT, and the tests that press
+Ctrl+C fail or hang.
 
 ## Manual / end-to-end testing notes
 
