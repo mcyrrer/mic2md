@@ -438,6 +438,8 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   the same rules; change both.
 - **Changing a session from the UI**: send the `revision` it was made from. After a 409, only repeat
   the change if the thing itself is as it was (`js/actions.js`); else say so and keep what was typed.
+  A typed note can be shown (event stream) before the call that sent it has its answer: `notes.js` has
+  one id and one busy state per note, and sends them one at a time, in order.
   What is searched for stays in memory (`js/search.js`): never in the address, the title or storage.
 - **Heavy imports** (`pywhispercpp`, `sounddevice`, `fastapi`/`uvicorn` for `web`, `docx` for an export) are
   imported lazily, so `--help`,

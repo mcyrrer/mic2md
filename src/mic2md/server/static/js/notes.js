@@ -11,7 +11,8 @@ let recording = null; // {id, live, elapsed, since}: the recording the draft bel
 let stopping = false;
 let pending = 0; // notes on their way
 let saving = Promise.resolve();
-let kept = []; // {id: session id or null, at, text, message}
+let kept = []; // {id: session id or null, at, text, message, number, busy}
+let numbers = 0;
 
 /** Seconds into the recording now; `since` is null when the clock stands still. */
 function elapsedNow() {
@@ -93,26 +94,34 @@ export function signedOut() {
 }
 
 function keep(note) {
-  kept.push(note);
+  kept.push({ ...note, number: numbers++ });
   draw();
 }
 
-async function add(note) {
-  try {
-    if (recording?.live && recording.id === note.id) await post("/api/recordings/current/notes", { text: note.text, session_id: note.id });
-    else await post(sessionPath(note.id, "/notes"), { text: note.text, at: note.at });
-    drop(note);
-    dispatchEvent(new CustomEvent("mic2md:session", { detail: note.id }));
-  } catch (error) {
-    note.message = problemText(error, { not_found: "note_add_unavailable" });
-    draw();
-  }
+/** Send a kept note, after the others that are on their way so that they stay in order. */
+function add(note) {
+  if (note.busy) return;
+  note.busy = true;
+  draw();
+  saving = saving.then(async () => {
+    try {
+      if (recording?.live && recording.id === note.id) await post("/api/recordings/current/notes", { text: note.text, session_id: note.id });
+      else await post(sessionPath(note.id, "/notes"), { text: note.text, at: note.at });
+      drop(note);
+      dispatchEvent(new CustomEvent("mic2md:session", { detail: note.id }));
+    } catch (error) {
+      note.message = problemText(error, { not_found: "note_add_unavailable" });
+      note.busy = false;
+      draw();
+    }
+  });
 }
 
 function drop(note) {
+  const had = document.getElementById("kept").contains(document.activeElement);
   kept = kept.filter((other) => other !== note);
   draw();
-  (document.querySelector("#kept button") ?? document.querySelector("#view h1"))?.focus();
+  if (had && !document.getElementById("kept").contains(document.activeElement)) (document.querySelector("#kept button") ?? document.querySelector("#view h1"))?.focus();
 }
 
 /** The box above the page. It stays on every page until its notes are taken care of. */
@@ -124,20 +133,21 @@ export function draw() {
   if (focus) document.getElementById(focus)?.focus();
 }
 
-function row(note, i) {
+/** The ids have the note's own number: a click on its button can't land on another note. */
+function row(note) {
+  const i = note.number;
   const said = h("p", { role: "status" }, note.message);
   const text = h("textarea", { id: `kept-text-${i}`, readonly: true, "aria-labelledby": "kept-title",
     rows: Math.min(5, 1 + Math.floor(note.text.length / 60)) });
   text.value = note.text;
   const button = (name, onclick) => h("button", { type: "button", id: `kept-${name}-${i}`, onclick }, t(`kept_${name}`));
-  let busy = false;
+  const adding = note.id && button("add", () => add(note));
+  if (note.busy) {
+    adding.setAttribute("aria-disabled", "true"); // not `disabled`, which loses the focus
+    adding.textContent = t("saving");
+  }
   return h("div", { class: "stack tight" }, text, said, h("div", { class: "row" },
-    note.id && button("add", async () => {
-      if (busy) return;
-      busy = true;
-      await add(note);
-      busy = false;
-    }),
+    adding,
     button("copy", async () => {
       try {
         await navigator.clipboard.writeText(note.text);
@@ -148,7 +158,7 @@ function row(note, i) {
         said.textContent = t("kept_select");
       }
     }),
-    button("discard", () => drop(note))));
+    !note.busy && button("discard", () => drop(note))));
 }
 
 addEventListener("mic2md:moved", ({ detail: { from, to } }) => {

@@ -677,10 +677,47 @@ test("notes stay when a restarted server has signed the browser out", async (pag
   await page.waitForSelector("#stage");
   await page.click("#kept-add-0");
   await see(page, "#notes", "ett");
-  await page.click("#kept-add-0");
+  await page.click("#kept-add-1");
   await see(page, "#notes", "två");
-  assert.equal(await page.isVisible("#kept"), false);
+  await page.waitForSelector("#kept", { state: "hidden" });
 }, { noise: ["401"] });
+
+test("kept notes: a slow answer doesn't swallow a click, and the order stays", async (page) => {
+  await startRecording(page);
+  await cmd("fail", { "POST /api/recordings/current/notes": { status: 500 } });
+  await page.fill("#note", "ett");
+  await page.press("#note", "Enter");
+  await eventually(async () => assert.equal(await page.inputValue("#note"), "ett")); // back in the field
+  await cmd("set", { signed_in: false });
+  await refocus(page);
+  await see(page, "h1", "Du är inte inloggad");
+  await cmd("fail", {});
+  await cmd("set", { signed_in: true });
+  await page.click("#view button");
+  await page.waitForSelector("#stage");
+  await page.fill("#note", "två");
+  await cmd("set", { signed_in: false });
+  await refocus(page);
+  await see(page, "h1", "Du är inte inloggad");
+  await cmd("set", { signed_in: true });
+  await page.click("#view button");
+  await page.waitForSelector("#stage");
+  // The note is shown through the event stream before the answer to the call has come.
+  let slow = 0;
+  await page.route("**/api/recordings/current/notes", async (route) => {
+    const response = await route.fetch();
+    if (!slow++) await wait(700);
+    await route.fulfill({ response });
+  });
+  await page.click("#kept-add-0");
+  await see(page, "#notes", "ett");
+  await see(page, "#kept-add-0", "Sparar");
+  await page.click("#kept-add-0", { force: true }); // again, while it waits
+  await page.click("#kept-add-1");
+  await see(page, "#notes", /ett[^]*två/);
+  await page.waitForSelector("#kept", { state: "hidden" });
+  assert.deepEqual((await sentNotes()).slice(1), ["ett", "två"]);
+}, { noise: ["401", "500"] });
 
 test("a note is sent once, and typing goes on while it is saved", async (page) => {
   await startRecording(page);
