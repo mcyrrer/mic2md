@@ -25,7 +25,14 @@ from pathlib import Path, PurePosixPath
 
 from mic2md import index
 from mic2md.locks import file_lock
-from mic2md.writer import RAW_NAME, TRANSCRIPTS_DIR, atomic_write, cut_off_writes, originals
+from mic2md.writer import (
+    RAW_NAME,
+    TRANSCRIPTS_DIR,
+    atomic_write,
+    cut_off_writes,
+    has_text,
+    originals,
+)
 
 TRASH_DIR = ".mic2md-trash"
 KEEP = timedelta(days=30)
@@ -189,7 +196,7 @@ def _delete(output_dir: Path, path: Path, data: bytes) -> str:
         # An editor doesn't know our locks.
         if any(p.read_bytes() != c for p, c in zip(found, contents, strict=True)):
             raise Changed("The session was changed just now.")
-        if data.strip():  # an empty one may have its text in such a file only
+        if has_text(data):  # an empty one may have its text in such a file only
             for left in cut_off_writes(path):
                 left.unlink(missing_ok=True)
         path.unlink()

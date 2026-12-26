@@ -655,3 +655,29 @@ def test_an_edit_in_an_editor_is_known(client, out, path, model, monkeypatch):
     ended(client, process(client, path, "polish", replace_edited=True))
     assert "HANDWRITTEN" in path.with_name(path.stem + ".raw.1.md").read_text()
     assert not get(client, path.stem)["body_edited"]
+
+
+def test_text_typed_among_the_notes(client, path):
+    text = path.read_text().replace("- **00:00:05** typed", "Typed para\n\n- **00:00:05** typed")
+    path.write_text(text)
+    url = f"/api/sessions/{path.stem}"
+    assert client.post(f"{url}/notes", json={"text": "late", "at": 3}).status_code == 201
+    assert patch(client, path, body="Mine", summary="Sum", title="Plan").status_code == 200
+    notes = [(n["at"], n["text"]) for n in get(client, path.stem)["notes"]]
+    assert notes == [(None, "Typed para"), (3, "late"), (5, "typed")]
+    assert (
+        "\n## Notes\n\nTyped para\n\n- **00:00:03** late\n- **00:00:05** typed\n"
+        in path.read_text()
+    )
+    exported = client.get(f"{url}/export", params={"format": "md", "notes": 1}).text
+    assert "Typed para" in exported
+
+
+@pytest.mark.parametrize("body", ["", "\n\n", "\n# Transcript 2026-09-01 10:00\n\n"])
+def test_a_title_stays_in_a_leftover_that_may_be_the_only_copy(client, out, path, body):
+    raw_path(path).unlink()
+    path.write_text("---\nmeeting: Secret\n---\n" + body)
+    left = path.with_name(path.name + ".abcd_123.tmp")
+    left.write_text("the whole text")
+    assert patch(client, path, sensitive=True).status_code == 200
+    assert left.exists()

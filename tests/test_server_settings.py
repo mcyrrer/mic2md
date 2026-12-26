@@ -235,7 +235,7 @@ def test_a_model_with_the_wrong_checksum(out):
     spec = models.get_spec("en")
     file = models.cache_dir() / spec.local_file
     file.write_bytes(b"wrong")
-    models._set_mark(spec, file, right=False)
+    models._set_mark(spec, file, file.stat(), right=False)
     client = _client(out)
     assert _problems(client) == {"whisper_model_wrong": {"language": "en", "model": spec.size}}
     (model, _) = client.get("/api/models").json()["items"]

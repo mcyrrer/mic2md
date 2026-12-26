@@ -156,7 +156,7 @@ Your recordings stay in `~/Documents/mic2md`. Delete that folder too if you don'
 - **Your own notes.** Press `n` while recording to type a note (something you don't want to
   say out loud). Enter saves it with the time you pressed `n`, Esc cancels. Notes are saved to
   disk right away and end up verbatim under `## Notes` at the end of the document; polishing
-  never rewrites them, and `summarize` uses them as context (e.g. an owner or a deadline).
+  never rewrites them, nor what you type among them in an editor afterwards, and `summarize` uses them as context (e.g. an owner or a deadline).
 - **Timestamps.** Every line in the raw transcript starts with the time into the recording,
   e.g. `[00:12:31]`. Polishing keeps one per section (`## Budget (00:12:31)`) and `summarize`
   notes when decisions and action items were discussed, so you can find them in a long meeting.

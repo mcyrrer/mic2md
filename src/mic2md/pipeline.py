@@ -12,14 +12,16 @@ from collections.abc import Callable, Iterable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, get_args
+from typing import Literal, TypeVar, get_args
 
 from mic2md import actions, index, llm, templates
-from mic2md.edit import BODY_EDITED, SUMMARY_EDITED, is_edited, replaces_edited
+from mic2md.edit import BODY_EDITED, SUMMARY_EDITED, is_edited, normalize, replaces_edited
 from mic2md.llm import Cancelled
 from mic2md.locks import file_lock
 from mic2md.writer import (
+    FileChanged,
     PolishSource,
+    carried_notes,
     drop_gaps,
     extract_actions,
     extract_notes,
@@ -60,6 +62,7 @@ __all__ = [
     "process_session",
 ]
 
+T = TypeVar("T")
 Step = Literal["polish", "tags", "actions", "summary"]
 STEPS: tuple[Step, ...] = get_args(Step)
 EventKind = Literal["started", "token", "done", "failed", "cancelled", "message"]
@@ -173,7 +176,8 @@ def mark_failed(path: Path, steps: Iterable[Step], failed: bool = True) -> None:
     """Add steps to ``failed:`` in the front matter, or take them away with ``failed=False``. Best
     effort: only a mark in a list."""
     with contextlib.suppress(OSError, UnicodeDecodeError), file_lock(path, timeout=5.0):
-        text = path.read_text(encoding="utf-8")
+        data = path.read_bytes()
+        text = normalize(data.decode("utf-8"))
         meta, body = split_front_matter(text)
         before = meta.get("failed")
         if failed:
@@ -182,7 +186,7 @@ def mark_failed(path: Path, steps: Iterable[Step], failed: bool = True) -> None:
             _set_failed(meta, remove=step)
         # Never add front matter to a file that has none, or none that can be read.
         if body != text and meta.get("failed") != before:
-            update_front_matter(path, meta)
+            update_front_matter(path, meta, data)
 
 
 def process_session(
@@ -296,6 +300,8 @@ class _Run:
         self.before_send: Callable[[], None] | None = None
         self.refused = False  # by before_send
         self.replace_edited = False
+        self.read = b""  # the file as _read_again found it
+        self.copied = ""  # the last text that _keep_edited saved
 
     def emit(self, kind: EventKind, step: Step, text: str = "", chars: int = 0) -> None:
         if self.on_event is not None:
@@ -404,7 +410,10 @@ class _Run:
         )
         polished = keep_gaps(source.text, polished)
         with file_lock(self.path, timeout=30.0):
-            self._write_polished(text, source, polished)
+            try:
+                self._write_polished(text, source, polished)
+            except FileChanged:
+                raise _StepFailed(_CHANGED) from None
         self.result.polished, self.polished_from = polished, source.text
         return ""
 
@@ -436,15 +445,17 @@ class _Run:
             source.text,
             polished,
             summary=extract_summary(now),
-            notes=extract_notes(now),
+            notes=carried_notes(now),
             actions=extract_actions(now),
+            before=self.read,
         )
 
     def _keep_edited(self, step: Step, meta: dict[str, str], text: str) -> None:
         """A copy of what the user changed, or may have changed, before it is replaced."""
         edited = is_edited(meta, step, text)
-        if self.keep_original and edited is not False:
+        if self.keep_original and edited is not False and text != self.copied:
             copy = keep_replaced(self.path, text)
+            self.copied = text
             what = "What you had changed" if edited else "The old text, in case you had changed it,"
             self.emit("message", step, f"{what} is now in {copy.name}.")
 
@@ -460,13 +471,17 @@ class _Run:
             known_tags=self.known_tags,
             **self._options("tags", meta),
         )
-        with file_lock(self.path, timeout=30.0):
-            meta = split_front_matter(self._read_again())[0]
+
+        def write(now: str) -> list[str]:
+            meta = split_front_matter(now)[0]
             tags = merge_tags(user_tags(meta), found)
             meta["tags"] = format_tags(tags)
             meta["tags_model"] = self.cfg.label
             _set_failed(meta, remove="tags")
-            update_front_matter(self.path, meta)
+            update_front_matter(self.path, meta, self.read)
+            return tags
+
+        tags = self._write(write)
         self.result.tags = tags
         return ", ".join(tags)
 
@@ -480,14 +495,17 @@ class _Run:
             notes=extract_notes(text),
             **self._options("actions", meta),
         )
-        with file_lock(self.path, timeout=30.0):
-            now = self._read_again()
+
+        def write(now: str) -> str:
             meta = split_front_matter(now)[0]
             language = self.language or meta.get("language", "en")
             block = actions.merge(extract_actions(now), found, language)
             meta["actions_model"] = self.cfg.label
             _set_failed(meta, remove="actions")
-            insert_actions(self.path, meta, now, block)
+            insert_actions(self.path, meta, now, block, self.read)
+            return block
+
+        block = self._write(write)
         self.result.actions = actions.readable(block)
         return ", ".join(str(len(items)) for items in actions.read(self._read_again()))
 
@@ -511,8 +529,8 @@ class _Run:
             **own,
             **self._options("summary", meta),
         )
-        with file_lock(self.path, timeout=30.0):
-            now = self._read_again()
+
+        def write(now: str) -> None:
             if extract_summary(now) != extract_summary(text):
                 raise _StepFailed(_CHANGED)
             meta = split_front_matter(now)[0]
@@ -520,14 +538,26 @@ class _Run:
             meta.pop(SUMMARY_EDITED, None)
             meta["summary_model"] = self.cfg.label
             _set_failed(meta, remove="summary")
-            insert_summary(self.path, meta, now, summary)
+            insert_summary(self.path, meta, now, summary, self.read)
+
+        self._write(write)
         self.result.summary = summary
         return ""
+
+    def _write(self, change: Callable[[str], T]) -> T:
+        """Add to the file with ``change``, which gets it as it is now; once more if someone saved
+        it at that very moment."""
+        with file_lock(self.path, timeout=30.0):
+            for _ in range(3):
+                with contextlib.suppress(FileChanged):
+                    return change(self._read_again())
+        raise _StepFailed(_CHANGED)
 
     def _read_again(self) -> str:
         """The file as it is now; tags and a summary are added to that, not to what was read
         before the model started."""
         try:
-            return self.path.read_text(encoding="utf-8")
+            self.read = self.path.read_bytes()
+            return normalize(self.read.decode("utf-8"))
         except FileNotFoundError:
             raise _StepFailed("The file was moved or deleted in the meantime.") from None

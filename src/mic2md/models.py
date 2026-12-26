@@ -182,9 +182,8 @@ def _mark(target: Path) -> Path:
     return target.with_name(target.name + ".sha256")
 
 
-def _mark_text(spec: ModelSpec, target: Path, right: bool = True) -> str:
+def _mark_text(spec: ModelSpec, info: os.stat_result, right: bool) -> str:
     """Says which file was checked: an exchanged one has another size, time or inode."""
-    info = target.stat()
     result = "" if right else "wrong "
     return f"{result}{spec.sha256} {info.st_size} {info.st_mtime_ns} {info.st_ino}\n"
 
@@ -192,7 +191,7 @@ def _mark_text(spec: ModelSpec, target: Path, right: bool = True) -> str:
 def _has_mark(spec: ModelSpec, right: bool) -> bool:
     target = local_path(spec)
     try:
-        return _mark(target).read_text() == _mark_text(spec, target, right)
+        return _mark(target).read_text() == _mark_text(spec, target.stat(), right)
     except (OSError, ValueError):
         return False
 
@@ -212,9 +211,11 @@ def is_here(spec: ModelSpec) -> bool:
     return local_path(spec).is_file() and not is_wrong(spec)
 
 
-def _set_mark(spec: ModelSpec, target: Path, right: bool = True) -> None:
+def _set_mark(spec: ModelSpec, target: Path, info: os.stat_result, right: bool = True) -> None:
+    """``info`` is from before the file was read: if it was exchanged since, the mark says nothing
+    about the new one."""
     with contextlib.suppress(OSError):  # then it is checked again next time
-        _mark(target).write_text(_mark_text(spec, target, right))
+        _mark(target).write_text(_mark_text(spec, info, right))
 
 
 def _is_right(spec: ModelSpec, target: Path, stopped: Callable[[], bool]) -> bool:
@@ -271,24 +272,25 @@ def ensure_model(
                 return target
             console = console or Console(stderr=True)
             here = target.exists()
+            info = target.stat() if here else None
             wrong = here and is_wrong(spec)
             if here and not wrong:
                 if on_progress is None:
                     console.print(f"[dim]Checking {target.name}, only this first time …[/]")
                 wrong = not _is_right(spec, target, stopped)
             if wrong:
-                _set_mark(spec, target, right=False)
+                _set_mark(spec, target, info, right=False)
             if wrong or not here:
                 try:
                     if on_progress is None:
-                        download(spec.url, target, spec.sha256, console)
+                        info = download(spec.url, target, spec.sha256, console)
                     else:
-                        fetch(spec.url, target, spec.sha256, on_progress, stopped)
+                        info = fetch(spec.url, target, spec.sha256, on_progress, stopped)
                 except (httpx.HTTPError, OSError) as e:
                     if wrong:
                         raise CachedModelWrong from e
                     raise
-            _set_mark(spec, target)
+            _set_mark(spec, target, info)
     except TimeoutError:
         raise DownloadCancelled from None
     return target
@@ -300,8 +302,9 @@ def fetch(
     sha256: str,
     on_progress: Callable[[int, int | None], None],
     stopped: Callable[[], bool] = lambda: False,
-) -> None:
+) -> os.stat_result:
     """Download to ``target``, which exists only when all of it is there and has the checksum.
+    Returns what the file system says about it.
 
     Raises :class:`ModelDamaged` if it hasn't."""
     partial = _partial(target)
@@ -324,13 +327,15 @@ def fetch(
             raise DownloadCancelled
         if digest.hexdigest() != sha256:
             raise ModelDamaged
+        info = partial.stat()  # a rename changes none of what the mark has
         partial.replace(target)
+        return info
     except BaseException:
         partial.unlink(missing_ok=True)
         raise
 
 
-def download(url: str, target: Path, sha256: str, console: Console) -> None:
+def download(url: str, target: Path, sha256: str, console: Console) -> os.stat_result:
     """:func:`fetch` with a progress bar in the terminal."""
     console.print(f"[bold]Downloading Whisper model[/] {target.name}\n[dim]{url}[/]")
     with Progress(
@@ -342,7 +347,7 @@ def download(url: str, target: Path, sha256: str, console: Console) -> None:
         console=console,
     ) as progress:
         task = progress.add_task(target.name, total=None)
-        fetch(
+        return fetch(
             url,
             target,
             sha256,

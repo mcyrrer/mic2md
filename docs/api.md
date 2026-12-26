@@ -131,7 +131,7 @@ The id is the file name without `.md`. Everything in the list item, plus:
 | `body_markdown`, `body_html` | The polished text, or the raw one if it was never polished |
 | `summary`, `summary_html` | `null` without a summary |
 | `original` | What was said, as `[{at, text, uncertain}]`: the session's own lines if it was never polished, else the kept `.raw.md`. `null` if the original is gone |
-| `notes` | Your typed notes, `[{at, text}]` |
+| `notes` | Your typed notes, `[{at, text}]`. Text typed among them in an editor is one per line, with `at: null` |
 | `user_tags` | The tags you chose yourself |
 | `revision` | Changes whenever the session file does. It doesn't cover the `.raw.md` file behind `original` |
 | `llm_model`, `summary_model`, `whisper_model` | `null` when unknown |

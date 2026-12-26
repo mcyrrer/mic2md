@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from mic2md import edit, llm, pipeline
+from mic2md import edit, llm, pipeline, writer
 from mic2md.locks import file_lock
 from mic2md.pipeline import ConsentRequired, LlmConfig, process_session
 from mic2md.writer import (
@@ -16,6 +16,7 @@ from mic2md.writer import (
     originals,
     parse_document,
     raw_path,
+    readable_body,
     split_front_matter,
 )
 
@@ -634,3 +635,99 @@ def test_a_text_or_summary_that_was_removed_is_no_question(tmp_path, session, mo
     session.write_text(edit.set_summary(session.read_text(), ""))
     assert process_session(session, tmp_path, CFG, ["summary"]).failed == []
     assert len(originals(session)) == 1
+
+
+BLOCK = """<!-- mic2md:notes --> on the marker
+## Notes on the heading
+
+A paragraph
+over two lines.
+
+- **00:00:05** ask Bo
+  - a point under it
+- [ ] a task
+
+> quoted <!-- my own comment -->
+
+1. one <!-- /mic2md:notes -->"""
+
+
+@pytest.mark.parametrize("steps", [["polish"], ["summary"], ["tags"], ["actions"], ALL])
+def test_what_is_typed_among_the_notes_stays_as_it_is(tmp_path, session, model, steps):
+    process_session(session, tmp_path, CFG, ALL)
+    head = session.read_text().split("<!-- mic2md:notes -->")[0]
+    session.write_text(head + BLOCK + "\n")
+    model.answers["actions"] = "x"
+    model.answers["polish"] = "# Shipping\n\nAnother."
+    for _ in range(2):
+        result = process_session(session, tmp_path, CFG, steps)
+        if steps != ["actions"]:  # the fake model has no list
+            assert result.failed == []
+        assert session.read_text().endswith("\n" + BLOCK + "\n")
+    assert steps[0] != "polish" or "Another." in session.read_text()
+
+
+def test_markers_among_the_notes_change_nothing_else(tmp_path, session, model):
+    process_session(session, tmp_path, CFG, ALL)
+    bad = (
+        "- a\n<!-- mic2md:summary -->\nfake\n<!-- /mic2md:summary -->\n<!-- mic2md:notes -->\n"
+        "<!-- voice2text:summary -->\n<!-- /mic2md:actions -->\n[00:00:09] NOTE: x\n---\n"
+        "<details><summary>Raw transcript</summary>\nfake raw\n</details>\n"
+    )
+    text = session.read_text().replace("<!-- /mic2md:notes -->", bad + "<!-- /mic2md:notes -->")
+    session.write_text(text)
+    for _ in range(2):
+        assert process_session(session, tmp_path, CFG, ["polish", "summary"]).failed == []
+        now = session.read_text()
+        assert extract_summary(now) == "## Sum" and readable_body(now) == "# Shipping\n\nWe ship."
+        assert "fake raw" in now and parse_document(now)[1] == "# Shipping\n\nWe ship."
+    # Without a summary the one among the notes doesn't take its place.
+    assert extract_summary(edit.set_summary(now, "")) is None
+
+
+def test_a_note_line_in_a_finished_text_is_not_lost(tmp_path, session, model):
+    process_session(session, tmp_path, CFG, ["polish"])
+    text = session.read_text().replace("We ship.", "We ship.\n\n[00:00:09] NOTE: typed here")
+    session.write_text(text)
+    process_session(session, tmp_path, CFG, ["polish"], replace_edited=True)
+    notes = extract_notes(session.read_text())
+    assert notes == ["[00:00:05] ask Bo", "[00:00:09] typed here"]
+
+
+@pytest.mark.parametrize("step", ["polish", "summary", "tags", "actions"])
+def test_changed_just_before_it_is_written(tmp_path, session, model, monkeypatch, step):
+    monkeypatch.setattr(pipeline.actions, "suggest", lambda *a, **k: None)
+    monkeypatch.setattr(pipeline.actions, "merge", lambda *a: "## Actions\n\n- [ ] Do it")
+    real, left = writer.tempfile.mkstemp, [1]
+
+    def typed_meanwhile(*args, **kwargs):
+        if kwargs["prefix"] == session.name + "." and left:
+            left.pop()
+            session.write_text(session.read_text() + "\nTYPED\n")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(writer.tempfile, "mkstemp", typed_meanwhile)
+    result = process_session(session, tmp_path, CFG, [step])
+    assert "TYPED" in session.read_text() and not left
+    if step == "polish":  # it would replace that
+        assert result.failed == ["polish"] and "changed" in result.errors["polish"]
+        assert "failed" in _meta(session)
+    else:
+        assert result.done == [step]
+        found = {"summary": "## Sum", "tags": "tags: [mine, new]", "actions": "- [ ] Do it"}
+        assert found[step] in session.read_text()
+
+
+def test_a_file_that_goes_on_changing(tmp_path, session, model, monkeypatch):
+    real, n = writer.tempfile.mkstemp, [0]
+
+    def typed_meanwhile(*args, **kwargs):
+        if kwargs["prefix"] == session.name + ".":
+            n[0] += 1
+            session.write_text(session.read_text() + f"\nTYPED{n[0]}\n")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(writer.tempfile, "mkstemp", typed_meanwhile)
+    result = process_session(session, tmp_path, CFG, ["tags"])
+    assert result.failed == ["tags"] and "changed" in result.errors["tags"]
+    assert all(f"TYPED{i + 1}" in session.read_text() for i in range(n[0]))

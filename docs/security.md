@@ -170,7 +170,7 @@ what the session files say, as plain text, so protect the disk and backups the s
 - If the program is killed while it writes, a temp file with the text (`<name>.md.<8 characters>.tmp`) can stay
   beside the session. It goes when the session is deleted or gets a name without its title, and otherwise when
   `mic2md web` starts, if it is a day old and all of its text is in the session too. One that holds anything else
-  stays, and so does one whose session is gone: remove those by hand.
+  stays, and so does one whose session is gone or has no text: remove those by hand.
 
 ## Data sensitivity
 

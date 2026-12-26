@@ -23,6 +23,7 @@ from mic2md.writer import (
     SessionType,
     atomic_write,
     cut_off_writes,
+    has_text,
     is_raw_path,
     is_sensitive,
     move_to_new,
@@ -316,7 +317,7 @@ def hide_title(output_dir: Path, path: Path) -> Path:
             copied.append(copy)
         # Before the rename: if it is interrupted, the title is still in the session's name, and
         # marking it again finishes this.
-        if path.read_bytes().strip():  # else its text may only be in such a file
+        if has_text(path.read_bytes()):  # else its text may only be in such a file
             for left in cut_off_writes(path):
                 left.unlink(missing_ok=True)
         move_to_new(path, new)

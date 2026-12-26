@@ -126,3 +126,29 @@ def test_a_wrong_model_offline_says_why(tmp_path, monkeypatch, capsys):
     monkeypatch.undo()
     monkeypatch.setenv("MIC2MD_CACHE_DIR", str(tmp_path))
     assert not models.is_wrong(spec) and models.ensure_model(spec) == file
+
+
+@pytest.mark.parametrize("here", [True, False])
+def test_a_model_exchanged_during_the_check_is_checked_again(tmp_path, monkeypatch, here):
+    monkeypatch.setenv("MIC2MD_CACHE_DIR", str(tmp_path))
+    spec = replace(models.get_spec("en", "base.en"), sha256=sha256(b"right").hexdigest())
+    file, other = tmp_path / spec.local_file, tmp_path / "other"
+    client = httpx.Client(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, content=b"right"))
+    )
+    monkeypatch.setattr(httpx, "stream", client.stream)
+    if here:
+        file.write_bytes(b"right")
+    real = models._set_mark
+
+    def exchanged(*args, **kwargs):
+        other.write_bytes(b"other")
+        other.replace(file)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(models, "_set_mark", exchanged)
+    models.ensure_model(spec, on_progress=lambda *a: None)
+    assert not models.is_checked(spec)
+    monkeypatch.setattr(models, "_set_mark", real)
+    models.ensure_model(spec, on_progress=lambda *a: None)
+    assert models.is_checked(spec) and file.read_bytes() == b"right"

@@ -506,3 +506,20 @@ def test_an_old_leftover_with_the_title_of_a_hidden_session(out, session):
     left = left_by_kill(session, "---\nmeeting: Plan\n---\nwords", 2)
     index.remove_leftovers(session.parent)
     assert not left.exists() and hidden.read_text() == text
+
+
+@pytest.mark.parametrize("body", ["", "\n\n", "\n# Transcript 2026-09-01 10:00\n\n"])
+def test_a_session_without_text_is_empty(out, session, body):
+    left = left_by_kill(session, "the whole text")
+    session.write_text("---\ndate: 2026-09-01T10:00:00\n---\n" + body)
+    delete(out, session)
+    assert left.exists()
+
+
+def test_half_a_known_line_after_an_unknown_one(out, session):
+    head = "---\nmeeting: Plan\n---\n"
+    session.write_text(head + "[00:00:01] one\n\n[00:00:02] two\n")
+    stays = left_by_kill(session, head + "[00:00:01] one\n\nUNIQUE\n\n[00:00:0", 2)
+    goes = left_by_kill(session, head + "[00:00:01] one\n\n[00:00:0", 2)
+    index.remove_leftovers(session.parent)
+    assert stays.exists() and not goes.exists()

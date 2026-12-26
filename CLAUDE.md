@@ -176,7 +176,8 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
 - **LLM errors** are one line of at most ~300 characters (`llm.short_reason`), and never hold a URL's
   password (`_shown`, `_http_reason`), a CLI's stdout (`_known_problem`) or text of the session.
 - **Locks** (`locks.file_lock`): `run` = one LLM run per file, `write` = read, change, write back.
-  Take `write` around any change to a session file. Lock files are in `<config_dir>/locks`, never
+  Editors don't know them, so writes in `pipeline` also give `atomic_write(before=)` what was read:
+  `FileChanged` if it isn't that any more, just before the replacing (`_Run._write` tries again). Take `write` around any change to a session file. Lock files are in `<config_dir>/locks`, never
   beside the notes.
 - **Edits** go through `edit.py`, which reads its own result again and raises `EditError` if anything
   else changed. A changed polished text or summary gets `body_edited`/`summary_edited`, which the step
@@ -190,7 +191,7 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   through the API also renames it (`index.hide_title`; `finish_renames` cleans up an interrupted one, and
   only ever removes a file whose bytes are in one that stays).
 - **Leftover temp files** of a killed `atomic_write` (`writer.cut_off_writes`, a strict pattern) go under the
-  `write` lock with a deletion and before `hide_title` renames, unless the session file is empty; at the server's
+  `write` lock with a deletion and before `hide_title` renames, unless the session file has no text (`writer.has_text`); at the server's
   start (`index.remove_leftovers`) only if a day old and all their lines are in the session or its originals.
 - **Trash**: `<output_dir>/.mic2md-trash/<trash_id>/`. Copy, sync, then remove, the session file first;
   `clean` only removes what `entry.json` lists. Nothing else may read that folder.
@@ -248,7 +249,8 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   `[HH:MM:SS] NOTE: text` to disk immediately but keeps notes out of `lines`/`raw_text`, so
   polish and tags never see them. `write_final(notes=)` puts them between
   `<!-- mic2md:notes -->` markers as `## Notes` at the end. `parse_document` strips both forms;
-  `extract_notes` reads either; `polish` carries them over; `summarize` sends them as `<notes>`
+  `extract_notes` reads either, and in the block also other lines, typed in an editor. `polish` keeps the block's
+  contents as they are (`carried_notes`), but for marks of ours in it; `summarize` sends them as `<notes>`
   (`llm.notes_block`). A note still open at Ctrl+C is saved when the
   state becomes `finishing`.
 - **Tags**: `tags: [a, b-c]` (one-line YAML flow list, so the front matter stays flat and

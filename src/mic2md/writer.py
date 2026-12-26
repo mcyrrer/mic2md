@@ -43,6 +43,10 @@ def session_type(meta: dict[str, str]) -> SessionType:
         return DEFAULT_TYPE
 
 
+class FileChanged(OSError):
+    """Someone changed (or moved) the file just before it would have been written; it wasn't."""
+
+
 def atomic_write(
     path: Path,
     content: str | bytes,
@@ -50,13 +54,15 @@ def atomic_write(
     sync: bool = False,
     mode: int | None = None,
     new: bool = False,
+    before: bytes | None = None,
 ) -> None:
     """Replace ``path`` in one step, through a temp file beside it that a failure removes.
 
     A new file is only readable by the user (0600) unless ``mode`` says otherwise; an existing one
     keeps its mode. ``sync`` waits until the content is on the disk, for text that something else
     is about to replace. With ``new`` a file that already has the name is left alone:
-    FileExistsError.
+    FileExistsError. With ``before``, what the file held when it was read, it is only replaced if it
+    still does, for editors don't know our locks: FileChanged.
     """
     data = content.encode("utf-8") if isinstance(content, str) else content
     with contextlib.suppress(FileNotFoundError):
@@ -72,6 +78,13 @@ def atomic_write(
         if mode is not None:
             with contextlib.suppress(OSError):  # then it stays 0600
                 tmp.chmod(mode)
+        if before is not None:
+            try:
+                same = path.read_bytes() == before
+            except FileNotFoundError:
+                same = False
+            if not same:
+                raise FileChanged("The file was changed.")
         if new:
             move_to_new(tmp, path)
         else:
@@ -208,6 +221,8 @@ NOTE_MARK = "NOTE:"
 _RAW_NOTE = re.compile(r"^\[(\d\d:\d\d:\d\d)\] NOTE: (.*)$\n?", re.M)
 # One note in a finished notes block: "- **HH:MM:SS** text" (time optional).
 _NOTE_ITEM = re.compile(r"^- (?:\*\*(\d\d:\d\d:\d\d)\*\* )?(.*)$", re.M)
+_NOTES_HEADING = re.compile(rf"## (?:{'|'.join(NOTES_HEADINGS.values())})")
+_OUR_MARK = re.compile(r"<!--(?=[ \t]*/?(?:mic2md|voice2text):)")
 
 
 # Where sound was lost: "[00:01:05] (not transcribed, 4 s)".
@@ -237,13 +252,16 @@ def keep_gaps(source: str, polished: str) -> str:
     return "\n\n".join([polished.rstrip(), *lost]) if lost else polished
 
 
+def _close_raw_sections(text: str) -> str:
+    return re.sub(r"<details>(?=\s*<summary>Raw transcript</summary>)", "<details >", text)
+
+
 def safe_markdown(text: str) -> str:
     """A model's text, unable to pass for a part of the file that mic2md writes itself.
 
     Its answer could otherwise hold (or end) the block with typed notes, the summary or the original
     of older files, and the real one would be lost at the next run."""
-    text = strip_control(text).replace("<!--", "<! --")
-    text = re.sub(r"<details>(?=\s*<summary>Raw transcript</summary>)", "<details >", text)
+    text = _close_raw_sections(strip_control(text).replace("<!--", "<! --"))
     return re.sub(rf"^(\[\d\d:\d\d:\d\d\]) {NOTE_MARK}", r"\1 Note:", text, flags=re.M)
 
 
@@ -431,12 +449,17 @@ def read_front_matter(path: Path) -> dict[str, str]:
         return split_front_matter("".join(_read_head(fh)[0]))[0]
 
 
-def format_notes(notes: list[str], language: str) -> str:
-    """The notes block for the end of a document; ``notes`` are ``[HH:MM:SS] text`` lines."""
+def _note_items(notes: list[str]) -> list[str]:
     items = []
     for note in notes:
         m = re.match(r"\[(\d\d:\d\d:\d\d)\] (.*)", note, re.S)
         items.append(f"- **{m[1]}** {m[2]}" if m else f"- {note}")
+    return items
+
+
+def format_notes(notes: list[str], language: str) -> str:
+    """The notes block for the end of a document; ``notes`` are ``[HH:MM:SS] text`` lines."""
+    items = _note_items(notes)
     heading = NOTES_HEADINGS.get(language, NOTES_HEADINGS["en"])
     return f"{NOTES_OPEN}\n## {heading}\n\n" + "\n".join(items) + f"\n{NOTES_CLOSE}\n"
 
@@ -550,7 +573,13 @@ def _actions_block(contents: str) -> str:
     return f"{ACTIONS_OPEN}\n{contents}\n{ACTIONS_CLOSE}\n\n---\n\n"
 
 
-def insert_actions(path: Path, meta: dict[str, str], text: str, contents: str) -> None:
+def insert_actions(
+    path: Path,
+    meta: dict[str, str],
+    text: str,
+    contents: str,
+    before: bytes | None = None,
+) -> None:
     """Put the actions block where it was, else after the summary; keep the rest verbatim.
     Without ``contents`` the block is removed."""
     body = split_front_matter(text)[1].lstrip()
@@ -563,7 +592,7 @@ def insert_actions(path: Path, meta: dict[str, str], text: str, contents: str) -
         start = summary[2] if summary else 0
     block = _actions_block(contents) if contents else ""
     content = body[:start] + block + _drop_actions(body[start:]).lstrip("\n")
-    atomic_write(path, render_front_matter(meta) + "\n" + content)
+    atomic_write(path, render_front_matter(meta) + "\n" + content, before=before)
 
 
 def _find_raw_section(text: str, start: int = 0) -> tuple[int, str, int] | None:
@@ -583,15 +612,35 @@ def _drop_raw_notes(text: str) -> str:
 
 
 def extract_notes(text: str) -> list[str]:
-    """Typed notes as ``[HH:MM:SS] text`` lines, from a notes block or raw ``NOTE:`` lines."""
+    """Typed notes as ``[HH:MM:SS] text`` lines, from a notes block or raw ``NOTE:`` lines. What
+    someone typed in the block in an editor is a note per line, without a time."""
     text = _drop_actions(split_front_matter(text)[1])
-    if found := _find_notes(text):
-        return [
-            f"[{t}] {note}" if t else note
-            for t, note in _NOTE_ITEM.findall(found[1])
-            if note.strip()
-        ]
-    return [f"[{t}] {note}" for t, note in _RAW_NOTE.findall(text)]
+    if not (found := _find_notes(text)):
+        return [f"[{t}] {note}" for t, note in _RAW_NOTE.findall(text)]
+    notes = []
+    for line in found[1].split("\n"):
+        if m := _NOTE_ITEM.fullmatch(line):
+            if m[2].strip():
+                notes.append(f"[{m[1]}] {m[2]}" if m[1] else m[2])
+        elif re.search(r"[^\s\-*_#>]", line) and not _NOTES_HEADING.fullmatch(line.strip()):
+            notes.append(re.sub(r"\A#{1,6}[ \t]+", "", line.strip()))
+    return notes
+
+
+def carried_notes(text: str) -> list[str] | str:
+    """The notes for :func:`write_final` to keep: what is between the marks as it is, but for marks
+    of ours in it, or those of :func:`extract_notes` in a file without a notes block."""
+    body = _drop_actions(_drop_summary(split_front_matter(text)[1]))
+    if not (block := _find_block(body, _NOTES_OPEN, _NOTES_CLOSE)):
+        return extract_notes(text)
+    start, inner, inner_end, end = block
+    contents = _close_raw_sections(_OUR_MARK.sub("<! --", body[inner:inner_end]))
+    # Those typed as "NOTE:" lines in the finished text, which isn't kept.
+    there = extract_notes(text)
+    lines = [f"[{t}] {n}" for t, n in _RAW_NOTE.findall(body[:start] + "\n" + body[end:])]
+    if items := _note_items([n for n in lines if n not in there]):
+        contents = contents.rstrip("\n") + "\n" + "\n".join(items) + "\n"
+    return contents
 
 
 def _strip_blocks(text: str) -> tuple[dict[str, str], str]:
@@ -666,6 +715,13 @@ RAW_NAME = re.compile(r"\.raw(?:\.\d+)?\.md\Z", re.I)
 def is_raw_path(path: Path) -> bool:
     """Whether the file is a kept original, also through a link with another name."""
     return any(RAW_NAME.search(p.name) for p in (path, path.resolve()))
+
+
+def has_text(data: bytes) -> bool:
+    """Whether a session file has more than front matter and the heading it began with."""
+    text = data.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    body = split_front_matter(text)[1] + "\n"
+    return bool(INVISIBLE.sub("", _TRANSCRIPT_HEADING.sub("", body)).strip())
 
 
 def originals(path: Path) -> list[Path]:
@@ -1083,7 +1139,13 @@ def import_document(output_dir: Path, started: datetime, meta: dict[str, str], b
     return path
 
 
-def insert_summary(path: Path, meta: dict[str, str], text: str, summary: str) -> None:
+def insert_summary(
+    path: Path,
+    meta: dict[str, str],
+    text: str,
+    summary: str,
+    before: bytes | None = None,
+) -> None:
     """Put ``summary`` at the top of the body (replacing an old one); keep the rest verbatim.
 
     Actions that the user moved into the old one go to the actions block. A checkbox of the
@@ -1094,23 +1156,23 @@ def insert_summary(path: Path, meta: dict[str, str], text: str, summary: str) ->
     body = _drop_summary(body).lstrip()
     if old:
         found = find_actions(body)
-        before = "\n\n".join(body[start:end].strip("\n") for _, start, end, _ in found)
-        _, contents = _rescue_actions(old[1], before, meta.get("language", "en"))
-        if contents != before:
+        there = "\n\n".join(body[start:end].strip("\n") for _, start, end, _ in found)
+        _, contents = _rescue_actions(old[1], there, meta.get("language", "en"))
+        if contents != there:
             at = found[0][0] if found else 0
             body = body[:at] + _actions_block(contents) + _drop_actions(body[at:]).lstrip("\n")
     summary = _CHECKBOX.sub(r"\1", summary)
     content = _summary_block(summary) + body
-    atomic_write(
-        path,
-        _render(meta, content, SUMMARY_HASH, lambda t: without_tasks(extract_summary(t) or "")),
+    content = _render(
+        meta, content, SUMMARY_HASH, lambda t: without_tasks(extract_summary(t) or "")
     )
+    atomic_write(path, content, before=before)
 
 
-def update_front_matter(path: Path, meta: dict[str, str]) -> None:
+def update_front_matter(path: Path, meta: dict[str, str], before: bytes | None = None) -> None:
     """Replace only the front matter; the body stays byte-for-byte the same."""
     _, body = split_front_matter(path.read_text(encoding="utf-8"))
-    atomic_write(path, render_front_matter(meta) + "\n" + body.lstrip("\n"))
+    atomic_write(path, render_front_matter(meta) + "\n" + body.lstrip("\n"), before=before)
 
 
 def write_final(
@@ -1119,10 +1181,12 @@ def write_final(
     raw: str,
     polished: str | None,
     summary: str | None = None,
-    notes: list[str] | None = None,
+    notes: list[str] | str | None = None,
     actions: str | None = None,
+    before: bytes | None = None,
 ) -> None:
-    """``summary`` and ``actions``, the contents of the actions block, are only carried over."""
+    """``notes`` as a text is the contents of the block, see :func:`carried_notes`.
+    ``summary`` and ``actions``, the contents of the actions block, are only carried over."""
     content = ""
     if summary:
         summary, actions = _rescue_actions(summary, actions or "", meta.get("language", "en"))
@@ -1135,9 +1199,12 @@ def write_final(
     else:
         started = meta.get("date", "")[:16].replace("T", " ")
         content += f"# Transcript {started}\n\n" + raw + "\n"
-    if notes:
+    if isinstance(notes, str):
+        content += f"\n{NOTES_OPEN}{notes}{NOTES_CLOSE}\n"
+    elif notes:
         content += "\n" + format_notes(notes, meta.get("language", "en"))
     if polished:
-        atomic_write(path, _render(meta, content, BODY_HASH, readable_body))
+        content = _render(meta, content, BODY_HASH, readable_body)
     else:
-        atomic_write(path, render_front_matter(meta) + "\n" + content)
+        content = render_front_matter(meta) + "\n" + content
+    atomic_write(path, content, before=before)

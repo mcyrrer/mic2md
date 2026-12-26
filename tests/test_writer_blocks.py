@@ -49,7 +49,13 @@ def _old_body(body):
 
 def _old_notes(body):
     if m := _NOTES.search(body):
-        return [f"[{t}] {n}" if t else n for t, n in _NOTE_ITEM.findall(m[1]) if n.strip()]
+        notes = []
+        for line in m[1].split("\n"):
+            if item := _NOTE_ITEM.fullmatch(line):
+                notes += [f"[{item[1]}] {item[2]}" if item[1] else item[2]] * bool(item[2].strip())
+            elif line.strip().strip("-"):  # typed in an editor
+                notes.append(line.strip())
+        return notes
     return [f"[{t}] {n}" for t, n in _NOTE_LINE.findall(body)]
 
 
