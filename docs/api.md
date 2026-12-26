@@ -3,7 +3,7 @@
 `mic2md web` serves a JSON API and the web UI on `http://127.0.0.1:8765` (`--port` changes the
 port). Only programs on this computer can reach it. The exact schemas are in
 `/api/openapi.json`; this page covers what exists today: reading, searching, recording, running the
-LLM steps, importing, exporting and changing actions.
+LLM steps, importing, exporting, and changing, deleting and restoring sessions.
 
 ## Access
 
@@ -57,7 +57,11 @@ Refused with 403, also with a valid key:
 | `not_recording` | 409 | There is nothing to stop or to add a note to |
 | `cloud_changed` | 409 | `cloud_shown` is not what is true now. Read `GET /api/status` again |
 | `cloud_consent_required` | 409 | The session is sensitive and its text would leave the computer, or that can't be checked |
-| `conflict` | 409 | The session is being recorded, processed or written, changed since you read it, or isn't UTF-8; or the server is stopping |
+| `conflict` | 409 | The session changed since you read it; it is already being processed (`process`); an id to restore is taken; or the server is stopping |
+| `busy` | 409 | An edit or deletion: the session is being recorded or processed, here or in a terminal. Try again when that is done |
+| `edited` | 409 | `process` would replace a text or summary that you have changed. Ask, then send `replace_edited: true` |
+| `not_editable` | 409 | The file isn't UTF-8, is a link, or has a structure that the change doesn't fit. Change it in an editor |
+| `disk` | 409 | The disk is full, or has been and lines of the session are still waiting |
 | `method_not_allowed` | 405 | The address exists but doesn't support the method |
 | `too_large` | 413 | The body is over 1 MB, or 2 MB for an import |
 | `invalid` | 422 | A parameter or field is wrong; the message says which |
@@ -105,6 +109,8 @@ The id is the file name without `.md`. Everything in the list item, plus:
 | `user_tags` | The tags you chose yourself |
 | `revision` | Changes whenever the session file does. It doesn't cover the `.raw.md` file behind `original` |
 | `llm_model`, `summary_model`, `whisper_model` | `null` when unknown |
+| `body_edited`, `summary_edited` | You changed the polished text or the summary through the API, and a new `polish` or `summary` would replace that |
+| `name_shows_title` | The session is sensitive, but its id still has a part of the title: see [`PATCH`](#patch-apisessionsid) |
 | `missing` | Sentences that could not be transcribed |
 | `unsaved` | Lines that aren't in the file, `[{at, text, uncertain}]`, since the disk is full. The server writes them when it can |
 | `job` | The [job](#post-apisessionsidprocess) that runs on the session, or its last one if that failed or was cancelled. Else `null` |
@@ -115,6 +121,55 @@ The HTML contains no raw HTML or images from the file, and only `http`, `https`,
 `#fragment` links. Aligned table cells have the class `ta-left`, `ta-center` or `ta-right`. A text that is
 too long or complex to format (over a million characters, or e.g. many thousands of brackets) comes as a
 sentence that says so, in the session's language, and the text as it is in a `<pre>`.
+
+### `PATCH /api/sessions/{id}`
+
+```json
+{"revision": "…", "title": "…", "participants": ["…"], "tags": ["…"], "sensitive": true, "summary": "…", "body": "…"}
+```
+
+Only `revision` is required; what you leave out (or `null`) stays as it is. The answer is the whole session.
+Only what you change is written; the rest of the file stays byte for byte. If the file has changed
+since you read that `revision`, the answer is 409 `conflict` and nothing is changed.
+
+- **`title`**: at most 200 characters; `""` removes it. The id and the file name stay.
+- **`participants`**: a name with a comma becomes two.
+- **`tags`**: the whole list, at most 8. Tags that weren't there become yours (`user_tags`), and a new
+  `tags` step keeps them. A tag from the LLM that you leave in the list is still the LLM's.
+- **`body`** is Markdown, as in `body_markdown`, and can't be empty. Actions, decisions, notes and the
+  original aren't part of it. The `.raw.md` file is never changed. In a session that was never
+  polished the text is the only copy of what was recorded, so that is first saved as `.raw.md`
+  (unless the server runs with `--no-keep-raw`). `original` then shows your corrected text, and
+  `polish` starts from it.
+- **`summary`** is Markdown; `""` removes it.
+- In both, `<!--` becomes `<! --`, so that no text can pass for a part of the file that mic2md writes.
+- **`sensitive: true`** hides the title, tags and participants in `index.md`, lists and searches at once, and
+  cancels the session's job; run its steps again afterwards. The file name has a part of the title, so the
+  session and its original get a **new id** without it: go on with `id` from the answer. The old id
+  gives 404. If the file couldn't be renamed (it is being recorded, or used by another
+  program), `name_shows_title` is true: send `sensitive: true` again later.
+- **`sensitive: false`** removes the mark. The file name stays.
+
+While a job runs or waits you can change all but `body` and `summary` (409 `busy`). While the session is
+recorded you can only send `sensitive: true`, alone; the file grows, so read `revision` just before.
+
+### `DELETE /api/sessions/{id}?revision=…`
+
+Moves the session and its originals to the [trash](data.md) and answers `{"trash_id": "…"}`. 409 `conflict` if
+it changed since you read `revision`, `busy` while it is recorded or processed.
+
+### `POST /api/trash/{trash_id}/restore`
+
+Undoes a deletion and answers with the session, under its old id. 409 `conflict` if another session has the
+id by now, 404 if the trash doesn't have it (any more). Nothing lists the trash, so keep the `trash_id` for as
+long as you offer to undo. After that, move the files back by hand.
+
+### `POST /api/sessions/{id}/notes`
+
+`{"text": "…", "at": 95}` adds a typed note to a finished session, e.g. one that didn't reach the server
+before the recording was stopped. `at` is in seconds and can be `null`. Answers 201 with `{at, text}`. The same
+note at the same time is only saved once, so it can be sent again. Also while a job runs; 409 `busy` while
+the session is recorded.
 
 ### `GET /api/actions`
 
@@ -248,6 +303,12 @@ session, in the order given; `failed_steps` lists the ones to run again. Answers
 `running`, `done`, `failed` or `cancelled`. Jobs run one at a time, in order, and a session has at most one.
 One whose file another program is working on lets the others pass. The steps are listed in `failed:` in
 the file from the start, so they can be run after a crash; `failed_steps` leaves them out until the job has ended.
+
+If `polish` would replace a text that you changed (`body_edited`), or `summary` a summary (`summary_edited`), the
+answer is 409 `edited`, unless you send `"replace_edited": true`. Only changes through the API are known,
+not those made in an editor.
+
+An `allow_cloud` for a session that isn't sensitive doesn't count if it is marked so before the text is sent.
 
 `actions` lists decisions and actions; if it runs before `summary`, the summary leaves them out. When `tags`
 or `actions` fails, the rest go on.

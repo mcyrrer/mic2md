@@ -194,11 +194,12 @@ running the server.
 ### 12. Edit, delete and re-run (M)
 
 - [ ] `PATCH /api/sessions/{id}` for title, participants, tags, summary and text. Reuses the tag
-  field from item 10.
-- [ ] `POST .../polish`, `.../summarize` and `.../tag` as jobs, with retry after a failure.
-- [ ] `DELETE` moves the session and its original to a trash folder, with undo.
-- [ ] A revision check, so an edit never overwrites a change made in Obsidian or by a job.
-- [ ] Warn before a re-run replaces a summary you have edited.
+  field from item 10. (The API is done; the page remains.)
+- [x] `POST .../process` with the steps to run, as jobs, with retry after a failure.
+- [ ] `DELETE` moves the session and its original to a trash folder, with undo. (The API is done; the page remains.)
+- [x] A revision check, so an edit never overwrites a change made in Obsidian or by a job.
+- [ ] Warn before a re-run replaces a summary you have edited. (The API is done; the page remains.
+  Edits made in Obsidian are not noticed.)
 
 **Done when:** a stale edit gives 409 and leaves the file untouched.
 

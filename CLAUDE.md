@@ -50,6 +50,8 @@ src/mic2md/
   deadlines.py    resolve(): "on Friday" / "8 januari" → a date, or None if it isn't certain
   pipeline.py     process_session(): the LLM steps polish, tags, actions, summary on a session file,
                   with events and a Result. No typer, rich or printing
+  edit.py         changes to parts of a session file; the rest stays byte for byte
+  trash.py        delete(), restore() and clean() of `.mic2md-trash` in the output folder
   locks.py        file_lock() (threads + processes), try_flock()
   meetings.py     EventKit lookup of the meetings in progress (title + attendees) for front
                   matter; several at once → `cli._choose_meeting` asks which one
@@ -76,6 +78,7 @@ src/mic2md/
     limits.py     BodyLimitMiddleware: 1 MB per request body, 2 MB for an import
     importing.py  POST /api/import, through writer.import_document
     export.py     GET …/export: build() → Document → Markdown or HTML; docx_export.py for Word
+    editing.py    Editor: PATCH, DELETE and restore of a session, late notes
     schemas.py, errors.py, markdown.py; static/ is the UI
   server/static/  The web UI: index.html, app.css, fonts/ and ES modules in js/. No build step or
                   libraries. `app.js` has the routes, `shell.js` the menu and polling, `notes.js`
@@ -123,8 +126,9 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   - raises `ConsentRequired` before sending a sensitive session to a cloud (`check_consent`; the CLI's
     `_may_send` asks first and then passes `allow_cloud=True`);
   - saves every finished step at once, and re-reads the file first: if it was edited while the model
-    worked, tags, actions and summary go into the new text and polish fails, since it would replace the
-    edit (but not for a change in the actions block, which it carries over as it is by then);
+    worked, tags, actions and summary go into the new text. Polish carries over front matter, notes,
+    summary and actions as they are by then, but fails if the text itself changed, and summary fails
+    if the old summary did, since they would replace the edit;
   - keeps the steps that didn't finish in `failed:` (front matter), also those never run because an
     earlier one failed, until they succeed. Only `tags` and `actions` may fail without stopping it;
   - runs `llm.check` first and reads the file after it: nothing slow between the consent check and the
@@ -163,6 +167,13 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
 - **Locks** (`locks.file_lock`): `run` = one LLM run per file, `write` = read, change, write back.
   Take `write` around any change to a session file. Lock files are in `<config_dir>/locks`, never
   beside the notes.
+- **Edits** go through `edit.py`, which reads its own result again and raises `EditError` if anything
+  else changed. A changed polished text or summary gets `body_edited`/`summary_edited`, which the step
+  that replaces it removes, and for which `process` answers 409 `edited`. `SessionStore.changing` is held
+  from the check for jobs until the file is written or the job queued. Marking a session sensitive
+  through the API also renames it (`index.hide_title`).
+- **Trash**: `<output_dir>/.mic2md-trash/<trash_id>/`. Copy, sync, then remove, the session file first;
+  `clean` only removes what `entry.json` lists. Nothing else may read that folder.
 - **Kept original**: `<name>.raw.md` beside the session (`writer.raw_path`/`read_raw`/`keep_raw`):
   the raw lines, no front matter, no typed notes. Written (and fsynced) before the polished file
   and never overwritten, unless it is empty. `polish` starts from it (`writer.polish_source`, which

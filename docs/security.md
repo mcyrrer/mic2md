@@ -98,6 +98,22 @@ what the session files say, as plain text, so protect the disk and backups the s
 - Hits never show text from a sensitive session.
 - Remove the folder to get rid of indexes for output folders you no longer have.
 
+## Changing and deleting sessions
+
+- Session ids and trash ids must match a strict pattern before they are part of a path. A trash entry's
+  own `entry.json` is checked the same way: no names or folders outside `transcripts/`.
+- Links are never followed out of the folder. A session, original or trash folder that is a link isn't
+  moved or deleted.
+- Text, titles and notes can't form front matter keys or mic2md's own markers.
+- Marking a session sensitive first writes the mark, which every LLM step checks before it sends text, and
+  then cancels the job. Text that a cloud service was already reading has been sent. A yes to the cloud
+  given while the session wasn't sensitive doesn't count any more.
+- The id of a session has up to 20 characters of its title, so it is renamed when it is marked. The old
+  name can still be in backups, a synced folder's history and the browser's history.
+- Deleted sessions stay as plain text in `.mic2md-trash` in the output folder for 30 days, and until the next
+  start of `mic2md web` after that. They are synced and backed up like the rest of it. Delete that folder to get rid
+  of them at once.
+
 ## Data sensitivity
 
 - **Audio**: raw mic input, only ever held in memory (`audio.py`), never written to disk.
@@ -105,7 +121,7 @@ what the session files say, as plain text, so protect the disk and backups the s
   (`writer.SessionWriter.append`), per the "never lose transcript text" invariant in
   `CLAUDE.md`. A successful polish moves the verbatim text to `<name>.raw.md` instead of dropping
   it, so what people actually said stays on disk, in plain text, next to the edited version. To
-  delete a session, delete both files (and `<name>.raw.1.md`, if there is one). `--no-keep-raw` (`MIC2MD_KEEP_RAW=0`) keeps only the
+  delete a session by hand, delete both files (and `<name>.raw.1.md`, if there is one). `--no-keep-raw` (`MIC2MD_KEEP_RAW=0`) keeps only the
   polished text.
 - **Calendar metadata** (`meetings.py`): meeting title and attendee names/emails, read via
   EventKit and folded into front matter and into every LLM prompt (`llm.build_summary_messages`,
