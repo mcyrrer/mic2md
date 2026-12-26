@@ -8,3 +8,4 @@ build/
 *.egg-info/
 *.part
 .serena/
+node_modules/
