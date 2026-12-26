@@ -66,7 +66,9 @@ export function exportMenu(ctx, session) {
 
   async function print() {
     const { blob } = await getFile(path("html"), { signal: ctx.signal });
-    const page = new DOMParser().parseFromString(await blob.text(), "text/html");
+    // Its own style sheet is out before parsing: the page's CSP would refuse it with an error.
+    const html = (await blob.text()).replace(/<style>[^]*?<\/style>/, "");
+    const page = new DOMParser().parseFromString(html, "text/html");
     if (ctx.left) return;
     box.close();
     const place = document.getElementById("print");
