@@ -135,8 +135,8 @@ codebase uses type hints throughout (per CLAUDE.md conventions, with
 - **check**: ruff and pytest on Python 3.11 and 3.13.
 - **ui**: `ui.test.js` and `real.test.js`, each in a job of its own, in the Chromium that belongs to the Playwright in
   `tests/ui/package-lock.json`. To change the version, edit `tests/ui/package.json` and run
-  `npm install --package-lock-only` in `tests/ui`. For the same setup on your computer: `npm ci` and
-  `npx playwright install chromium` there. Nothing is uploaded: no traces, videos or screenshots.
+  `npm install --package-lock-only` in `tests/ui`. For the same setup on your computer: `make test-ui-setup`,
+  then `make test-ui`. Nothing is uploaded: no traces, videos or screenshots.
 
 `uv-lock.yml` checks that `uv.lock` only points at pypi.org.
 

@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help sync run run-quick test lint format check build install uninstall models summarize reindex clean
+.PHONY: help sync run run-quick web web-demo test test-ui test-ui-setup lint format check build install uninstall models summarize reindex clean
 
 ARGS ?=
 
@@ -7,7 +7,7 @@ help: ## Show this help
 	@echo "Usage: make <target> [ARGS='...']"
 	@echo
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | \
-		awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
+		awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
 
 sync: ## Create/update .venv with runtime + dev dependencies
 	uv sync
@@ -18,8 +18,21 @@ run: ## Run from source (extra options via ARGS='--lang sv')
 run-quick: ## Run with a small model and no Ollama pass
 	uv run mic2md --no-llm -m base.en $(ARGS)
 
+web: ## Start the web UI and open it in the browser (options via ARGS='--port 9000 --no-open')
+	uv run mic2md web $(ARGS)
+
+web-demo: ## Try the web UI with made-up sessions: no mic, model or Ollama, your notes aren't touched
+	uv run python tests/ui/fake_server.py --demo $(ARGS)
+
 test: ## Run the unit tests
 	uv run pytest
+
+test-ui-setup: ## Get what test-ui needs, once: Playwright and its Chromium (requires Node.js)
+	cd tests/ui && npm ci --ignore-scripts --no-audit --no-fund && npx --no-install playwright install chromium
+
+test-ui: ## Test the web UI in Chromium (one test: ARGS='part of its name')
+	uv run node tests/ui/ui.test.js $(if $(ARGS),"$(ARGS)")
+	uv run node tests/ui/real.test.js $(if $(ARGS),"$(ARGS)")
 
 lint: ## Check code style with ruff
 	uv run ruff check .
