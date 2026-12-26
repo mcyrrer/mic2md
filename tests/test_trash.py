@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from mic2md import index, trash
-from mic2md.writer import originals, raw_path
+from mic2md.writer import move_to_new, originals, raw_path
 
 NAME = "2026-09-01T10-00-00-plan.md"
 
@@ -277,3 +277,129 @@ def test_a_name_without_the_title(out, session):
     assert new.name == "2026-09-01T10-00-01.md" and not index.shows_title(new.name)
     assert [p.read_bytes() for p in (new, *originals(new))] == contents
     assert not list(new.parent.glob("*plan*"))
+
+
+def test_only_the_same_original_is_a_leftover(out, session):
+    contents = raw_path(session).read_bytes()
+    trash_id = delete(out, session)
+    raw_path(session).write_text("someone else's")
+    trash.clean(out)
+    assert raw_path(session).read_text() == "someone else's"
+    raw_path(session).write_bytes(contents)
+    kept = out / trash.TRASH_DIR / trash_id / raw_path(session).name
+    kept.write_text("damaged")
+    trash.clean(out)
+    assert raw_path(session).read_bytes() == contents
+    kept.write_bytes(contents)
+    trash.clean(out)
+    assert not raw_path(session).exists()
+
+
+def test_a_disk_that_has_no_modes(out, session, monkeypatch):
+    real = Path.chmod
+
+    def chmod(self, *args, **kwargs):
+        if self.name == trash.TRASH_DIR:
+            raise PermissionError
+        real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "chmod", chmod)
+    assert delete(out, session)
+
+
+def test_files_of_the_system_are_no_reason_to_warn(out, session, caplog):
+    folder = out / trash.TRASH_DIR / delete(out, session)
+    (folder / ".DS_Store").write_text("x")
+    for _ in range(2):
+        trash.clean(out, datetime.now(UTC) + timedelta(days=31))
+    assert [p.name for p in folder.iterdir()] == [".DS_Store"] and not caplog.records
+
+
+# --- interrupted renames ---
+
+
+def sensitive(path):
+    path.write_text("---\nmeeting: Plan\nsensitive: true\n---\ntext")
+    return path
+
+
+NEUTRAL = "2026-09-01T10-00-00"
+
+
+def neutral(session, name=".md"):
+    return session.with_name(NEUTRAL + name)
+
+
+def test_what_is_left_of_a_rename(out, session):
+    sensitive(session)
+    titled = {p.name: p.read_bytes() for p in (session, *originals(session))}
+    copies = {name.replace("-plan", ""): content for name, content in titled.items()}
+
+    def put(files):
+        for p in session.parent.glob(NEUTRAL + "*"):
+            p.unlink()
+        for name, content in files.items():
+            (session.parent / name).write_bytes(content)
+
+    def here():
+        return {p.name: p.read_bytes() for p in session.parent.glob(NEUTRAL + "*")}
+
+    raws = {n: c for n, c in titled.items() if ".raw" in n}
+    raw_copies = {n: c for n, c in copies.items() if ".raw" in n}
+    for before, after in (
+        (titled | raw_copies, titled),  # only the originals were copied
+        (titled | copies, copies),  # it has both names
+        (copies | raws, copies),  # the old originals were not removed
+    ):
+        put(before)
+        index.finish_renames(session.parent)
+        assert here() == after
+        index.finish_renames(session.parent)
+        assert here() == after
+        put(before)
+        index.finish_renames(session.parent, "2026-09-02T10-00-00.md")
+        assert here() == before
+    # Nothing goes that isn't somewhere else as well.
+    for before in (
+        copies | {f"{NEUTRAL}-plan.raw.md": b"other"},
+        copies | titled | {f"{NEUTRAL}-plan.raw.md": b"other"},
+        copies | titled | {f"{NEUTRAL}-plan.raw.7.md": b"another"},
+        copies | titled | {f"{NEUTRAL}.md": copies[f"{NEUTRAL}.md"] + b"newer"},
+        raws,
+        {n: c.replace(b"sensitive: true", b"x: y") for n, c in (copies | titled).items()},
+    ):
+        put(before)
+        index.finish_renames(session.parent)
+        assert set(here().values()) == set(before.values())
+        assert before.keys() == here().keys() or f"{NEUTRAL}-plan.raw.7.md" not in before
+
+
+def test_a_date_that_does_not_exist(out):
+    path = out / "transcripts" / "meeting" / "2026-02" / "2026-02-31T10-00-00-plan.md"
+    path.parent.mkdir(parents=True)
+    path.write_text("x")
+    other = path.with_name("2026-02-31T10-00-00.md")
+    other.write_text("y")
+    with pytest.raises(OSError):
+        index.hide_title(out, path)
+    other.unlink()
+    assert index.hide_title(out, path) == other
+
+
+@pytest.mark.parametrize("links", [True, False])
+def test_a_move_never_replaces_a_file(tmp_path, monkeypatch, links):
+    if not links:
+
+        def link(*args, **kwargs):
+            raise PermissionError
+
+        monkeypatch.setattr(os, "link", link)
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.write_text("a")
+    b.write_text("b")
+    with pytest.raises(FileExistsError):
+        move_to_new(a, b)
+    assert (a.read_text(), b.read_text()) == ("a", "b")
+    b.unlink()
+    move_to_new(a, b)
+    assert b.read_text() == "a" and not a.exists()

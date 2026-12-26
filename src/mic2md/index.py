@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import re
 from collections import Counter
 from collections.abc import Iterable
@@ -235,7 +236,11 @@ def update(output_dir: Path) -> Path:
     path = output_dir / INDEX_FILE
     # Around both: or one who read the files first could write last, without the newest session.
     with file_lock(path, timeout=30.0):
-        atomic_write(path, render(collect(output_dir)))
+        content = render(collect(output_dir)).encode()
+        with contextlib.suppress(OSError):
+            if path.read_bytes() == content:
+                return path
+        atomic_write(path, content)
     return path
 
 
@@ -285,11 +290,15 @@ def hide_title(output_dir: Path, path: Path) -> Path:
 
     Like a move: the originals are copied first and removed last, so that stopping at any point
     leaves the session with its originals. Raises OSError with nothing changed."""
-    started = datetime.strptime(_SESSION_NAME.match(path.name)[1], "%Y-%m-%dT%H-%M-%S")
-    while name_taken(output_dir, path.parent.name, target := session_filename(started)) or any(
+    target = _SESSION_NAME.match(path.name)[1] + ".md"
+    while name_taken(output_dir, path.parent.name, target) or any(
         find_sessions(output_dir, target.removesuffix(".md"))
     ):
-        started += timedelta(seconds=1)
+        try:
+            started = datetime.strptime(target, "%Y-%m-%dT%H-%M-%S.md") + timedelta(seconds=1)
+        except (ValueError, OverflowError):  # 31 February
+            raise OSError("There is no free name.") from None
+        target = session_filename(started)
     new = path.with_name(target)
     old = originals(path)
     if path.is_symlink() or any(raw.is_symlink() for raw in old):
@@ -314,6 +323,75 @@ def hide_title(output_dir: Path, path: Path) -> Path:
         with contextlib.suppress(OSError):
             raw.unlink()
     return new
+
+
+def rename_leftovers(folder: Path, name: str = "") -> list[tuple[Path, Path]]:
+    """What an interrupted :func:`hide_title` left in ``folder``: (a file that can go, the titled
+    session whose lock covers the rename). With the ``name`` of a session file: only what has its
+    time.
+
+    A file is only listed when another one with the same bytes stays: an original without a
+    session, or a sensitive session that has the name without the title as well."""
+    wanted = _SESSION_NAME.match(name)
+    sessions: dict[str, set[str]] = {}  # time: the stems of the session files
+    raws: dict[str, list[tuple[str, str]]] = {}  # time: (stem, suffix)
+    with contextlib.suppress(OSError), os.scandir(folder) as entries:
+        for entry in entries:
+            if wanted and not entry.name.startswith(wanted[1]):
+                continue
+            raw = RAW_NAME.search(entry.name)
+            stem = entry.name[: raw.start()] if raw else entry.name.removesuffix(".md")
+            m = _SESSION_NAME.match(stem + ".md")
+            if m and is_text(entry.name) and entry.is_file(follow_symlinks=False):
+                if raw:
+                    raws.setdefault(m[1], []).append((stem, raw[0]))
+                else:
+                    sessions.setdefault(m[1], set()).add(stem)
+
+    def same(a: str, b: str) -> bool:
+        return _same_content(folder / a, folder / b)
+
+    found = []
+    for time, stems in sessions.items():
+        there = raws.get(time, [])
+        for stem in sorted(stems - {time}):
+            kept = {suffix for s, suffix in there if s == time}
+            if (
+                time in stems
+                and same(f"{stem}.md", f"{time}.md")
+                and is_sensitive(read_front_matter(folder / f"{time}.md"))
+                and all(
+                    suffix in kept and same(stem + suffix, time + suffix)
+                    for s, suffix in there
+                    if s == stem
+                )
+            ):
+                lock = folder / f"{stem}.md"
+                found += [(folder / (stem + suffix), lock) for s, suffix in there if s == stem]
+                found.append((lock, lock))
+        for stem, suffix in there:
+            if stem in stems:
+                continue
+            for other in stems:
+                titled = other if stem == time else stem
+                if (
+                    time in (stem, other)
+                    and (other, suffix) in there
+                    and same(stem + suffix, other + suffix)
+                ):
+                    found.append((folder / (stem + suffix), folder / f"{titled}.md"))
+                    break
+    return found
+
+
+def finish_renames(folder: Path, name: str = "") -> None:
+    """Remove the :func:`rename_leftovers`. What can't be removed stays for the next time."""
+    with contextlib.suppress(OSError):
+        for lock in dict.fromkeys(lock for _, lock in rename_leftovers(folder, name)):
+            with file_lock(lock, timeout=5.0):  # as during a rename: look again
+                for path, covered in rename_leftovers(folder, lock.name):
+                    if covered == lock:
+                        path.unlink(missing_ok=True)
 
 
 def _remove_moved_originals(folder: Path, transcripts: Path) -> None:
