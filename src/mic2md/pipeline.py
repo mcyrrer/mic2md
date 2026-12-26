@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Literal, get_args
 
 from mic2md import actions, index, llm, templates
+from mic2md.edit import BODY_EDITED, SUMMARY_EDITED
 from mic2md.llm import Cancelled
 from mic2md.locks import file_lock
 from mic2md.writer import (
@@ -34,12 +35,12 @@ from mic2md.writer import (
     merge_tags,
     parse_document,
     polish_source,
+    same_transcript,
     session_type,
     set_aside_raw,
     split_front_matter,
     update_front_matter,
     user_tags,
-    without_actions,
     write_final,
 )
 
@@ -138,6 +139,10 @@ class _StepFailed(Exception):
 
 
 _CHANGED = "The file was changed in the meantime, so nothing in it was replaced. Run it again."
+
+
+def _same(a: PolishSource, b: PolishSource) -> bool:
+    return a[1:] == b[1:] and a.text.split() == b.text.split()
 
 
 _NOT_TEXT = "The file is not UTF-8 text. Save it as UTF-8 in your editor, and run it again."
@@ -373,21 +378,19 @@ class _Run:
         )
         polished = keep_gaps(source.text, polished)
         with file_lock(self.path, timeout=30.0):
-            self._write_polished(text, source, meta, polished)
+            self._write_polished(text, source, polished)
         self.result.polished, self.polished_from = polished, source.text
         return ""
 
-    def _write_polished(
-        self, text: str, source: PolishSource, meta: dict[str, str], polished: str
-    ) -> None:
-        # Unlike tags and a summary this replaces the text, so an edit would be gone. Only the
-        # actions may have been ticked off meanwhile: they are taken from the file as it is now.
+    def _write_polished(self, text: str, source: PolishSource, polished: str) -> None:
+        # Unlike tags and a summary this replaces the text, so an edit of that would be gone. All
+        # else may have changed meanwhile (a title, a note, a mark that the session is sensitive),
+        # and is taken from the file as it is now.
         now = self._read_again()
-        if (
-            without_actions(now) != without_actions(text)
-            or polish_source(self.path, text) != source
-        ):
+        if not same_transcript(now, text) or not _same(polish_source(self.path, now), source):
             raise _StepFailed(_CHANGED)
+        meta = split_front_matter(now)[0]
+        meta.pop(BODY_EDITED, None)
         meta["llm_model"] = self.cfg.label
         _set_failed(meta, remove="polish")
         if source.replaces_original:
@@ -405,8 +408,8 @@ class _Run:
             meta,
             source.text,
             polished,
-            summary=extract_summary(text),
-            notes=extract_notes(text),
+            summary=extract_summary(now),
+            notes=extract_notes(now),
             actions=extract_actions(now),
         )
 
@@ -475,7 +478,10 @@ class _Run:
         )
         with file_lock(self.path, timeout=30.0):
             now = self._read_again()
+            if extract_summary(now) != extract_summary(text):
+                raise _StepFailed(_CHANGED)
             meta = split_front_matter(now)[0]
+            meta.pop(SUMMARY_EDITED, None)
             meta["summary_model"] = self.cfg.label
             _set_failed(meta, remove="summary")
             insert_summary(self.path, meta, now, summary)

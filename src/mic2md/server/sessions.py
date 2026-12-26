@@ -18,6 +18,7 @@ from fastapi import APIRouter, Query
 
 from mic2md import actions, index
 from mic2md.content import decode, original_text
+from mic2md.edit import BODY_EDITED, SUMMARY_EDITED, flagged
 from mic2md.server import markdown
 from mic2md.server.errors import ApiError
 from mic2md.server.schemas import (
@@ -165,6 +166,9 @@ class SessionStore:
         self.output_dir, self.find_job, self.unsaved_lines = output_dir, find_job, unsaved_lines
         self._cache: dict[str, _Cached] = {}
         self._lock = threading.Lock()
+        # Held from looking whether a job is in the way of an edit (or the other way round) until
+        # the file is written (or the job is in the queue).
+        self.changing = threading.Lock()
 
     def _files(self) -> Iterator[os.DirEntry]:
         """Every session file. The same rule as ``index._is_session``, but fast for plain files."""
@@ -316,6 +320,9 @@ class SessionStore:
             llm_model=meta.get("llm_model") or None,
             summary_model=meta.get("summary_model") or None,
             whisper_model=meta.get("whisper_model") or None,
+            summary_edited=bool(summary) and flagged(meta, SUMMARY_EDITED),
+            body_edited=item.polished and flagged(meta, BODY_EDITED),
+            name_shows_title=item.sensitive and index.shows_title(path.name),
             missing=len(_MISSING.findall(original or "")),
             unsaved=[_line(line) for line in self.unsaved_lines(session_id)],
             job=job,

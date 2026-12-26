@@ -18,7 +18,8 @@ Markdown file per recording session, plus a derived, fully-regenerated `index.md
 | **Token confidence** | `list[tuple[bytes, float]]` (token bytes, probability) | `Transcriber._text_tokens` | `uncertain_words` → `Transcriber.last_uncertain` |
 | **Session Markdown file** | `<output_dir>/transcripts/<type>/YYYY-MM/<ISO-timestamp>[-slug].md` (`<type>` = `meeting` or `thoughts`, also the `type:` front matter): flat `key: value` front matter, then either raw `[HH:MM:SS] text` lines (mid-recording / no-LLM) or a polished body, plus an optional `<!-- mic2md:summary -->…<!-- /mic2md:summary -->` block | `SessionWriter` (raw), `write_final`/`insert_summary` (final) | `parse_document`, `index.collect`, re-`polish`/`summarize` |
 | **Original transcript** | `<name>.raw.md` beside the session file: the raw `[HH:MM:SS] text` lines with `word(?)` marks; no front matter, no typed notes. Not listed in `index.md`. Off with `--no-keep-raw` | `writer.keep_raw`, just before the first polished rewrite; never overwritten. One that no longer matches an unpolished session is renamed to `<name>.raw.1.md` (`writer.set_aside_raw`) | `writer.polish_source` (re-`polish`), humans |
-| **Front matter** | `dict[str, str]`: `date`, `language`, `whisper_model`, `llm_model`/`summary_model`/`tags_model`/`actions_model` (which LLM did each pass), `meeting`, `participants`, `tags`, `user_tags`, `sensitive`, `duration`, `source` (imports), `failed` (LLM steps that didn't finish, e.g. `polish, tags`; removed when they succeed) | `SessionWriter.__init__`, `_meeting_meta`, `_import_external` | `render_front_matter`/`split_front_matter`, `index.py` |
+| **Front matter** | `dict[str, str]`: `date`, `language`, `whisper_model`, `llm_model`/`summary_model`/`tags_model`/`actions_model` (which LLM did each pass), `meeting`, `participants`, `tags`, `user_tags`, `sensitive`, `duration`, `source` (imports), `body_edited`/`summary_edited` (`true` when you changed that through the API; the step that replaces it removes the mark), `failed` (LLM steps that didn't finish, e.g. `polish, tags`; removed when they succeed) | `SessionWriter.__init__`, `_meeting_meta`, `_import_external` | `render_front_matter`/`split_front_matter`, `index.py` |
+| **Trash entry** | `<output_dir>/.mic2md-trash/<trash_id>/`, 0700: a deleted session and its originals under their own names, and `entry.json` (their folder, hashes and modes), 0600 | `trash.delete` (`DELETE /api/sessions/{id}`) | `trash.restore`; `trash.clean` removes it after 30 days, when `mic2md web` starts |
 | **Tags** | `list[str]`, lowercase-hyphenated, max 8, front matter as one-line YAML flow list `[a, b-c]` | `--tags` (yours, also saved in `user_tags:`) and `llm.extract_tags`, joined by `writer.merge_tags`: yours first, and only the LLM's are replaced by a re-run | `writer.format_tags`/`parse_tags`, `index.tag_counts`/`known_tags`, `index.render` (Tags section) |
 | **Summary block** | Markdown (exec summary, open questions, risks; also decisions and an action-item table if the actions step failed) wrapped in HTML comment markers | `llm.summarize` | `writer.insert_summary`/`extract_summary` |
 | **Actions block** | Task list of actions and list of decisions between `<!-- mic2md:actions -->` markers, after the summary block. `(owner: X?; due: date; at: time)` after the text. Ends with a comment of hashes of what the LLM suggested, to tell its lines from yours | `actions.suggest` + `actions.merge`, Obsidian, `PATCH …/actions/{n}` | `actions.read`; carried over by `polish`, taken out of the summary if you moved it there, never sent to a model |
@@ -50,8 +51,21 @@ Markdown file per recording session, plus a derived, fully-regenerated `index.md
   rewrite keeps the file's mode, and a failed write removes its temp file.
 - **Read again before writing back.** An LLM step takes minutes, so the file may have been edited in
   the meantime. Under `file_lock(path)` the pipeline reads it again: tags, actions and a summary go into
-  the text as it is now, and a polish is given up if anything but the actions block changed. `SessionWriter` takes the same
+  the text as it is now. A polish does so too, with title, tags, notes and actions, but is given up if the text
+  itself changed, and a summary if someone changed the old one. `SessionWriter` takes the same
   lock for every line, so a command that rewrites the file during a recording can't drop one.
+- **Edits replace only what they change.** `edit.py` finds the parts of the file in the way that the parser
+  does, puts in the new text and reads the result again. If anything else would read differently, nothing
+  is written. Line endings, unknown front matter and its order stay. An edit holds `file_lock(path)`,
+  compares the file with the `revision` that the user saw, and looks once more just before it writes.
+  A program that doesn't know the locks can still save in the instant between that look and the write.
+- **Deleting is copying first.** The files are copied to the trash and synced, then the session is removed,
+  then its originals; restoring does the same the other way. If that is cut off, the text is in at least
+  one of the places, and the next start removes originals that were left behind. The trash is never listed,
+  indexed, searched or served. Only files named in an `entry.json` that mic2md wrote are ever removed.
+  To restore by hand, move the files back to `transcripts/<type>/YYYY-MM/`.
+- **A new name for a sensitive session** (`index.hide_title`): only the date and time, on the next free second.
+  The original is copied first and the old one removed last, as in a move.
 - **A line that can't be written is kept** in memory (`SessionWriter.unsaved`) and written together
   with the next one. Half a line on a full disk is cut off again first.
 - **Edited while recording.** If the file isn't what `SessionWriter` wrote, `finalize` keeps it and only

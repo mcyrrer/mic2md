@@ -72,8 +72,9 @@ class CloudGuard:
                 "runs on this computer.",
             )
         # A yes is about what was known when it was given. If the text was to stay here, it doesn't
-        # cover a cloud that shows up later.
-        return Consent(cfg, shown or (allow_cloud and leaves is None), allow_cloud)
+        # cover a cloud that shows up later. Nor does a yes for an ordinary session count after it
+        # has been marked sensitive.
+        return Consent(cfg, shown or (allow_cloud and leaves is None), allow_cloud and sensitive)
 
     def verify(self, consent: Consent, using: LlmConfig | None = None) -> tuple[LlmConfig, bool]:
         """Just before sending: the LLM to use, and ``allow_cloud`` for the pipeline.

@@ -588,6 +588,32 @@ def test_a_session_being_recorded_is_left_alone(client):
     assert error(r) == (409, "conflict")
 
 
+def test_marked_sensitive_while_it_is_recorded(client, studio, ollama, out):
+    client.begin(title="Secret plan")
+    studio.say("One.")
+    client.lines(1)
+    session_id = client.state()["session_id"]
+    url = f"/api/sessions/{session_id}"
+
+    def patch(**change):
+        change["revision"] = client.get(url).json()["revision"]
+        return client.patch(url, json=change)
+
+    assert error(patch(title="x")) == (409, "busy")
+    assert error(client.post(f"{url}/notes", json={"text": "x"})) == (409, "busy")
+    s = patch(sensitive=True).json()
+    assert s["sensitive"] and s["id"] == session_id and s["name_shows_title"]
+    studio.say("Two.")
+    client.lines(2)
+    client.finish()
+    client.processed(session_id)
+    assert client.post(f"{url}/notes", json={"text": "late", "at": 1}).status_code == 201
+    s = patch(sensitive=True).json()
+    assert "plan" not in s["id"] and s["notes"] == [{"at": 1, "text": "late"}]
+    assert [line["text"] for line in s["original"]] == ["One.", "Two."]
+    assert not list(out.rglob("*plan*")) and "Secret" not in (out / "index.md").read_text()
+
+
 def test_nothing_to_stop_or_annotate(client):
     for _ in range(2):  # before the first recording, and after it
         assert error(client.post(f"{CURRENT}/stop")) == (409, "not_recording")

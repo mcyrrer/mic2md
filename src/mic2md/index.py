@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from mic2md import REPO_URL
@@ -14,15 +15,19 @@ from mic2md.locks import file_lock
 from mic2md.writer import (
     DEFAULT_TYPE,
     MAX_TAGS,
+    RAW_NAME,
     TRANSCRIPTS_DIR,
     SessionType,
     atomic_write,
     is_raw_path,
     is_sensitive,
+    move_to_new,
+    name_taken,
     normalize_tags,
     originals,
     parse_tags,
     read_front_matter,
+    session_filename,
     session_type,
     user_tags,
 )
@@ -267,6 +272,48 @@ def _move_session(path: Path, target: Path) -> bool:
     for raw, _ in pairs:
         raw.unlink()
     return True
+
+
+def shows_title(name: str) -> bool:
+    """Whether the name of a session file has a part of the title in it."""
+    m = _SESSION_NAME.match(name)
+    return bool(m) and name != m[1] + ".md"
+
+
+def hide_title(output_dir: Path, path: Path) -> Path:
+    """Give a session and its originals a name without the title, and return the session's file.
+
+    Like a move: the originals are copied first and removed last, so that stopping at any point
+    leaves the session with its originals. Raises OSError with nothing changed."""
+    started = datetime.strptime(_SESSION_NAME.match(path.name)[1], "%Y-%m-%dT%H-%M-%S")
+    while name_taken(output_dir, path.parent.name, target := session_filename(started)) or any(
+        find_sessions(output_dir, target.removesuffix(".md"))
+    ):
+        started += timedelta(seconds=1)
+    new = path.with_name(target)
+    old = originals(path)
+    if path.is_symlink() or any(raw.is_symlink() for raw in old):
+        raise OSError("A link can't be renamed.")
+    copied: list[Path] = []
+    try:
+        for raw in old:
+            copy = new.with_name(new.stem + RAW_NAME.search(raw.name)[0])
+            mode = raw.stat().st_mode & 0o777
+            atomic_write(copy, raw.read_bytes(), sync=True, mode=mode, new=True)
+            copied.append(copy)
+        move_to_new(path, new)
+    except BaseException:
+        if path.exists():
+            if new.exists() and new.samefile(path):  # it got the name, but didn't lose the old one
+                copied.append(new)
+            for copy in copied:
+                with contextlib.suppress(OSError):
+                    copy.unlink()
+        raise
+    for raw in old:
+        with contextlib.suppress(OSError):
+            raw.unlink()
+    return new
 
 
 def _remove_moved_originals(folder: Path, transcripts: Path) -> None:

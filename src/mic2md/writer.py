@@ -72,7 +72,7 @@ def atomic_write(
             with contextlib.suppress(OSError):  # then it stays 0600
                 tmp.chmod(mode)
         if new:
-            _move_to_new(tmp, path)
+            move_to_new(tmp, path)
         else:
             tmp.replace(path)
     except BaseException:
@@ -88,7 +88,7 @@ def atomic_write(
                 os.close(folder)
 
 
-def _move_to_new(tmp: Path, path: Path) -> None:
+def move_to_new(tmp: Path, path: Path) -> None:
     """Rename, but never over another file, also not one that got the name just now."""
     try:
         os.link(tmp, path)
@@ -529,12 +529,6 @@ def extract_actions(text: str) -> str | None:
     return "\n\n".join(found) if found else None
 
 
-def without_actions(text: str) -> str:
-    """The whole file but for the actions block, to see whether anything else in it changed."""
-    body = split_front_matter(text)[1]
-    return text[: len(text) - len(body)] + _drop_actions(body)
-
-
 def _actions_block(contents: str) -> str:
     return f"{ACTIONS_OPEN}\n{contents}\n{ACTIONS_CLOSE}\n\n---\n\n"
 
@@ -592,6 +586,11 @@ def _strip_blocks(text: str) -> tuple[dict[str, str], str]:
     return meta, _drop_raw_notes(body)
 
 
+def same_transcript(a: str, b: str) -> bool:
+    """Whether two versions of a file have the same text, whatever else is new in them."""
+    return _strip_blocks(a)[1].split() == _strip_blocks(b)[1].split()
+
+
 def parse_document(text: str) -> tuple[dict[str, str], str]:
     """Split a session file into (front matter, transcript).
 
@@ -624,12 +623,12 @@ def raw_path(path: Path) -> Path:
 
 
 # The kept original, and older ones that were set aside (<name>.raw.1.md).
-_RAW_NAME = re.compile(r"\.raw(?:\.\d+)?\.md\Z", re.I)
+RAW_NAME = re.compile(r"\.raw(?:\.\d+)?\.md\Z", re.I)
 
 
 def is_raw_path(path: Path) -> bool:
     """Whether the file is a kept original, also through a link with another name."""
-    return any(_RAW_NAME.search(p.name) for p in (path, path.resolve()))
+    return any(RAW_NAME.search(p.name) for p in (path, path.resolve()))
 
 
 def originals(path: Path) -> list[Path]:
@@ -641,7 +640,7 @@ def originals(path: Path) -> list[Path]:
     return [
         p
         for p in beside
-        if (m := _RAW_NAME.search(p.name)) and p.name[: m.start()].lower() == path.stem.lower()
+        if (m := RAW_NAME.search(p.name)) and p.name[: m.start()].lower() == path.stem.lower()
     ]
 
 
@@ -700,7 +699,7 @@ def polish_source(path: Path, text: str) -> PolishSource:
     return PolishSource(own, True, kept is not None)
 
 
-def _name_taken(output_dir: Path, month: str, name: str) -> bool:
+def name_taken(output_dir: Path, month: str, name: str) -> bool:
     """Whether a session of any type, or the original left by a deleted one, uses the name.
 
     The name is the session's id, so it must be unique across the type folders.
@@ -715,7 +714,7 @@ def free_session_path(
 ) -> Path:
     """``session_path``, moved on to the next free second if the name is taken."""
     path = session_path(output_dir, started, title, session_type)
-    while _name_taken(output_dir, path.parent.name, path.name):
+    while name_taken(output_dir, path.parent.name, path.name):
         started += timedelta(seconds=1)
         path = session_path(output_dir, started, title, session_type)
     return path

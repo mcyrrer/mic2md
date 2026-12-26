@@ -16,6 +16,7 @@ from pydantic import (
     StringConstraints,
 )
 
+from mic2md.edit import MAX_NOTE_AT
 from mic2md.writer import DEFAULT_TYPE, MAX_NOTE_CHARS, MAX_TAGS, SessionType
 
 StepName = Literal["polish", "tags", "actions", "summary"]
@@ -139,6 +140,9 @@ class Session(SessionItem):
     llm_model: str | None
     summary_model: str | None
     whisper_model: str | None
+    summary_edited: bool  # by you: `process` needs `replace_edited` to replace it
+    body_edited: bool  # the same, after it was polished
+    name_shows_title: bool  # sensitive, but the id still has a part of the title
     missing: int  # sentences that could not be transcribed
     unsaved: list[Line]  # not in the file, since the disk was full
     job: Job | None
@@ -243,6 +247,8 @@ class NewJob(Request):
     steps: Annotated[list[StepName], Field(min_length=1, max_length=4)]
     allow_cloud: StrictBool = False
     cloud_shown: StrictBool
+    # Yes to losing your changes to what `polish` or `summary` replaces.
+    replace_edited: StrictBool = False
 
 
 class Device(BaseModel):
@@ -319,6 +325,29 @@ class ImportRequest(BaseModel):
     tags: Annotated[list[Name], Field(max_length=50)] = []
     sensitive: bool = False
     source_name: Annotated[str, Field(max_length=1000)] = ""
+
+
+class SessionChange(Request):
+    """What to change; ``null`` or left out means no change."""
+
+    revision: Annotated[str, Field(max_length=100)]
+    title: Name | None = None
+    participants: Annotated[list[Name], Field(max_length=200)] | None = None
+    tags: Annotated[list[Name], Field(max_length=50)] | None = None
+    sensitive: StrictBool | None = None
+    summary: Annotated[str, Field(max_length=200_000)] | None = None  # "" removes it
+    body: Annotated[str, Field(max_length=1_000_000)] | None = None
+
+
+class LateNote(Request):
+    text: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_NOTE_CHARS)
+    ]
+    at: Annotated[StrictInt, Field(ge=0, le=MAX_NOTE_AT)] | None = None
+
+
+class Deleted(BaseModel):
+    trash_id: str
 
 
 class ActionChange(Request):

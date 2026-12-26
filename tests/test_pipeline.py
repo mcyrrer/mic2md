@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from mic2md import llm, pipeline
+from mic2md import edit, llm, pipeline
 from mic2md.locks import file_lock
 from mic2md.pipeline import ConsentRequired, LlmConfig, process_session
 from mic2md.writer import (
@@ -477,3 +477,39 @@ def test_a_file_that_is_not_utf8_is_a_failed_step(tmp_path, session, model, monk
     monkeypatch.setattr(llm, "check", lambda *a, **k: session.write_bytes(good + b"r\xe5\n"))
     result = process_session(session, tmp_path, CFG, ["polish"])
     assert "UTF-8" in result.errors["polish"] and session.read_bytes() == good + b"r\xe5\n"
+
+
+def test_all_but_the_text_may_change_while_it_is_polished(tmp_path, session, model):
+    def edit_meanwhile(cancel):
+        text = edit.set_keys(session.read_text(), {"meeting": "New", "participants": "Bo"})
+        session.write_text(edit.set_sensitive(edit.add_note(text, "late note", 9), True))
+        return "# Shipping\n\nWe ship."
+
+    model.answers["polish"] = edit_meanwhile
+    assert process_session(session, tmp_path, CFG, ["polish"]).done == ["polish"]
+    meta = _meta(session)
+    assert (meta["meeting"], meta["participants"], meta["sensitive"]) == ("New", "Bo", "true")
+    assert extract_notes(session.read_text()) == ["[00:00:05] ask Bo", "[00:00:09] late note"]
+    assert "We ship." in session.read_text()
+
+
+def test_a_summary_changed_while_the_model_works_is_kept(tmp_path, session, model):
+    def edit_meanwhile(cancel):
+        session.write_text(edit.set_summary(session.read_text(), "Mine"))
+        return "theirs"
+
+    model.answers["summary"] = edit_meanwhile
+    result = process_session(session, tmp_path, CFG, ["summary"])
+    assert result.failed == ["summary"] and extract_summary(session.read_text()) == "Mine"
+
+
+def test_the_marks_of_an_edit_go_away_with_it(tmp_path, session, model):
+    process_session(session, tmp_path, CFG, ALL)
+    marks = {"body_edited": "true", "summary_edited": "true"}
+    session.write_text(edit.set_keys(session.read_text(), marks))
+    process_session(session, tmp_path, CFG, ["tags"])
+    assert marks.items() <= _meta(session).items()
+    process_session(session, tmp_path, CFG, ["polish"])
+    assert "body_edited" not in _meta(session) and "summary_edited" in _meta(session)
+    process_session(session, tmp_path, CFG, ["summary"])
+    assert "summary_edited" not in _meta(session)
