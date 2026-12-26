@@ -31,7 +31,7 @@ Markdown file per recording session, plus a derived, fully-regenerated `index.md
 | **api-key** | 64 hex characters in the config folder (`MIC2MD_CONFIG_DIR`, `$XDG_CONFIG_HOME/mic2md` or `~/.config/mic2md`), mode 0600 | `settings.api_key`, first `mic2md web`; `settings.rotate_key` | `server.auth`, other programs that call the API |
 | **Search index** | SQLite FTS5 database per output folder in `~/.cache/mic2md/search/` (`settings.search_dir`), mode 0600: the text of every session, and times, size and inode of its files | `search.SearchIndex`, in the background from when `mic2md web` starts; only changed files are read again. Deleted by `mic2md reindex` | `GET /api/search` |
 | **ggml model file** | Binary `.bin` (quantized whisper.cpp weights), cached under `~/.cache/mic2md/models/` (or `MIC2MD_CACHE_DIR`/`XDG_CACHE_HOME`) | Downloaded from Hugging Face by `models.ensure_model`/`download` | `Transcriber.__init__` (via `pywhispercpp.Model`) |
-| **Meeting metadata** | `Meeting(title: str, participants: list[str])` | `meetings.current_meeting` (EventKit) or interactive `_ask` prompts | Front matter, `build_vocabulary`, `build_summary_messages` |
+| **Meeting metadata** | `Meeting(title: str, participants: list[str])` | `meetings.current_meetings` (EventKit) or interactive `_ask` prompts | Front matter, `build_vocabulary`, `build_summary_messages` |
 | **LLM chat messages** | `list[dict[str, str]]` (`role`, `content`) | `llm.build_messages`/`build_summary_messages`/`build_tags_messages` | `llm.chat` → Ollama `/api/chat`, `claude -p` stdin, or `copilot -p` argv |
 
 ## 2. Data access patterns
@@ -138,7 +138,7 @@ flowchart TD
     Mic[["Microphone\n(hardware)"]] -->|float32 samples| MicStream["MicStream\n(sounddevice callback)"]
     MicStream -->|30ms frames on queue.Queue| Segmenter["Segmenter\n(VAD: Silero or energy)"]
     Glossary["glossary.txt\n(terms, one per line)"] -.->|read_glossary| Vocabulary
-    Meeting["EventKit\n(meeting title + attendees)"] -.->|current_meeting| Vocabulary["build_vocabulary()\nWhisper prompt prefix"]
+    Meeting["EventKit\n(meeting title + attendees)"] -.->|current_meetings| Vocabulary["build_vocabulary()\nWhisper prompt prefix"]
     Vocabulary -.->|initial_prompt| Transcriber
     Segmenter -->|finished utterance\nnp.ndarray audio| Transcriber["Transcriber\n(whisper.cpp / pywhispercpp)"]
     Segmenter -->|in-progress buffer| PartialT["Transcriber (partial mode)\ngreedy, small audio_ctx"]

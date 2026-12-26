@@ -173,7 +173,6 @@ class MicStream:
         self.device = device
         self.sample_rate = sample_rate
         self.frames: queue.Queue[np.ndarray] = queue.Queue()
-        self.overflows = 0
         self._stream = None
         self.name = ""  # of the device that was opened
         # Set when the recording is stopped: from then on nothing that is heard is kept, however
@@ -181,8 +180,6 @@ class MicStream:
         self.muted = False
 
     def _callback(self, indata, frames, time_info, status) -> None:  # noqa: ARG002
-        if status and status.input_overflow:
-            self.overflows += 1
         if self.muted:
             return
         self.frames.put(indata[:, 0].copy())

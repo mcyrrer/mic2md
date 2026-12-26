@@ -85,7 +85,7 @@ stdin and read stderr.
   `write` (read, change, write back), so an edit never waits for a model.
 - **`meetings.py`** — Isolated EventKit integration (macOS Calendar). Finds the
   meeting "in progress" (with a 5-minute grace window before start) and its
-  attendees, exposed as a single `current_meeting()` call the CLI treats as
+  attendees, exposed as a single `current_meetings()` call the CLI treats as
   best-effort (any exception is caught and just produces an interactive prompt or
   empty metadata instead of blocking a recording).
 - **`index.py`** — Rebuilds `index.md` by scanning every session file's front matter

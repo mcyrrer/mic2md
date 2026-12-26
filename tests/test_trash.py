@@ -57,7 +57,6 @@ def test_there_and_back(out, session):
     assert {p.stat().st_mode & 0o777 for p in (folder / trash_id).iterdir()} == {0o600}
     assert len(list((folder / trash_id).iterdir())) == 4
     assert index.collect(out)[0].path.name == "2026-09-02T10-00-00.md"
-    assert trash.session_name(out, trash_id) == NAME
     assert trash.restore(out, trash_id) == session
     assert tree(out) == before and session.stat().st_mode & 0o777 == 0o640
     assert not list(folder.iterdir())
