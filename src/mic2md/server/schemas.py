@@ -222,6 +222,14 @@ class Request(BaseModel):
 Language = Literal["en", "sv"]
 
 
+class LlmShown(Request):
+    """Which LLM the user was told about, as `GET /api/status` has it."""
+
+    backend: Annotated[str, StringConstraints(max_length=50)]
+    model: Annotated[str, StringConstraints(max_length=500)]
+    llm_url: Annotated[str, StringConstraints(max_length=1000)]
+
+
 class NewRecording(Request):
     title: Name = ""
     participants: Annotated[list[Name], Field(max_length=200)] = []
@@ -233,6 +241,7 @@ class NewRecording(Request):
     allow_cloud: StrictBool = False
     use_llm: StrictBool = True
     cloud_shown: StrictBool
+    llm_shown: LlmShown | None = None  # required for a cloud
 
 
 class NewNote(Request):
@@ -247,6 +256,7 @@ class NewJob(Request):
     steps: Annotated[list[StepName], Field(min_length=1, max_length=4)]
     allow_cloud: StrictBool = False
     cloud_shown: StrictBool
+    llm_shown: LlmShown | None = None  # required for a cloud
     # Yes to losing your changes to what `polish` or `summary` replaces.
     replace_edited: StrictBool = False
 

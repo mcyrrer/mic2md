@@ -71,8 +71,15 @@ class Client(httpx.Client):
     def state(self):
         return self.get(CURRENT).json()
 
+    def seen(self):
+        """What the user is told about the LLM, as the page sends it."""
+        status = self.get("/api/status").json()
+        return {"llm_shown": {name: status[name] for name in ("backend", "model", "llm_url")}}
+
     def begin(self, **body):
         """Start recording, and wait until the microphone is open."""
+        if body.get("cloud_shown"):
+            body |= self.seen()
         r = self.post("/api/recordings", json={"cloud_shown": False, **body})
         assert r.status_code == 201, r.text
         self.wait_for("recording")
@@ -1050,6 +1057,7 @@ def test_consent_to_start(
 
     monkeypatch.setattr(llm, "is_remote_model", remote)
     body = {"sensitive": sensitive, "use_llm": use_llm, "cloud_shown": shown, "allow_cloud": allow}
+    body |= client.seen()
     r = client.post("/api/recordings", json=body)
     if code:
         assert error(r) == (409, code)
@@ -1114,10 +1122,37 @@ def test_process_asks_again(client, studio, ollama):
     body = {"steps": ["tags"], "cloud_shown": False}
     assert error(client.post(path, json=body)) == (409, "cloud_changed")
     body["cloud_shown"] = True
+    assert error(client.post(path, json=body | {"allow_cloud": True})) == (409, "cloud_changed")
+    body |= client.seen()
     assert error(client.post(path, json=body)) == (409, "cloud_consent_required")
     assert ollama.prompts == []
     job = client.post(path, json={**body, "allow_cloud": True}).json()
     assert client.job(job["id"])["status"] == "done" and len(ollama.prompts) == 1
+
+
+@pytest.mark.parametrize(
+    "change", [{"backend": "copilot"}, {"llm_model_claude": "opus"}, {"ollama_url": "http://b:1"}]
+)
+@pytest.mark.parametrize("what", ["process", "recordings"])
+def test_a_yes_is_for_the_service_that_was_named(serve, studio, change, what):
+    """The dialog said Claude; meanwhile another tab chose something else."""
+    preferences.change({"threshold": 0.01})
+    client = serve(settings=LiveSettings())
+    client.patch("/api/settings", json={"backend": "claude", "llm_model_claude": "sonnet"})
+    path = "/api/recordings"
+    body = {"cloud_shown": True, "allow_cloud": True, "sensitive": True, **client.seen()}
+    if what == "process":
+        client.begin(use_llm=False, cloud_shown=True)
+        studio.say("Not for others.")
+        client.lines(1)
+        path = f"/api/sessions/{client.finish()['session_id']}/process"
+        body = {"steps": ["tags"], **{k: v for k, v in body.items() if k != "sensitive"}}
+    preferences.change(change)
+    assert error(client.post(path, json=body)) == (409, "cloud_changed")
+    without = {k: v for k, v in body.items() if k != "llm_shown"}
+    assert error(client.post(path, json=without)) == (409, "cloud_changed")
+    assert client.state()["state"] in ("idle", "done")
+    assert client.get("/api/jobs").json()["items"] == []
 
 
 # --- stopping the server ---

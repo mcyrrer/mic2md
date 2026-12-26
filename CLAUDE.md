@@ -313,8 +313,8 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
 - **Stopping the server**: `lifecycle.on_stop(hook, essential=True)` is waited for however often Ctrl+C
   is pressed; saving a recording and ending the LLM steps is such a hook. SIGTERM and SIGHUP do the same.
   Every `StreamingResponse` goes through `lifecycle.stream`.
-- **Cloud in the server**: `CloudGuard.agree` compares `cloud_shown` with the truth and returns a `Consent`
-  for one backend, model and address. `JobManager` calls `verify` before every run; it raises `Refused` when
+- **Cloud in the server**: `CloudGuard.agree` compares `cloud_shown` and `llm_shown` (backend, model, address;
+  `process.asShown` in the UI) with the truth and returns a `Consent` for that one LLM. `JobManager` calls `verify` before every run; it raises `Refused` when
   the destination changed or can't be checked. Run LLM steps in the server only through `JobManager`.
 - **Cloud consent**: `pipeline.check_consent` decides, inside `process_session`; the commands
   ask `cli._may_send` first, so that you can say yes. For a sensitive session whose text would leave the computer (`llm.leaves_machine`: claude, copilot,

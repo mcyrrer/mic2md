@@ -249,6 +249,7 @@ class Fake:
             "backend": "ollama",
             "model": "qwen3.5:9b",
             "cloud": False,
+            "llm_url": "http://localhost:11434",
             "llm_ok": True,
             "llm_code": "",
             "llm_message": "",
@@ -401,7 +402,8 @@ class Fake:
         return self.snapshot()
 
     def check_cloud(self, sensitive: bool, body: dict[str, Any]) -> None:
-        if body["cloud_shown"] != self.status["cloud"]:
+        seen = {name: self.status[name] for name in ("backend", "model", "llm_url")}
+        if body["cloud_shown"] != self.status["cloud"] or body.get("llm_shown", seen) != seen:
             raise Problem(409, "cloud_changed", "Where the text goes has changed.")
         if sensitive and self.status["cloud"] and not body["allow_cloud"]:
             raise Problem(409, "cloud_consent_required", "The text would be sent to a cloud.")

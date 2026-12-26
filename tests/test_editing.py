@@ -316,7 +316,10 @@ def test_a_yes_for_an_ordinary_session_does_not_cover_a_sensitive_one(client, pa
         return real(*args, **kwargs)
 
     monkeypatch.setattr(llm, "check", check)
-    job = ended(client, process(client, path, "tags", cloud_shown=True, allow_cloud=True))
+    status = client.get("/api/status").json()
+    seen = {name: status[name] for name in ("backend", "model", "llm_url")}
+    yes = {"cloud_shown": True, "allow_cloud": True, "llm_shown": seen}
+    job = ended(client, process(client, path, "tags", **yes))
     assert job["error"]["code"] == "cloud_consent_required" and not sent
 
 

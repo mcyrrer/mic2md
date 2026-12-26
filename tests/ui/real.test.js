@@ -573,6 +573,57 @@ test("the timeline of a real session", async (page, server) => {
   await see(page, ".prose .on", "Nytt datum");
 });
 
+test("a yes to the cloud is for the service that was named, wherever it is given", async (page, server) => {
+  const call = async (method, url, body) => (await fetch(server.url + url, { method, headers: { Authorization: `Bearer ${server.key}`, "Content-Type": "application/json" }, body: JSON.stringify(body) })).json();
+  const choose = async (backend) => assert.equal((await call("PATCH", "/api/settings", { backend })).backend, backend);
+  const session = await importText(page, server, "Not for others.", { title: "Secret", sensitive: true });
+  const refused = "Where the text goes has changed";
+
+  await choose("claude");
+  await page.reload();
+  await see(page, "#mode", "Claude");
+  await page.click("#retry"); // a session page
+  await see(page, "dialog", "Claude");
+  await choose("copilot");
+  await page.click("dialog button[value=yes]");
+  await see(page, "#view", refused);
+  await see(page, "#mode", "Copilot");
+
+  await page.click("#more"); // "Process again"
+  await page.click("#do-process");
+  await see(page, "#step-where", "Copilot");
+  await page.click("dialog .pri");
+  await see(page, "[aria-labelledby=consent-title]", "Copilot");
+  await choose("claude");
+  await page.click("dialog button[value=yes]");
+  await see(page, "#view", refused);
+  await see(page, "#mode", "Claude");
+
+  await page.goto(`${server.url}/#spela-in`); // the recording form
+  await page.check("#f-sensitive");
+  await see(page, "#where", "Claude");
+  await page.click("#start");
+  await see(page, "dialog", "Claude");
+  await choose("copilot");
+  await page.click("dialog button[value=yes]");
+  await see(page, "#recform [role=alert]", refused);
+  await page.uncheck("#f-sensitive"); // also when nobody is asked
+  await see(page, "#where", "Copilot");
+  await choose("claude");
+  await page.click("#start");
+  await see(page, "#recform [role=alert]", refused);
+
+  await page.goto(`${server.url}/#importera`); // the import: the text is saved, but not sent
+  await see(page, "#i-where", "Claude");
+  await page.fill("#i-text", "Another text.");
+  await choose("copilot");
+  await page.click("#i-send");
+  await see(page, "#toast", refused);
+  assert.deepEqual((await server.api("/api/jobs")).items, []);
+  assert.equal((await server.api("/api/recordings/current")).state, "idle");
+  assert.equal((await server.api(`/api/sessions/${session.id}`)).job, null);
+}, { noise: ["409"] });
+
 const TABS = ["sammanfattning", "putsad", "original", "anteckningar"];
 
 /** One session in each state that a page can meet: {name: [id, the tabs with an edit button]}. */

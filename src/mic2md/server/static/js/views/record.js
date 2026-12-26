@@ -4,7 +4,7 @@ import { fill, h, icon, keepFocus } from "../dom.js";
 import { clock, marked, number } from "../format.js";
 import { lang, plural, t } from "../i18n.js";
 import * as notes from "../notes.js";
-import { askCloudConsent, whereText } from "../process.js";
+import { askCloudConsent, asShown, whereText } from "../process.js";
 import { focusHeading, sessionHash } from "../router.js";
 import * as shell from "../shell.js";
 import { tagPicker } from "../tags.js";
@@ -92,7 +92,7 @@ async function startRecording(body, shown) {
     if (!status) return t("status_unknown");
     if (status.cloud) return t("status_check"); // the form has only just said so
   }
-  const send = (consent) => post("/api/recordings", { ...body, allow_cloud: false, use_llm: true, cloud_shown: status.cloud, ...consent });
+  const send = (consent) => post("/api/recordings", { ...body, allow_cloud: false, use_llm: true, ...asShown(status), ...consent });
   const ask = async () => ({ yes: { allow_cloud: true }, plain: { use_llm: false }, no: null })[await askCloudConsent(status, { plain: true })];
   try {
     let consent = {};

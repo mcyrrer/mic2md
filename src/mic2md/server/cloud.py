@@ -8,8 +8,9 @@ from dataclasses import dataclass
 
 from mic2md import llm
 from mic2md.pipeline import LlmConfig
+from mic2md.preferences import shown_url
 from mic2md.server.errors import ApiError, llm_problem
-from mic2md.server.schemas import ErrorDetail
+from mic2md.server.schemas import ErrorDetail, LlmShown
 
 
 @dataclass(frozen=True)
@@ -50,17 +51,30 @@ class CloudGuard:
         except llm.LLMError:
             return None
 
-    def agree(self, *, shown: bool, allow_cloud: bool, sensitive: bool) -> Consent:
+    def agree(
+        self, *, shown: bool, seen: LlmShown | None, allow_cloud: bool, sensitive: bool
+    ) -> Consent:
         """Check a request before anything is done; ApiError if the user has to be asked (again).
+
+        ``shown``: whether the user was told that the text leaves the computer. ``seen``: the LLM
+        that the user was told about. The settings may have changed since, in another tab or a
+        terminal, so a yes to a cloud must say which one it was about.
 
         When it can't be found out where a model runs, the status says "local", so that is no
         change; but a sensitive text then needs a yes, and :meth:`verify` sends nothing."""
         cfg = self.config()
         leaves = self.leaves(cfg)
-        if shown != (leaves is True):
+        if seen is None:  # fine for an LLM on this computer
+            right = not shown and not (allow_cloud and leaves is None)
+        else:
+            now = (cfg.backend, cfg.model, shown_url(cfg.url))
+            right = (seen.backend, seen.model, seen.llm_url) == now
+        if shown != (leaves is True) or not right:
             self._on_changed()
             raise ApiError(
-                409, "cloud_changed", "Whether the text leaves this computer is not as shown."
+                409,
+                "cloud_changed",
+                "Where the text goes is not as shown, or llm_shown is missing for a cloud.",
             )
         if sensitive and leaves is not False and not allow_cloud:
             raise ApiError(

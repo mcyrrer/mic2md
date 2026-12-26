@@ -340,6 +340,7 @@ def create_router(
         _refuse_edited(data, body)
         consent = jobs.guard.agree(
             shown=body.cloud_shown,
+            seen=body.llm_shown,
             allow_cloud=body.allow_cloud,
             sensitive=store.is_sensitive(data),
         )

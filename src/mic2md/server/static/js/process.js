@@ -157,11 +157,18 @@ export async function chooseSteps(session) {
 export const whereText = (status, cloud = "where_cloud") => (!status ? t("mode_unknown")
   : [t(status.cloud ? cloud : "before_local", { backend: destination(status) }), status.backend === "copilot" && t("copilot_text")].filter(Boolean).join(" "));
 
+/** What the user was told, for the server to compare with what is true when the call arrives. */
+export const asShown = ({ cloud, backend, model, llm_url }) => ({ cloud_shown: cloud, llm_shown: { backend, model, llm_url } });
+
 /** Start steps: those it needs, or `choice`. Resolves to a Job, a message (string), or null for "no". */
 export async function startSteps(session, choice = null) {
-  const status = choice?.status ?? currentStatus() ?? (await refreshStatus());
-  if (!status) return t("status_unknown");
-  const body = { steps: choice?.steps ?? stepsFor(session), allow_cloud: false, cloud_shown: status.cloud };
+  let status = choice ? choice.status : currentStatus();
+  if (!status) {
+    status = await refreshStatus();
+    if (!status) return t("status_unknown");
+    if (status.cloud) return t("status_check"); // the user has only just been told
+  }
+  const body = { steps: choice?.steps ?? stepsFor(session), allow_cloud: false, ...asShown(status) };
   try {
     for (;;) {
       try {

@@ -57,7 +57,7 @@ Refused with 403, also with a valid key:
 | `duplicate_id` | 409 | Two files have this id. The message says what to do; `mic2md reindex` doesn't solve it |
 | `already_recording` | 409 | A recording is in progress or being processed, here or in a terminal |
 | `not_recording` | 409 | There is nothing to stop or to add a note to |
-| `cloud_changed` | 409 | `cloud_shown` is not what is true now. Read `GET /api/status` again |
+| `cloud_changed` | 409 | `cloud_shown` or `llm_shown` is not what is true now, or `llm_shown` is missing for a cloud. Read `GET /api/status` again |
 | `cloud_consent_required` | 409 | The session is sensitive and its text would leave the computer, or that can't be checked |
 | `conflict` | 409 | The session changed since you read it; it is already being processed (`process`); an id to restore is taken; or the server is stopping |
 | `busy` | 409 | An edit or deletion: the session is being recorded or processed, here or in a terminal. Try again when that is done |
@@ -258,6 +258,7 @@ A new one can start as soon as the last one is `done`: the LLM steps wait in a q
 | Field | |
 |---|---|
 | `cloud_shown` | Required. Whether you think that the text leaves the computer (`cloud` in `/api/status`). If that is wrong, nothing happens and the answer is `cloud_changed` |
+| `llm_shown` | `{backend, model, llm_url}`: the LLM you mean, copied from `/api/status`. If another one is in use, nothing happens and the answer is `cloud_changed`. Required when the text leaves the computer, or with `allow_cloud` when that can't be checked |
 | `title` | At most 200 characters |
 | `participants` | At most 200 names of at most 200 characters |
 | `type` | `meeting` (default) or `thoughts` |
@@ -325,7 +326,7 @@ model loads or is downloaded, this cancels: the recording ends as `done` without
 ### `POST /api/sessions/{id}/process`
 
 `{"steps": ["polish", "tags", "actions", "summary"], "cloud_shown": false, "allow_cloud": false}` runs LLM steps on a
-session, in the order given; `failed_steps` lists the ones to run again. Answers 202 with a job:
+session, in the order given (`llm_shown`: as for `POST /api/recordings`); `failed_steps` lists the ones to run again. Answers 202 with a job:
 `{id, session_id, status, steps, error}`, where `status` is `waiting`,
 `running`, `done`, `failed` or `cancelled`. Jobs run one at a time, in order, and a session has at most one.
 One whose file another program is working on lets the others pass. The steps are listed in `failed:` in

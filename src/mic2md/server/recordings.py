@@ -194,6 +194,7 @@ class RecordingManager:
         self._refuse_if_busy()  # before the check of the LLM, which can take seconds
         consent = self.guard.agree(
             shown=body.cloud_shown,
+            seen=body.llm_shown,
             allow_cloud=body.allow_cloud,
             sensitive=body.sensitive and body.use_llm,
         )

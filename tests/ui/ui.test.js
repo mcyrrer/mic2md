@@ -54,6 +54,10 @@ const shot = async (page, name) => {
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const refocus = (page) => page.evaluate(() => dispatchEvent(new Event("focus")));
 const sentNotes = async () => (await calls("POST", "/api/recordings/current/notes")).map((r) => r.body.text);
+const llmShown = async () => {
+  const { backend, model, llm_url } = await (await fetch(`${base}/api/status`)).json();
+  return { backend, model, llm_url };
+};
 const CLOUD = { status: { cloud: true, backend: "claude", model: "sonnet" } };
 async function startRecording(page, title = "Provmöte") {
   await open(page, "#spela-in");
@@ -87,7 +91,7 @@ test("a failed run can be retried", async (page) => {
   await row.locator("button").click();
   await see(page, `[data-id="${BUDGET}"]`, "Bearbetar texten");
   const [call] = await calls("POST", `/api/sessions/${BUDGET}/process`);
-  assert.deepEqual(call.body, { steps: ["polish", "tags", "actions", "summary"], allow_cloud: false, cloud_shown: false });
+  assert.deepEqual(call.body, { steps: ["polish", "tags", "actions", "summary"], allow_cloud: false, cloud_shown: false, llm_shown: await llmShown() });
   await eventually(async () => assert.equal(await cmd("jobs"), 1));
   await cmd("job", { status: "done" });
   await eventually(async () => assert.ok(!(await row.innerText()).includes("misslyckades")));
@@ -244,7 +248,7 @@ test("record, take notes, stop and land on the session", async (page) => {
   const [call] = await calls("POST", "/api/recordings");
   assert.deepEqual(call.body, {
     title: "Planering av release 2.4", participants: ["Anna Berg", "Lund, Erik"], type: "meeting", language: "sv",
-    device: "3:USB-mikrofon", tags: ["kund"], sensitive: false, allow_cloud: false, use_llm: true, cloud_shown: false,
+    device: "3:USB-mikrofon", tags: ["kund"], sensitive: false, allow_cloud: false, use_llm: true, cloud_shown: false, llm_shown: await llmShown(),
   });
   await see(page, "#recbtn", "Inspelning pågår");
   await eventually(async () => assert.equal(await cmd("streams"), 1));
@@ -808,7 +812,7 @@ test("a cloud state that changed needs a new click", async (page) => {
   await see(page, "#where", "Texten bearbetas på den här datorn.");
   await cmd("set", CLOUD);
   await page.click("#start");
-  await see(page, "#recform [role=alert]", "Det har ändrats om texten lämnar datorn");
+  await see(page, "#recform [role=alert]", "Det har ändrats vart texten skickas");
   await see(page, "#where", "Texten skickas till Claude (moln), sonnet");
   await see(page, "#mode.cloud", "Claude");
   assert.equal(await page.locator("#stage").count(), 0);

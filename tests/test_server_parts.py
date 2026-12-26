@@ -13,9 +13,9 @@ from mic2md import actions, cli, engine, index, llm
 from mic2md.pipeline import LlmConfig
 from mic2md.server import inputs, recordings
 from mic2md.server.cloud import CloudGuard, Refused
-from mic2md.server.errors import MAX_ERROR_CHARS, llm_problem, public_text
+from mic2md.server.errors import MAX_ERROR_CHARS, ApiError, llm_problem, public_text
 from mic2md.server.feed import Feed, parse_id
-from mic2md.server.schemas import PartialEvent, Recording
+from mic2md.server.schemas import LlmShown, PartialEvent, Recording
 from mic2md.writer import SessionWriter
 
 
@@ -134,7 +134,8 @@ def test_consent_holds_for_one_destination(monkeypatch, accepted, now, allowed):
 
     monkeypatch.setattr(llm, "is_remote_model", remote)
     guard = CloudGuard(lambda: LlmConfig(*current[0][:2]), check_llm=lambda *a, **k: None)
-    consent = guard.agree(shown=accepted[2], allow_cloud=accepted[2], sensitive=True)
+    seen = LlmShown(backend=accepted[0], model=accepted[1], llm_url=llm.DEFAULT_URL)
+    consent = guard.agree(shown=accepted[2], seen=seen, allow_cloud=accepted[2], sensitive=True)
     current[0] = now
     if allowed:
         cfg, allow_cloud = guard.verify(consent)
@@ -142,6 +143,49 @@ def test_consent_holds_for_one_destination(monkeypatch, accepted, now, allowed):
     else:
         with pytest.raises(Refused):
             guard.verify(consent)
+
+
+SEEN = {"backend": "ollama", "model": "a", "llm_url": "http://box:11434/…"}
+
+
+@pytest.mark.parametrize(
+    "changes, code",
+    [
+        ({}, None),
+        ({"backend": "claude"}, "cloud_changed"),
+        ({"model": "b"}, "cloud_changed"),
+        ({"llm_url": "http://other:11434/…"}, "cloud_changed"),
+        (None, "cloud_changed"),
+    ],
+)
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_consent_is_for_the_llm_that_was_shown(changes, code, sensitive):
+    cfg = LlmConfig("ollama", "a", "http://me:pw@box:11434/path")
+    told = []
+    guard = CloudGuard(lambda: cfg, on_changed=lambda: told.append(1))
+    seen = None if changes is None else LlmShown(**SEEN | changes)
+    if code is None:
+        consent = guard.agree(shown=True, seen=seen, allow_cloud=True, sensitive=sensitive)
+        assert consent.cfg == cfg and consent.cloud
+        return
+    with pytest.raises(ApiError) as e:
+        guard.agree(shown=True, seen=seen, allow_cloud=True, sensitive=sensitive)
+    assert (e.value.status, e.value.code) == (409, code) and told
+    assert "box" not in e.value.message and "other" not in e.value.message
+
+
+@pytest.mark.parametrize("allow", [False, True])
+def test_consent_when_it_is_unknown_where_the_model_runs(monkeypatch, allow):
+    def remote(url, model, timeout=0):
+        raise llm.LLMError("no answer")
+
+    monkeypatch.setattr(llm, "is_remote_model", remote)
+    guard = CloudGuard(lambda: LlmConfig("ollama", "a"))
+    if allow:  # this yes would cover a cloud, so it must say which
+        with pytest.raises(ApiError):
+            guard.agree(shown=False, seen=None, allow_cloud=True, sensitive=False)
+    else:
+        assert not guard.agree(shown=False, seen=None, allow_cloud=False, sensitive=False).cloud
 
 
 def test_calendar_that_never_answers():
