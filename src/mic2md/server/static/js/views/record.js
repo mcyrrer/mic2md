@@ -19,6 +19,7 @@ const emptyForm = () => ({
   event: null, // the chosen calendar event
   noEvent: false, // "none of these" was chosen
   type: form?.type ?? "meeting", language: form?.language ?? null, device: form?.device ?? null,
+  chosen: form?.chosen ?? {}, // {type, language}: chosen here, so the settings don't count
 });
 let form = null;
 let starting = null; // promise of a message while a start is on its way
@@ -145,10 +146,12 @@ function showForm(page, message) {
   };
   const type = select("f-type", [["meeting", t("type_meeting")], ["thoughts", t("type_thoughts")]], form.type, (value) => {
     form.type = value;
+    form.chosen.type = true;
     showType();
   });
   const language = select("f-lang", [["sv", t("lang_sv")], ["en", t("lang_en")]], form.language, (value) => {
     form.language = value;
+    form.chosen.language = true;
     lastLanguage(value);
     showModel();
   });
@@ -181,13 +184,25 @@ function showForm(page, message) {
         h("div", { class: "field w" }, h("label", { for: "f-mic" }, t("microphone")), mic, micHelp),
         h("label", { class: "ck w" }, sensitive, t("sensitive")),
         h("div", { class: "w stack" }, problem, h("div", null, start))),
-      h("div", { class: "stack" }, h("h2", null, t("before_title")), h("p", null, t("before_tell")), h("p", null, t("before_saved")), where)));
+      h("div", { class: "stack" }, h("h2", null, t("before_title")), h("p", null, t("before_tell")), h("p", null, t("before_saved")), where, h("p", null, h("a", { href: "#installningar" }, t("change_where"))))));
 
   showType();
+  loadDefaults();
   loadDevices();
   loadCalendar();
   loadModels();
   if (starting) wait();
+
+  /** Language and type from the settings, unless they were chosen here. */
+  async function loadDefaults() {
+    const saved = await get("/api/settings", { signal: ctx.signal }).catch(() => ({}));
+    if (ctx.left) return;
+    if (saved.type && !form.chosen.type) type.value = form.type = saved.type;
+    // Without a saved one, the last one used here is a better guess than the program's default.
+    if (saved.language && saved.sources?.language !== "default" && !form.chosen.language) language.value = form.language = saved.language;
+    showType();
+    showModel();
+  }
 
   // The model for speech recognition is large, so say if it has to be fetched first.
   let models = [];

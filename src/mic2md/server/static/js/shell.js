@@ -1,8 +1,9 @@
 // Menu, the local/cloud sign, messages at the bottom, and what is known about the server's state:
 // its status, the current recording and the jobs. Views hear about changes through events on window:
 // "mic2md:status", "mic2md:recording" (one has started; detail is the Recording), "mic2md:state"
-// (it has another state), "mic2md:jobs" (others run or wait) and "mic2md:sessions" (the list may
-// have changed).
+// (it has another state), "mic2md:jobs" (others run or wait), "mic2md:sessions" (the list may
+// have changed), "mic2md:session" (one has; detail is its id) and "mic2md:moved" ({from, to}: one has
+// a new id).
 import { errorText, get } from "./api.js";
 import { fill, h, icon } from "./dom.js";
 import { destination } from "./format.js";
@@ -17,13 +18,18 @@ const POLL_MS = 5000; // while something goes on
 const IDLE_MS = 15000; // a recording can start in another tab
 
 // Menu entries. Add one here when its view works.
-const MENU = [{ hash: "#oversikt", name: "overview", icon: "home" }];
+const MENU = [
+  { hash: "#oversikt", name: "overview", icon: "home" },
+  { hash: "#ordlista", name: "glossary", icon: "book" },
+  { hash: "#installningar", name: "settings", icon: "gear" },
+];
 
 let status = null; // null: not known (yet)
 let statusFailed = false;
 let recording = null; // the last Recording heard of
 let streaming = false; // the recording view hears about it as it happens
 let jobs = []; // that run or wait
+let printing = ""; // the title while a page is printed: the browser suggests it as file name
 let pageName = "";
 let route = null;
 let on = null; // {languageChanged(), sameRoute()}
@@ -44,7 +50,13 @@ export const jobOf = (id) => jobs.find((job) => job.session_id === id);
 export function pageTitle(text = pageName) {
   pageName = text;
   const title = [text, "mic2md"].filter(Boolean).join(" – ");
-  document.title = recording?.state === "recording" ? `● ${title}` : title;
+  document.title = printing || (recording?.state === "recording" ? `● ${title}` : title);
+}
+
+/** Give what is printed a title of its own; "" takes it away again. */
+export function printTitle(text) {
+  printing = text;
+  pageTitle();
 }
 
 // ---------------------------------------------------------------- menu
@@ -234,11 +246,12 @@ function closeToast() {
 }
 
 /** A short message at the bottom. Text the user wrote belongs in notes.js, not here. */
-export function toast(message, { href } = {}) {
+export function toast(message, { href, action } = {}) {
   const el = document.getElementById("toast");
   const close = closeToast;
   clearTimeout(hide);
-  fill(el, h("span", null, message), href && h("a", { href, onclick: close }, t("open")),
+  fill(el, h("span", null, message),
+    action && h("button", { type: "button", id: "toast-action", class: "txt", onclick: () => { close(); action.run(); } }, action.text), href && h("a", { href, onclick: close }, t("open")),
     h("button", { type: "button", class: "txt", onclick: close }, t("close")));
   hide = setTimeout(close, 8000);
 }

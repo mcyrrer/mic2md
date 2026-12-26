@@ -1,11 +1,15 @@
 import { get, hooks } from "./api.js";
 import { fill, h } from "./dom.js";
 import { hasStoredLanguage, lang, setLanguage, t } from "./i18n.js";
+import "./strings-manage.js";
 import { focusHeading, Router } from "./router.js";
 import * as shell from "./shell.js";
+import glossary from "./views/glossary.js";
+import importing from "./views/import.js";
 import overview from "./views/overview.js";
 import record from "./views/record.js";
 import session from "./views/session.js";
+import settings from "./views/settings.js";
 
 const TABS = ["sammanfattning", "putsad", "original", "anteckningar"];
 
@@ -18,6 +22,9 @@ const ROUTES = [
     match: (path, query) => (path === "" || path === "oversikt") && { type: TYPES.includes(query.get("type")) ? query.get("type") : "", tag: query.get("tag") ?? "" },
   },
   { name: "record", view: record, match: (path) => path === "spela-in" && {} },
+  { name: "import", nav: "overview", view: importing, match: (path) => path === "importera" && {} },
+  { name: "glossary", view: glossary, match: (path) => path === "ordlista" && {} },
+  { name: "settings", view: settings, match: (path) => path === "installningar" && {} },
   {
     name: "session", nav: "overview", view: session,
     match: (path) => {

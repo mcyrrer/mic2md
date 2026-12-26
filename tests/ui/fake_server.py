@@ -3,7 +3,7 @@
     python tests/ui/fake_server.py --demo      # click around with a simulated recording
 
 It serves the UI's static files and the calls in docs/superpowers/plans/2026-12-25-web-ui.md that
-items 9 to 11 use, with that plan's headers. Everything is kept in memory. ``ui.test.js`` steers it
+the UI uses, with that plan's headers. Everything is kept in memory. ``ui.test.js`` steers it
 through ``POST /__test/<command>``: see ``Fake.command``.
 """
 
@@ -18,10 +18,11 @@ import sys
 import threading
 import time
 from datetime import datetime
+from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 STATIC = Path(__file__).resolve().parents[2] / "src" / "mic2md" / "server" / "static"
 TYPES = {
@@ -37,9 +38,22 @@ CSP = (
     "img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; "
     "frame-ancestors 'none'"
 )
-SETTABLE = {"signed_in", "sessions", "tags", "status", "calendar", "devices", "recording", "models"}
+SETTABLE = {
+    "signed_in",
+    "sessions",
+    "tags",
+    "status",
+    "calendar",
+    "devices",
+    "recording",
+    "models",
+    "settings",
+    "glossary",
+    "templates",
+}
 ACTIVE = {"loading", "recording", "finishing"}
 BUSY = {"waiting", "running"}
+BUILTIN = "Executive summary\n   Max 3 bullet points.\n\n2. Open questions"
 HOSTILE = '<img src=x onerror="window.pwned=1"><script>window.pwned=1</script>'
 
 
@@ -72,6 +86,9 @@ def session(id: str, title: str, **changes: Any) -> dict[str, Any]:
         "llm_model": "qwen3.5:9b",
         "summary_model": "qwen3.5:9b",
         "whisper_model": "large",
+        "summary_edited": False,
+        "body_edited": False,
+        "name_shows_title": False,
         "missing": 0,
         "unsaved": [],
         "job": None,
@@ -90,6 +107,8 @@ def sample_sessions() -> list[dict[str, Any]]:
             "Releaseplanering 2.4",
             tags=["release-2-4", "inloggning", "dokumentation"],
             open_actions=2,
+            summary="## Det viktigaste\n\n- Version 2.4 släpps den 14 januari.",
+            body_markdown="# Releaseplanering 2.4\n\nIdag ska vi prata om releasen av 2.4.",
             summary_html="<h2>Det viktigaste</h2>\n<ul>\n<li>Version 2.4 släpps den 14 januari, en "
             "vecka senare än planerat.</li>\n<li>Inloggningsfelet måste vara löst innan "
             "testperioden börjar.</li>\n</ul>\n<h2>Öppna frågor</h2>\n<table>\n<thead><tr>"
@@ -167,6 +186,7 @@ def sample_sessions() -> list[dict[str, Any]]:
             has_summary=False,
             failed_steps=["polish", "tags", "actions", "summary"],
             body_html="<p>[00:00:20] Okej budgeten för första kvartalet</p>\n",
+            body_markdown="[00:00:20] Okej budgeten för första kvartalet(?), vi ligger lite över.",
             original=[
                 line(20, "Okej budgeten för första kvartalet, vi ligger lite över.", "kvartalet")
             ],
@@ -239,8 +259,31 @@ class Fake:
             "llm_ok": True,
             "llm_code": "",
             "llm_message": "",
+            "problems": [],
             "unsaved": [],
         }
+        self.settings: dict[str, Any] = {
+            "language": "en", "type": "meeting", "whisper_model_en": None, "whisper_model_sv": None,
+            "device": None, "vad": "silero", "threshold": None, "silence_ms": 700, "beam_size": 5,
+            "calendar": True, "backend": "ollama", "llm_model_ollama": None,
+            "llm_model_claude": None, "llm_model_copilot": None,
+            "ollama_url": "http://localhost:11434", "keep_raw": True, "ui_language": None,
+            "sources": {"language": "default"}, "locked": {"ollama_url": "key"}, "problems": [],
+            "choices": {
+                "language": ["en", "sv"], "type": ["meeting", "thoughts"],
+                "whisper_model_en": ["base.en", "large-v3-turbo"],
+                "whisper_model_sv": ["small", "large"], "vad": ["silero", "energy"],
+                "backend": ["ollama", "claude", "copilot"], "ui_language": ["sv", "en"],
+            },
+        }  # fmt: skip
+        self.glossary: dict[str, Any] = {
+            "text": "# Produkter\nmic2md\nKB-Whisper\n", "revision": "g1", "editable": True,
+        }  # fmt: skip
+        self.templates = {
+            kind: {"text": BUILTIN, "builtin": True, "problem": None}
+            for kind in ("meeting", "thoughts")
+        }
+        self.trash: dict[str, dict[str, Any]] = {}
         self.models = [
             {"language": "en", "name": "large-v3-turbo", "size_mb": 570, "downloaded": True},
             {"language": "sv", "name": "large", "size_mb": 1080, "downloaded": True},
@@ -301,6 +344,8 @@ class Fake:
                 self.finish_job(data["status"], data.get("error"))
         elif name == "jobs":
             return len(self.jobs)
+        elif name == "edit":  # somebody changes the file: {"id": …, "title": …}
+            self.find(data["id"]).update(data)
         elif name == "requests":
             return self.requests
         return {}
@@ -439,6 +484,9 @@ class Fake:
     def process(self, id: str, body: dict[str, Any]) -> dict[str, Any]:
         found = self.find(id)
         self.check_cloud(found["sensitive"], body)
+        edited = {"polish": found["body_edited"], "summary": found["summary_edited"]}
+        if not body.get("replace_edited") and any(edited.get(step) for step in body["steps"]):
+            raise Problem(409, "edited", "You have changed what this would replace.")
         return self.new_job(id, body["steps"])
 
     def new_job(self, id: str, names: list[str]) -> dict[str, Any]:
@@ -491,6 +539,103 @@ class Fake:
                 "body_html": "<p>Budgeten för första kvartalet ligger lite över.</p>\n",
             }
 
+    # -- changing ---------------------------------------------------------------------------
+
+    def change(self, id: str, body: dict[str, Any]) -> dict[str, Any]:
+        found = self.find(id)
+        changes = {k: v for k, v in body.items() if k != "revision" and v is not None}
+        if found["job"] and found["job"]["status"] in BUSY and changes.keys() & {"body", "summary"}:
+            raise Problem(409, "busy", "The session is being processed.")
+        if body["revision"] != revision(found):
+            raise Problem(409, "conflict", "The session was changed.")
+        for name, value in changes.items():
+            if name == "body":
+                if not value.strip():
+                    raise Problem(422, "invalid", "body: There is no text.")
+                found |= {"body_markdown": value.strip(), "body_html": html(value)}
+                found["body_edited"] = found["polished"]
+                if not found["polished"]:
+                    found["original"] = [line(None, text) for text in value.splitlines() if text]
+            elif name == "summary":
+                found |= {"summary": value.strip() or None, "has_summary": bool(value.strip())}
+                found["summary_html"] = html(value) if value.strip() else None
+                found["summary_edited"] = bool(value.strip())
+            else:
+                found[name] = value
+        if changes.get("sensitive"):
+            if found["job"] and found["job"]["status"] in BUSY:
+                self.cancel_job(found["job"]["id"])
+            if not found["name_shows_title"]:  # the test says that the file is in use
+                found["id"] = id[:19]
+        return found
+
+    def delete(self, id: str, shown: str) -> dict[str, Any]:
+        found = self.find(id)
+        if shown != revision(found):
+            raise Problem(409, "conflict", "The session was changed.")
+        self.sessions.remove(found)
+        trash_id = f"t{len(self.trash) + 1}"
+        self.trash[trash_id] = found
+        return {"trash_id": trash_id}
+
+    def restore(self, trash_id: str) -> dict[str, Any]:
+        if trash_id not in self.trash:
+            raise Problem(404, "not_found", "The trash doesn't have it.")
+        if any(s["id"] == self.trash[trash_id]["id"] for s in self.sessions):
+            raise Problem(409, "conflict", "Another session has this id.")
+        found = self.trash.pop(trash_id)
+        self.sessions.append(found)
+        self.sessions.sort(key=lambda s: s["id"], reverse=True)
+        return found
+
+    def import_text(self, body: dict[str, Any]) -> dict[str, Any]:
+        if re.search(r"^date: *(?!\d{4})\S", body["text"], re.M) and not body["started"]:
+            raise Problem(422, "invalid_date", "The date can't be read.")
+        id = datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
+        keys = ("title", "participants", "tags", "sensitive")
+        new = session(
+            id,
+            polished=False,
+            has_summary=False,
+            duration=None,
+            type=body["type"] or "meeting",
+            language=body["language"] or "en",
+            body_markdown=body["text"],
+            body_html=html(body["text"]),
+            original=[line(None, text) for text in body["text"].splitlines() if text.strip()],
+            **{k: body[k] for k in keys},
+        )
+        self.sessions.insert(0, new)
+        return new
+
+    def set_settings(self, changes: dict[str, Any]) -> dict[str, Any]:
+        for name in changes:
+            if name in self.settings["locked"]:
+                raise Problem(409, "locked", "Decided when the server was started.")
+        if isinstance(changes.get("beam_size"), int) and not 1 <= changes["beam_size"] <= 20:
+            raise Problem(422, "invalid", "beam_size: use a whole number from 1 to 20.")
+        self.settings |= changes
+        backend = self.settings["backend"]
+        model = self.settings[f"llm_model_{backend}"]
+        usual = {"ollama": "qwen3.5:9b", "claude": "sonnet", "copilot": ""}[backend]
+        cloud = backend != "ollama" or bool(model and model.endswith("cloud"))
+        self.status |= {"backend": backend, "model": model or usual, "cloud": cloud}
+        return self.settings
+
+    def set_glossary(self, body: dict[str, Any]) -> dict[str, Any]:
+        if body["revision"] != self.glossary["revision"]:
+            raise Problem(409, "conflict", "The glossary was changed.")
+        if any(len(term) > 100 for term in body["text"].splitlines()):
+            raise Problem(422, "invalid", "text: a term is too long.")
+        self.glossary |= {"text": body["text"], "revision": f"g{len(self.requests)}"}
+        return self.glossary
+
+    def set_template(self, kind: str, text: str) -> dict[str, Any]:
+        if not text.strip() or len(text) > 4000:
+            raise Problem(422, "invalid", "text: The instructions are empty or too long.")
+        self.templates[kind] = {"text": text.strip(), "builtin": text == BUILTIN, "problem": None}
+        return self.templates[kind]
+
     def find(self, id: str) -> dict[str, Any]:
         found = [s for s in self.sessions if s["id"] == id]
         if len(found) > 1:
@@ -498,6 +643,16 @@ class Fake:
         if found:
             return found[0]
         raise Problem(404, "not_found", "No such session.")
+
+
+def revision(full: dict[str, Any]) -> str:
+    text = json.dumps({k: v for k, v in full.items() if k != "job"}, sort_keys=True)
+    return str(hash(text))
+
+
+def html(text: str) -> str:
+    """Not Markdown, but as harmless as what the server gives."""
+    return "".join(f"<p>{escape(part)}</p>\n" for part in text.split("\n\n") if part.strip())
 
 
 ITEM_KEYS = [
@@ -535,9 +690,15 @@ def answer(fake: Fake, method: str, path: str, query: dict[str, str], body: Any)
         page = items[offset : offset + int(query.get("limit", 50))]
         return 200, {"total": len(items), "items": page}
     if m := re.fullmatch(r"/api/sessions/([^/]+)", path):
-        found = fake.find(m[1])
-        text = json.dumps({k: v for k, v in found.items() if k != "job"})
-        return 200, found | {"revision": str(hash(text))}
+        if method == "DELETE":
+            return 200, fake.delete(m[1], query["revision"])
+        found = fake.change(m[1], body) if method == "PATCH" else fake.find(m[1])
+        return 200, found | {"revision": revision(found)}
+    if (m := re.fullmatch(r"/api/trash/([^/]+)/restore", path)) and method == "POST":
+        return 200, fake.restore(m[1])
+    if (method, path) == ("POST", "/api/import"):
+        found = fake.import_text(body)
+        return 201, found | {"revision": revision(found)}
     if (m := re.fullmatch(r"/api/sessions/([^/]+)/process", path)) and method == "POST":
         return 202, fake.process(m[1], body)
     if (m := re.fullmatch(r"/api/sessions/([^/]+)/notes", path)) and method == "POST":
@@ -574,8 +735,16 @@ def answer(fake: Fake, method: str, path: str, query: dict[str, str], body: Any)
         return 201, fake.add_note(body["text"], body.get("session_id"))
     if (method, path) == ("POST", "/api/recordings/current/stop"):
         return 202, fake.stop()
-    if (method, path) == ("GET", "/api/settings"):
-        return 200, {}
+    if path == "/api/settings":
+        return 200, fake.set_settings(body) if method == "PATCH" else fake.settings
+    if path == "/api/glossary":
+        return 200, fake.set_glossary(body) if method == "PUT" else fake.glossary
+    if m := re.fullmatch(r"/api/templates/(meeting|thoughts)", path):
+        if method == "GET":
+            return 200, fake.templates[m[1]]
+        return 200, fake.set_template(m[1], BUILTIN if method == "DELETE" else body["text"])
+    if (method, path) == ("POST", "/api/key/rotate"):
+        return 200, {"key": None}
     raise Problem(404, "not_found", "No such call.")
 
 
@@ -610,7 +779,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        self.handle_call("POST", json.loads(raw or b"{}"))
+        self.handle_call(self.command, json.loads(raw or b"{}"))
+
+    def do_PATCH(self) -> None:
+        self.do_POST()
+
+    def do_PUT(self) -> None:
+        self.do_POST()
+
+    def do_DELETE(self) -> None:
+        self.do_POST()
 
     def handle_call(self, method: str, body: Any) -> None:
         url = urlsplit(self.path)
@@ -647,10 +825,13 @@ class Handler(BaseHTTPRequestHandler):
                 )
             if not fake.signed_in:
                 raise Problem(401, "unauthorized", "Open the page with mic2md web.")
-            if method == "POST" and self.headers.get("X-Mic2md") != "1":
+            if method != "GET" and self.headers.get("X-Mic2md") != "1":
                 raise Problem(403, "forbidden", "The X-Mic2md header is missing.")
             if path == "/api/recordings/current/events":
                 return self.stream()
+            if m := re.fullmatch(r"/api/sessions/([^/]+)/export", path):
+                with fake.lock:
+                    return self.send_export(fake.find(m[1]), query)
             with fake.lock:
                 status, data = answer(fake, method, path, query, body)
                 data = copy.deepcopy(data)
@@ -658,6 +839,26 @@ class Handler(BaseHTTPRequestHandler):
         except Problem as problem:
             error = {"code": problem.code, "message": problem.message}
             self.send_json(problem.status, {"error": error})
+
+    def send_export(self, found: dict[str, Any], query: dict[str, str]) -> None:
+        """The real export is made by server/export.py; this one has the same shape."""
+        title = "Private session" if found["sensitive"] else found["title"]
+        name = re.sub(r'[/\\:*?"<>|]+', " ", f"{found['started'][:10]} {title}")
+        kind = query["format"]
+        text = f"# {found['title']}\n\n{found['summary']}\n"
+        if "notes" in query:
+            text += "\n".join(note["text"] for note in found["notes"])
+        if kind == "html":
+            text = (
+                f'<!doctype html><html lang="sv"><head><title>{escape(title)}</title>'
+                f"<style>x</style></head><body><main><header><h1>{escape(found['title'])}</h1>"
+                f"</header><section><h1>Sammanfattning</h1>{found['summary_html']}</section></main>"
+                "</body></html>"
+            )
+        disposition = f"attachment; filename*=UTF-8''{quote(f'{name}.{kind}')}"
+        types = {"html": "text/html; charset=utf-8", "docx": "application/octet-stream"}
+        self.send(200, text.encode(), types.get(kind, "text/markdown; charset=utf-8"),
+                  Content_Disposition=disposition)  # fmt: skip
 
     def send_static(self, path: str) -> None:
         file = (STATIC / (path.lstrip("/") or "index.html")).resolve()

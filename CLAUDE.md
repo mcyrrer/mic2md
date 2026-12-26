@@ -89,8 +89,11 @@ src/mic2md/
   server/static/  The web UI: index.html, app.css, fonts/ and ES modules in js/. No build step or
                   libraries. `app.js` has the routes, `shell.js` the menu and polling, `notes.js`
                   typed notes until the server has them, `dom.js` builds elements (`h`; `serverHtml`
-                  for `*_html` fields only), `i18n.js` all texts in Swedish and English, `views/*.js`
-                  one file per page
+                  for `*_html` fields only), `i18n.js` texts in Swedish and English (more through
+                  `addStrings`: `strings-manage.js`), `views/*.js` one file per page. Changing things:
+                  `session-tools.js` (what you can do on the session page), `editor.js` (`saveOver`
+                  and a text field with both versions on a conflict), `drafts.js`, `deleted.js`,
+                  `export.js`; styles for these and for print in `manage.css`
   ui.py           rich LiveView: fullscreen Layout (header, transcript panel, session sidebar
                   ≥100 cols, mic history footer) or inline partial line + status bar
 tests/            pytest; pure-logic tests with synthetic audio and httpx.MockTransport
@@ -416,6 +419,15 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   `innerHTML`. A view registers timers, listeners and event sources on its `ctx` (`router.js`), so
   they stop when the user leaves. `js/tags.js` `normalizeTag` must match `llm.normalize_tag`:
   `tests/ui/normalize_cases.json` is checked against both.
+- **Editing in the web UI** never loses what the user typed. Save through `editor.saveOver`: it reads the
+  file again on `conflict`, and saves on top of a change to something else, but a change to the same
+  field is shown for the user to choose. Unsaved text is a draft (`drafts.keepDraft`, an object with
+  `dirty()`) that survives a redrawn page and a new sign-in; `ctx.mayLeave` asks before the user leaves it.
+  A session can get a new id (marked sensitive): `session-tools.newId`, and `mic2md:moved`. Text of a
+  setting's outcome stands beside its label, since a new line would move what the user is clicking.
+- **Printing**: `export.js` puts the server's HTML export, cleaned by `dom.printable`, in `#print`, the
+  only thing that `@media print` shows. The CSP blocks the export's own `<style>`, so `manage.css` has
+  the same rules; change both.
 - **Heavy imports** (`pywhispercpp`, `sounddevice`, `fastapi`/`uvicorn` for `web`, `docx` for an export) are
   imported lazily, so `--help`,
   `models` and the tests stay fast and work without audio hardware.

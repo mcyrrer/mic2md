@@ -86,7 +86,7 @@ export const STRINGS = {
     kept_discard: "Ta bort",
     kept_copied: "Kopierad.",
     kept_select: "Texten är markerad. Kopiera den med tangentbordet.",
-    note_add_unavailable: "Den kan inte läggas till härifrån än. Kopiera texten så att du har den kvar.",
+    note_add_unavailable: "Inspelningen finns inte längre, eller har fått ett nytt namn. Kopiera texten så att du har den kvar.",
     duplicate: "Två filer heter {id}.md, så ingen av dem kan öppnas här. Ta bort eller byt namn på en av dem.",
     duplicate_title: "Två inspelningar har samma namn",
     error_unauthorized: "Du är inte inloggad. Kör mic2md web i terminalen igen.",
@@ -230,7 +230,7 @@ export const STRINGS = {
     kept_discard: "Discard",
     kept_copied: "Copied.",
     kept_select: "The text is selected. Copy it with the keyboard.",
-    note_add_unavailable: "It can't be added from here yet. Copy the text to keep it.",
+    note_add_unavailable: "The recording no longer exists, or has a new name. Copy the text to keep it.",
     duplicate: "Two files are named {id}.md, so neither can be opened here. Delete or rename one of them.",
     duplicate_title: "Two recordings have the same name",
     error_unauthorized: "You are not signed in. Run mic2md web in the terminal again.",
@@ -290,6 +290,11 @@ export const STRINGS = {
   },
 };
 
+/** More strings, from a module of its own: {sv: {…}, en: {…}}. */
+export function addStrings(more) {
+  for (const [code, strings] of Object.entries(more)) Object.assign(STRINGS[code], strings);
+}
+
 const KEY = "mic2md.lang";
 const language = (code) => (Object.hasOwn(STRINGS, code ?? "") ? code : null);
 
@@ -322,6 +327,16 @@ export function setLanguage(code, { remember = true } = {}) {
   } catch {
     // the choice then lasts until the page is closed
   }
+}
+
+/** Let the settings, or else the browser, decide the language again. */
+export function forgetLanguage() {
+  try {
+    localStorage.removeItem(KEY);
+  } catch {
+    // then nothing is stored either
+  }
+  setLanguage(fromBrowser(), { remember: false });
 }
 
 /** The string for `key`, with `{name}` replaced. Unknown keys come back as they are. */

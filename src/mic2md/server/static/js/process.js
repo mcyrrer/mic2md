@@ -1,6 +1,8 @@
 // Consent for the cloud, and running LLM steps on a saved session.
 import { get, post, sessionPath } from "./api.js";
+import { ask } from "./dialog.js";
 import { fill, h } from "./dom.js";
+import { problemText } from "./editor.js";
 import { destination, number } from "./format.js";
 import { t } from "./i18n.js";
 import { currentStatus, llmText, refreshJobs, refreshStatus } from "./shell.js";
@@ -109,26 +111,80 @@ export function stepsFor(session) {
   return (session.original?.length ?? 0) > session.missing ? ALL_STEPS : [];
 }
 
-/** Start the steps it needs. Resolves to a Job, a message (string), or null for "no". */
-async function startSteps(session) {
-  const status = currentStatus() ?? (await refreshStatus());
+const EDITED = { polish: "body_edited", summary: "summary_edited" };
+
+/** Which steps to run on a session, and a line about where its text goes. Resolves to
+ * {steps, status}, where `status` is what that line said, or null. */
+export async function chooseSteps(session) {
+  const needed = stepsFor(session);
+  const checked = needed.length ? needed : ["actions", "summary"];
+  const warnings = {};
+  const boxes = ALL_STEPS.map((name) => h("input", { type: "checkbox", id: `step-${name}`, "aria-describedby": `step-${name}-help`,
+    checked: checked.includes(name), onchange: update }));
+  const problem = h("p", { class: "warn", role: "alert" });
+  const where = h("p", { id: "step-where" });
+  const rows = ALL_STEPS.map((name, i) => {
+    warnings[name] = h("span", { class: "warn" }, t("step_edited"));
+    return h("div", null, h("label", { class: "ck" }, boxes[i], t(`redo_${name}`)),
+      h("small", { id: `step-${name}-help` }, t(`redo_${name}_help`), " ", session[EDITED[name]] && warnings[name]));
+  });
+  let status = null;
+  function update() {
+    for (const [i, name] of ALL_STEPS.entries()) warnings[name].hidden = !boxes[i].checked;
+    problem.textContent = "";
+  }
+  function showWhere() {
+    status = currentStatus();
+    where.textContent = whereText(status);
+    where.className = status && !status.cloud ? "" : "warn";
+  }
+  update();
+  showWhere();
+  addEventListener("mic2md:status", showWhere);
+  const chosen = () => ALL_STEPS.filter((name, i) => boxes[i].checked);
+  const answer = ask(t("redo_title"), [h("div", { class: "stack tight" }, rows), where, problem], [["yes", t("process_again"), "pri"], ["", t("cancel")]]);
+  boxes[0].form.addEventListener("submit", (e) => {
+    if (e.submitter?.value !== "yes" || chosen().length) return;
+    e.preventDefault();
+    problem.textContent = t("redo_none");
+  });
+  const yes = (await answer) === "yes";
+  removeEventListener("mic2md:status", showWhere);
+  return yes ? { steps: chosen(), status } : null;
+}
+
+/** Where the text goes when it is processed, in a sentence. */
+export const whereText = (status) => (status ? t(status.cloud ? "where_cloud" : "before_local", { backend: destination(status) }) : t("mode_unknown"));
+
+/** Start steps: those it needs, or `choice`. Resolves to a Job, a message (string), or null for "no". */
+export async function startSteps(session, choice = null) {
+  const status = choice?.status ?? currentStatus() ?? (await refreshStatus());
   if (!status) return t("status_unknown");
-  const send = (allow_cloud) => post(sessionPath(session.id, "/process"),
-    { steps: stepsFor(session), allow_cloud, cloud_shown: status.cloud });
+  const body = { steps: choice?.steps ?? stepsFor(session), allow_cloud: false, cloud_shown: status.cloud };
   try {
-    return await send(false).catch(async (error) => {
-      if (error.code !== "cloud_consent_required") throw error;
-      return (await askCloudConsent(status)) === "yes" ? send(true) : null;
-    });
+    for (;;) {
+      try {
+        return await post(sessionPath(session.id, "/process"), body);
+      } catch (error) {
+        if (error.code === "cloud_consent_required" && !body.allow_cloud) {
+          if ((await askCloudConsent(status)) !== "yes") return null;
+          body.allow_cloud = true;
+        } else if (error.code === "edited" && !body.replace_edited) {
+          const yes = await ask(t("replace_title"), t("replace_text"), [["", t("cancel"), "pri"], ["yes", t("replace_yes")]]);
+          if (yes !== "yes") return null;
+          body.replace_edited = true;
+        } else throw error;
+      }
+    }
   } catch (error) {
     if (error.code === "cloud_changed") await refreshStatus();
-    return [404, 405, 501].includes(error.status) ? t("process_unavailable") : error.message;
+    return [404, 405, 501].includes(error.status) && error.code !== "not_found" ? t("process_unavailable") : problemText(error, { conflict: "process_conflict" });
   }
 }
 
-/** Run the failed steps again and wait. Resolves to {id, status, message}, or null if nothing ran. */
-export async function retrySession(ctx, session, onChange = () => {}) {
-  const job = await startSteps(session);
+/** Run the failed steps again, or those of `choice`, and wait. Resolves to {id, status, message}, or null if nothing ran. */
+export async function retrySession(ctx, session, onChange = () => {}, choice = null) {
+  const job = await startSteps(session, choice);
   if (!job || ctx.left) return null;
   if (typeof job === "string") return { status: "refused", message: job };
   refreshJobs(); // for the menu

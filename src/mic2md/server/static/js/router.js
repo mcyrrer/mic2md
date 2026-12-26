@@ -44,6 +44,8 @@ class Context {
   listen(target, name, fn) {
     target.addEventListener(name, fn, { signal: this.signal });
   }
+  /** Set by a view with something to lose: resolves to whether the user may leave it. */
+  mayLeave = null;
   leave() {
     this.#abort.abort();
   }
@@ -53,6 +55,8 @@ export class Router {
   #ctx = null;
   #instance = null;
   #key = null;
+  #hash = ""; // the address of what is shown
+  #asking = false;
 
   constructor(el, routes, { fallback, onError, onChange }) {
     Object.assign(this, { el, routes, fallback, onError, onChange, current: null });
@@ -79,7 +83,22 @@ export class Router {
     const route = this.resolve();
     const params = route.params ?? {};
     const key = `${route.name}:${route.view.key?.(params) ?? ""}`;
+    const old = this.#ctx;
+    if (old?.mayLeave && key !== this.#key) {
+      if (this.#asking) return; // the answer takes care of the newest address
+      this.#asking = true;
+      const yes = await old.mayLeave();
+      this.#asking = false;
+      if (old.left) return;
+      if (yes) {
+        old.mayLeave = null;
+        return this.go({ focus });
+      }
+      if (location.hash !== this.#hash) history.pushState(null, "", this.#hash || "#");
+      return;
+    }
     this.current = route;
+    this.#hash = location.hash;
     this.onChange(route);
     if (!force && key === this.#key && this.#instance?.update) {
       this.#instance.update(params);

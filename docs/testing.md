@@ -48,7 +48,7 @@ No microphone, downloaded Whisper model, or running Ollama instance is required.
   web UI in Chromium with Playwright against `tests/ui/fake_server.py`, an in-memory stand-in for
   the API that uses the same security headers. `SHOTS=<folder>` saves screenshots.
 - **`tests/ui/real.test.js`** — the same browser against the real server, engine and pipeline:
-  `node tests/ui/real.test.js [name filter]`. `tests/ui/real_server.py` starts them with the fakes in
+  `node tests/ui/real.test.js [name filter]`, `SHOTS=<folder>` saves a printed page as PDF. `tests/ui/real_server.py` starts them with the fakes in
   `tests/recording_fakes.py` (microphone, Whisper, an Ollama over HTTP) and takes orders on stdin, such as
   "say this sentence". Every test has a server of its own. `python tests/ui/real_server.py --demo` prints a
   sign-in link, to click around in a recording by hand.

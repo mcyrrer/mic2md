@@ -2,6 +2,7 @@
 // before the server has it or the user says so.
 import { post, sessionPath } from "./api.js";
 import { fill, h } from "./dom.js";
+import { problemText } from "./editor.js";
 import { t } from "./i18n.js";
 
 let draft = "";
@@ -103,7 +104,7 @@ async function add(note) {
     drop(note);
     dispatchEvent(new CustomEvent("mic2md:session", { detail: note.id }));
   } catch (error) {
-    note.message = [404, 405, 501].includes(error.status) ? t("note_add_unavailable") : error.message;
+    note.message = problemText(error, { not_found: "note_add_unavailable" });
     draw();
   }
 }
@@ -149,6 +150,10 @@ function row(note, i) {
     }),
     button("discard", () => drop(note))));
 }
+
+addEventListener("mic2md:moved", ({ detail: { from, to } }) => {
+  for (const note of kept) if (note.id === from) note.id = to;
+});
 
 addEventListener("beforeunload", (e) => {
   if (pending || kept.length || draft.trim()) e.preventDefault();

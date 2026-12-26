@@ -30,6 +30,8 @@ export function keepFocus(redraw) {
 
 const ICONS = {
   home: ["M4 11l8-7 8 7v9H4z"],
+  book: ["M5 4h14v16H5z", "M9 4v16"],
+  gear: ["M4 7h2.5", "M11.5 7H20", "M4 17h8.5", "M17.5 17H20", "M6.5 7a2.5 2.5 0 105 0a2.5 2.5 0 10-5 0", "M12.5 17a2.5 2.5 0 105 0a2.5 2.5 0 10-5 0"],
   lock: ["M6 11h12v9H6z", "M9 11V7a3 3 0 016 0v4"],
 };
 const SVG = "http://www.w3.org/2000/svg";
@@ -48,6 +50,15 @@ export function icon(name) {
 }
 
 const UNWANTED = "script, style, iframe, object, embed, form, meta, base, link, img, svg";
+/** The content of a page that the server made for printing. */
+export function printable(page) {
+  page.querySelectorAll(UNWANTED).forEach((el) => el.remove());
+  for (const el of page.querySelectorAll("*")) {
+    for (const { name } of [...el.attributes]) if (/^(on|style$)/i.test(name)) el.removeAttribute(name);
+  }
+  return document.importNode(page.querySelector("main"), true);
+}
+
 const LEVEL_DOWN = { H1: "h2", H2: "h3", H3: "h4", H4: "h5", H5: "h6", H6: "h6" };
 
 /**

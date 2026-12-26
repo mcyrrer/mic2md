@@ -1,4 +1,5 @@
 import { get, sessionPath } from "../api.js";
+import { deletedBox } from "../deleted.js";
 import { fill, h, keepFocus } from "../dom.js";
 import { day, duration, failedText, listTitle, openActions, time } from "../format.js";
 import { t } from "../i18n.js";
@@ -28,12 +29,12 @@ export default {
     const aside = h("div", { class: "stack big" });
     const unsaved = h("div");
     const cols = h("div", { class: "cols" }, h("section", { class: "stack" }, h("h2", null, t("recent")), h("div", null, filters, list)), aside);
-    fill(ctx.el, h("div", { class: "head" }, h("h1", null, t("overview"))), unsaved, cols);
+    fill(ctx.el, h("div", { class: "head" }, h("h1", null, t("overview")), h("a", { class: "btn", id: "import", href: "#importera" }, t("import"))), unsaved, cols);
     ctx.listen(window, "mic2md:status", drawUnsaved);
     drawUnsaved();
     const calendar = h("div");
     const actions = h("div");
-    fill(aside, calendar, actions);
+    fill(aside, calendar, actions, deletedBox(ctx));
     loadCalendar();
 
     /** Text that is only in the server's memory. Without titles, as one may be sensitive. */

@@ -193,13 +193,13 @@ running the server.
 
 ### 12. Edit, delete and re-run (M)
 
-- [ ] `PATCH /api/sessions/{id}` for title, participants, tags, summary and text. Reuses the tag
-  field from item 10. (The API is done; the page remains.)
+- [x] `PATCH /api/sessions/{id}` for title, participants, tags, summary and text. Reuses the tag
+  field from item 10. On a conflict the page shows both versions and lets you choose.
 - [x] `POST .../process` with the steps to run, as jobs, with retry after a failure.
-- [ ] `DELETE` moves the session and its original to a trash folder, with undo. (The API is done; the page remains.)
+- [x] `DELETE` moves the session and its original to a trash folder, with undo for as long as the
+  page is open. After that the files are only in the folder.
 - [x] A revision check, so an edit never overwrites a change made in Obsidian or by a job.
-- [ ] Warn before a re-run replaces a summary you have edited. (The API is done; the page remains.
-  Edits made in Obsidian are not noticed.)
+- [x] Warn before a re-run replaces a summary you have edited. Edits made in Obsidian are not noticed.
 
 **Done when:** a stale edit gives 409 and leaves the file untouched.
 
@@ -239,25 +239,20 @@ Today they are free text in the summary. The status you set must live in the Mar
 
 ### 16. Import and export (M)
 
-- [ ] Paste text or choose a file, with the same questions as `mic2md notes`, tags included.
-- [ ] Export to Markdown, Word and PDF, and copy to the clipboard.
-- [ ] Choose what to include. Notes and original are off by default.
-
-The API for all three is done (`POST /api/import`, `GET /api/sessions/{id}/export`). The dialogs, the
-print view for PDF and copying to the clipboard remain.
+- [x] Paste text or choose a file, with the same questions as `mic2md notes`, tags included.
+- [x] Export to Markdown, Word and PDF (the browser's print dialog), and copy to the clipboard.
+- [x] Choose what to include. Notes and original are off by default.
 
 **Done when:** an exported Word file opens with headings and tables intact.
 
 ### 17. Glossary, templates and settings (M)
 
-- [ ] Edit `glossary.txt` and a summary template per session type. Built-in ones can be restored. (The API
-  is done.)
+- [x] Edit `glossary.txt` and a summary template per session type. Built-in ones can be restored.
 - [x] Settings file for language, model, mic, LLM and privacy. Order: flag, environment variable,
   settings file, default. Also `mic2md settings`.
-- [ ] Status for Ollama, models and microphone, with what to do when something is missing. (The API
-  is done.)
-- [ ] Create a new API key. (The API is done.)
-- [ ] The settings page.
+- [x] Status for Ollama, models and microphone, with what to do when something is missing.
+- [x] Create a new API key.
+- [x] The settings page.
 - [x] Recordings and jobs from the web (item 8) use `LiveSettings`, not values copied at the start.
 
 **Done when:** the CLI and the UI use the same settings.
@@ -270,7 +265,8 @@ print view for PDF and copying to the clipboard remain.
 - [ ] UI text in Swedish and English.
 - [ ] Checksums for downloaded models.
 - [ ] Copilot: the transcript is passed as a command argument and can be seen by other processes.
-  Warn in the UI, or remove the choice there until the CLI offers another way.
+  Warn in the UI, or remove the choice there until the CLI offers another way. (The settings page warns
+  when you choose Copilot and as long as it is chosen; the recording form and "Process again" don't.)
 - [ ] `docs/security.md` rewritten: it says there is no network listener.
 - [ ] Choose a license for the repository.
 

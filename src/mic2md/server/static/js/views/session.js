@@ -4,6 +4,7 @@ import { clock, day, duration, failedText, marked, time } from "../format.js";
 import { plural, t } from "../i18n.js";
 import { followJob, isBusy, jobMessage, jobProgress, retrySession, stepsFor } from "../process.js";
 import { overviewHash, sessionHash } from "../router.js";
+import { newId, sessionTools } from "../session-tools.js";
 import { currentRecording, pageTitle, recordingNotice, refreshJobs, toast } from "../shell.js";
 
 const TABS = [
@@ -15,6 +16,7 @@ export default {
 
   async mount(ctx, params) {
     pageTitle("");
+    if (newId(params.id) !== params.id) return ctx.go(sessionHash(newId(params.id), params.tab, params.at));
     fill(ctx.el, h("p", { class: "dim", role: "status" }, t("loading")));
     let session = await get(sessionPath(params.id), { signal: ctx.signal });
     let { tab, at } = params;
@@ -22,14 +24,24 @@ export default {
     let gone = null; // id of a job that has stopped, whatever the session says
     let following = false;
     const progress = jobProgress();
+    let asked = 0; // for the session; only the newest answer counts
     const live = () => currentRecording()?.session_id === session.id;
+    const tools = sessionTools(ctx, {
+      session: () => session, live, redraw: draw, process: run,
+      changed(next) {
+        asked++;
+        session = next;
+        draw();
+        refreshJobs();
+      },
+    });
 
     const head = h("div");
     const notice = h("div");
     const edited = h("p", { id: "edited", class: "note split warn", role: "status", hidden: true });
     const tabs = h("div", { class: "tabs", role: "tablist", "aria-label": t("session_tabs") });
     const panel = h("div", { class: "panel", role: "tabpanel", id: "panel", tabindex: "0" });
-    fill(ctx.el, head, edited, notice, tabs, panel);
+    fill(ctx.el, head, tools.form, tools.note, edited, notice, tabs, panel);
 
     // Decisions and actions are in that tab, too.
     const inSummary = (s) => s.has_summary || s.actions.length > 0 || s.decisions.length > 0;
@@ -48,7 +60,7 @@ export default {
           (s.tags.length > 0 || s.sensitive) && h("div", { class: "row" },
             // A link would put a sensitive session's tag in the address and the history.
             s.tags.map((tag) => (s.sensitive ? h("span", { class: "tag" }, tag) : h("a", { class: "tag", href: overviewHash({ tag }) }, tag))),
-            s.sensitive && h("span", { class: "tag" }, icon("lock"), t("sensitive_mark"))))));
+            s.sensitive && h("span", { class: "tag" }, icon("lock"), t("sensitive_mark")))), tools.bar));
         drawNotice();
         drawTabs();
         drawPanel();
@@ -56,6 +68,7 @@ export default {
     }
 
     function drawNotice() {
+      tools.draw();
       edited.textContent = recordingNotice(session.id);
       edited.hidden = !edited.textContent;
       if (live()) {
@@ -116,7 +129,9 @@ export default {
     });
 
     function drawPanel() {
-      fill(panel, { sammanfattning: summary, putsad: polished, original, anteckningar: notes }[shown()]());
+      const now = shown();
+      if (tools.panel(now, panel)) return;
+      fill(panel, tools.editButton(now), { sammanfattning: summary, putsad: polished, original, anteckningar: notes }[now]());
     }
 
     const html = (text) => serverHtml(text, { lang: session.language, timeLink });
@@ -188,13 +203,19 @@ export default {
       return true;
     }
 
-    async function again({ currentTarget: button }) {
+    function again({ currentTarget: button }) {
+      if (following) return;
+      button.setAttribute("aria-disabled", "true"); // not `disabled`, which loses the focus
+      button.textContent = t("starting");
+      run();
+    }
+
+    /** Run the steps it needs, or those of `choice` (see chooseSteps). */
+    async function run(choice) {
       if (following) return;
       following = true;
       retry = "";
-      button.setAttribute("aria-disabled", "true"); // not `disabled`, which loses the focus
-      button.textContent = t("starting");
-      const result = await retrySession(ctx, session, working);
+      const result = await retrySession(ctx, session, working, choice);
       if (!ctx.left) await finished(result);
     }
 
@@ -202,8 +223,9 @@ export default {
     function working(job) {
       const count = ({ steps = [] } = {}) => steps.filter(({ status }) => status === "done").length;
       const more = session.job?.id === job.id && count(job) > count(session.job);
+      const began = !isBusy(session.job);
       session.job = job;
-      if (isBusy(job)) keepBox(drawNotice);
+      if (isBusy(job)) keepBox(began ? draw : drawNotice); // the text can't be edited while it runs
       if (more && isBusy(job)) reload();
     }
 
@@ -229,12 +251,14 @@ export default {
 
     async function reload() {
       let next;
+      const mine = ++asked;
       try {
         next = await get(sessionPath(session.id), { signal: ctx.signal });
       } catch (error) {
         if (!ctx.left && error.status !== 0) toast(error.message);
         return;
       }
+      if (mine !== asked) return;
       if (next.job?.id === gone && isBusy(next.job)) next.job = null;
       const same = next.revision !== undefined && next.revision === session.revision;
       // A step may have gone further while this answer was on its way.

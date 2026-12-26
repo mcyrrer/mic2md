@@ -12,7 +12,12 @@ export class ApiError extends Error {
 /** Called when the server says the browser is not signed in; set by app.js. */
 export const hooks = { unauthorized() {} };
 
-async function request(method, path, { body, signal } = {}) {
+let rotations = 0; // how many times the key has been replaced, or is about to be
+let replaced = 0; // of those, the ones that are done
+let rotation = null;
+
+async function request(method, path, { body, signal } = {}, read = (response) => response.json()) {
+  const before = replaced;
   const headers = {};
   if (method !== "GET") headers["X-Mic2md"] = "1";
   if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -23,7 +28,11 @@ async function request(method, path, { body, signal } = {}) {
     if (error.name === "AbortError") throw error;
     throw new ApiError(0, "offline", t("error_offline"));
   }
-  const data = await response.json().catch((error) => {
+  if (response.status === 401 && rotations > before && path !== ROTATE) {
+    await rotation; // it was sent with the old cookie
+    return request(method, path, { body, signal }, read);
+  }
+  const data = await (response.ok ? read(response) : response.json()).catch((error) => {
     if (error.name === "AbortError") throw error;
     return null;
   });
@@ -42,6 +51,28 @@ async function request(method, path, { body, signal } = {}) {
 
 export const get = (path, options) => request("GET", path, options);
 export const post = (path, body = {}) => request("POST", path, { body });
+
+export const patch = (path, body) => request("PATCH", path, { body });
+export const put = (path, body) => request("PUT", path, { body });
+export const remove = (path) => request("DELETE", path);
+
+const ROTATE = "/api/key/rotate";
+
+/** Replace the API key. The server gives this browser a new cookie, so calls that were under way
+ * with the old one are made again. */
+export async function rotateKey() {
+  rotations++;
+  const asked = post(ROTATE);
+  rotation = asked.catch(() => {}).finally(() => { replaced = rotations; });
+  return asked;
+}
+
+/** A file from the server: {blob, name}. */
+export const getFile = (path, options) => request("GET", path, options, async (response) => {
+  const header = response.headers.get("Content-Disposition") ?? "";
+  const [, name = ""] = /filename\*=UTF-8''([^;]+)/i.exec(header) ?? [];
+  return { blob: await response.blob(), name: decodeURIComponent(name) };
+});
 
 /** Path for a session's calls. */
 export const sessionPath = (id, rest = "") => `/api/sessions/${encodeURIComponent(id)}${rest}`;

@@ -552,6 +552,7 @@ test("a problem that passes is taken away; text that isn't on disk can be copied
 test("start errors are shown and the form is kept", async (page) => {
   await cmd("fail", { "POST /api/recordings": { status: 422, code: "invalid", message: "title: too long" } });
   await open(page, "#spela-in");
+  await eventually(async () => assert.ok(await page.inputValue("#f-title"))); // from the calendar
   await page.fill("#f-title", "Min titel");
   await page.click("#start");
   await see(page, "#recform [role=alert]", "Servern godtog inte uppgifterna");
@@ -624,7 +625,7 @@ test("a note is kept when the recording is stopped somewhere else", async (page)
   await see(page, "h1", "Sparar inspelningen");
   assert.equal(await page.inputValue("#kept textarea"), "viktig halv anteckning");
   await page.click("#kept-add-0");
-  await see(page, "#kept", "Den kan inte läggas till härifrån än");
+  await see(page, "#kept", "Inspelningen finns inte längre");
   await page.click("#menu-overview");
   await see(page, "h1", "Översikt");
   assert.equal(await page.inputValue("#kept textarea"), "viktig halv anteckning");
@@ -1145,6 +1146,470 @@ test("the fake server refuses other hosts and unknown names", async () => {
 });
 
 // ---------------------------------------------------------------- looks
+
+// ---------------------------------------------------------------- change, delete, process again
+
+const patches = (id) => calls("PATCH", `/api/sessions/${id}`).then((all) => all.map((r) => r.body));
+
+test("details: only what was changed is sent, and the tags are the tag field's", async (page) => {
+  await open(page, `#mote-${RELEASE}`);
+  await page.click("#edit-details");
+  assert.equal(await focused(page), "e-title");
+  await page.fill("#e-title", "Release 2.4 <b>");
+  await page.click("#details .chips button");
+  await page.fill("#details [role=combobox]", "Ny Tagg");
+  await page.click("#e-save");
+  await see(page, "#view h1", "Release 2.4 <b>");
+  await see(page, "#view", "ny-tagg");
+  assert.equal(await focused(page), "edit-details");
+  const [sent] = await patches(RELEASE);
+  assert.deepEqual(Object.keys(sent), ["revision", "title", "tags"]);
+  assert.equal(sent.tags.at(-1), "ny-tagg");
+  await page.click("#edit-details");
+  await page.click("#e-save"); // nothing changed: nothing sent
+  await page.waitForSelector("#e-save", { state: "detached" });
+  assert.equal((await patches(RELEASE)).length, 1);
+});
+
+test("a change somewhere else to another field is kept, one to the same field gives a choice", async (page) => {
+  await open(page, `#mote-${RELEASE}`);
+  await page.click("#edit-details");
+  await page.fill("#e-title", "Min titel");
+  await cmd("edit", { id: RELEASE, participants: ["Någon Annan"] });
+  await page.click("#e-save");
+  await see(page, "#view h1", "Min titel");
+  await see(page, "#view", "Någon Annan");
+
+  await page.click("#edit-details");
+  await page.fill("#e-title", "Min nya titel");
+  await cmd("edit", { id: RELEASE, title: "Deras titel", tags: ["deras"] });
+  await page.click("#e-save");
+  await see(page, "#e-clash", /ändrats någon annanstans[^]*Deras titel/);
+  assert.equal(await page.inputValue("#e-title"), "Min nya titel");
+  assert.equal(await focused(page), "e-mine");
+  assert.deepEqual(await page.evaluate(lowContrast), []);
+  await shot(page, "clash-details");
+  await page.click("#e-use");
+  assert.equal(await page.inputValue("#e-title"), "Deras titel");
+  await page.fill("#e-title", "Till slut");
+  await page.click("#e-save");
+  await see(page, "#view h1", "Till slut");
+  await see(page, "#view", "deras");
+}, { noise: ["409"] });
+
+test("the summary and the text: both versions are shown when they clash", async (page) => {
+  await open(page, `#mote-${RELEASE}`);
+  await page.click("#edit-sammanfattning");
+  assert.equal(await focused(page), "edit-summary");
+  await page.fill("#edit-summary", "Min <img src=x onerror=alert(1)> text");
+  await cmd("edit", { id: RELEASE, summary: "Deras text" });
+  await page.click("#edit-summary-save");
+  await see(page, "#edit-summary-clash", "ändrats någon annanstans");
+  assert.equal(await page.inputValue("#edit-summary-theirs"), "Deras text");
+  assert.equal(await page.inputValue("#edit-summary"), "Min <img src=x onerror=alert(1)> text");
+  assert.equal(await focused(page), "edit-summary-mine");
+  assert.deepEqual(await page.evaluate(lowContrast), []);
+  await shot(page, "clash-text");
+  await page.click("#edit-summary-mine");
+  await see(page, "#panel", "Min <img src=x onerror=alert(1)> text");
+  assert.equal(await page.locator("#panel img").count(), 0);
+  assert.equal(await focused(page), "edit-sammanfattning");
+
+  await page.click("#tab-putsad");
+  await page.click("#edit-putsad");
+  await page.fill("#edit-body", "  ");
+  await page.click("#edit-body-save");
+  await see(page, "#panel", "allt du skrev finns kvar här. Texten kan inte vara tom.");
+  await page.fill("#edit-body", "Rättad text");
+  await cmd("edit", { id: RELEASE, body_markdown: "Annan text" });
+  await page.click("#edit-body-save");
+  await page.click("#edit-body-use");
+  await page.waitForSelector("#edit-body", { state: "detached" });
+  assert.equal((await patches(RELEASE)).filter((b) => b.body === "Rättad text").length, 1); // refused
+}, { noise: ["409", "422"] });
+
+for (const [status, code, says] of [
+  [409, "busy", "används just nu"], [409, "not_editable", "Ändra den i en textredigerare"],
+  [404, "not_found", "har fått ett nytt namn"], [500, "internal", "allt du skrev finns kvar"],
+]) {
+  test(`what was typed stays when saving fails (${code})`, async (page) => {
+    await open(page, `#mote-${BUDGET}`);
+    await page.click("#tab-original");
+    await page.click("#edit-original");
+    await page.fill("#edit-body", "[00:00:20] Rättat");
+    await cmd("fail", { [`PATCH /api/sessions/${BUDGET}`]: { status, code } });
+    await page.click("#edit-body-save");
+    await see(page, "#panel [role=alert]", says);
+    assert.equal(await page.inputValue("#edit-body"), "[00:00:20] Rättat");
+    assert.equal(await focused(page), "edit-body-save");
+    await cmd("fail", {});
+    await page.click("#edit-body-save");
+    await see(page, "#panel", "Rättat");
+  }, { noise: [String(status)] });
+}
+
+test("leaving with unsaved changes asks first", async (page) => {
+  await open(page, `#mote-${RELEASE}`);
+  await page.click("#edit-sammanfattning");
+  await page.click("#home, #side nav a >> nth=0"); // nothing typed: no question
+  await see(page, "#view h1", "Översikt");
+  await open(page, `#mote-${RELEASE}`);
+  await page.click("#edit-sammanfattning");
+  await page.fill("#edit-summary", "Halvfärdigt");
+  await page.click("#side nav a[href='#installningar']");
+  await see(page, "dialog", "inte är sparade");
+  await page.keyboard.press("Escape");
+  await eventually(() => assert.match(page.url(), new RegExp(`#mote-${RELEASE}$`)));
+  assert.equal(await page.inputValue("#edit-summary"), "Halvfärdigt");
+  await page.click("#lang"); // the page is made anew, with the draft
+  await eventually(async () => assert.equal(await page.inputValue("#edit-summary"), "Halvfärdigt"));
+  await page.click("#side nav a[href='#installningar']");
+  await page.click("dialog button:has-text('Discard')");
+  await see(page, "#view h1", "Settings");
+  await page.goBack();
+  await see(page, "#view h1", "Releaseplanering");
+  assert.equal(await page.locator("#edit-summary").count(), 0);
+  let asked = 0;
+  page.on("dialog", (dialog) => { asked++; dialog.accept(); });
+  await page.click("#edit-sammanfattning");
+  await page.fill("#edit-summary", "Igen");
+  await page.reload();
+  assert.equal(asked, 1);
+});
+
+test("marking as sensitive gives a new address, and the old one is not left in the history", async (page) => {
+  await open(page);
+  await page.click(`[data-id="${RELEASE}"] a`);
+  await page.click("#more");
+  await page.click("#do-hide");
+  await eventually(() => assert.match(page.url(), /#mote-2026-12-22T10-00-00$/));
+  await see(page, "#toast", "Titeln syns inte längre i listor");
+  await page.goBack();
+  await see(page, "#view h1", "Översikt");
+  assert.ok(!(await page.innerText("main")).includes("Releaseplanering"));
+  await page.goto(`${base}/#mote-${RELEASE}`); // typed or bookmarked
+  await eventually(() => assert.match(page.url(), /#mote-2026-12-22T10-00-00$/));
+  await see(page, "#view h1", "Releaseplanering");
+});
+
+test("a file that kept its name is told about, and can be tried again", async (page) => {
+  await cmd("edit", { id: RELEASE, name_shows_title: true });
+  await open(page, `#mote-${RELEASE}`);
+  await page.click("#more");
+  await page.click("#do-hide");
+  await see(page, "#toast", "kunde inte byta namn än");
+  await see(page, "#name-note", "innehåller fortfarande en del av titeln");
+  await cmd("edit", { id: RELEASE, name_shows_title: false });
+  await page.click("#hide-name");
+  await eventually(() => assert.match(page.url(), /T10-00-00$/));
+}, { noise: ["409"] });
+
+test("delete can be undone in the message and on the overview", async (page) => {
+  await open(page, `#mote-${RELEASE}`);
+  await page.click("#more");
+  assert.equal(await page.getAttribute("#more", "aria-expanded"), "true");
+  await page.click("#do-delete");
+  await see(page, "#view h1", "Översikt");
+  await see(page, "#toast", "är borttagen");
+  await see(page, "#deleted", "Releaseplanering 2.4");
+  assert.equal(await page.locator(`[data-id="${RELEASE}"]`).count(), 0);
+  assert.deepEqual(await page.evaluate(lowContrast), []);
+  await shot(page, "deleted");
+  await page.click("#toast-action");
+  await see(page, "#view h1", "Releaseplanering 2.4");
+  await page.click("#more");
+  await page.click("#do-delete");
+  await page.click("#deleted button");
+  await see(page, "#toast", "är tillbaka");
+  await see(page, `[data-id="${RELEASE}"]`, "Releaseplanering");
+  assert.equal(await page.locator("#deleted button").count(), 0);
+  // a sensitive one keeps its neutral title
+  await open(page, `#mote-${SECRET}`);
+  await page.click("#more");
+  await page.click("#do-delete");
+  await page.waitForSelector("#deleted button");
+  assert.ok(!(await page.innerText("body")).includes("Lönesamtal"));
+});
+
+test("a session that changed since it was shown is not deleted", async (page) => {
+  await open(page, `#mote-${RELEASE}`);
+  await cmd("edit", { id: RELEASE, title: "Ny titel" });
+  await page.click("#more");
+  await page.click("#do-delete");
+  await see(page, "#toast", "togs inte bort");
+  await see(page, "#view h1", "Ny titel");
+}, { noise: ["409"] });
+
+test("process again: the steps, the cloud and the user's own changes", async (page) => {
+  await cmd("set", CLOUD);
+  await cmd("edit", { id: RELEASE, summary_edited: true });
+  await open(page, `#mote-${RELEASE}`);
+  await see(page, "#mode", "Claude");
+  await page.click("#more");
+  await page.click("#do-process");
+  await see(page, "dialog", /Du har ändrat den här texten[^]*Texten skickas till Claude/);
+  assert.deepEqual(await page.evaluate(lowContrast), []);
+  await page.uncheck("#step-actions");
+  await page.check("#step-tags");
+  await page.click("dialog .pri");
+  await see(page, "dialog", "Ersätta dina ändringar?");
+  await page.click("dialog button:has-text('Ersätt mina')");
+  await see(page, "#view", "Bearbetar texten");
+  const sent = (await calls("POST", `/api/sessions/${RELEASE}/process`)).map((r) => r.body);
+  assert.deepEqual(sent.map((b) => [b.steps, b.replace_edited ?? false, b.cloud_shown]), [[["tags", "summary"], false, true], [["tags", "summary"], true, true]]);
+  assert.equal(await page.locator("#edit-sammanfattning").count(), 0); // not while it is written
+}, { noise: ["409"] });
+
+// ---------------------------------------------------------------- export and import
+
+test("export: files, the clipboard, and what is left out", async (page) => {
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: base });
+  await open(page, `#mote-${RELEASE}`);
+  await page.click("#export");
+  assert.equal(await page.isChecked("#x-notes"), false);
+  assert.equal(await page.isVisible("#x-warning"), false);
+  await page.click("#x-copy");
+  await see(page, "#toast", "Kopierat");
+  assert.match(await page.evaluate(() => navigator.clipboard.readText()), /^# Releaseplanering 2.4\n/);
+  assert.equal(await focused(page), "export");
+  for (const kind of ["md", "docx"]) {
+    await page.click("#export");
+    await page.setChecked("#x-notes", kind === "md");
+    const [download] = await Promise.all([page.waitForEvent("download"), page.click(`#x-${kind}`)]);
+    assert.equal(download.suggestedFilename(), `2026-12-22 Releaseplanering 2.4.${kind}`);
+  }
+  await page.click("#export");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.isVisible("#export-box"), false);
+  assert.equal(await focused(page), "export");
+  await open(page, `#mote-${SECRET}`);
+  await page.click("#export");
+  await see(page, "#x-warning", "skyddas inte längre av mic2md");
+});
+
+test("print shows only the exported page, black on white, and cleans up", async (page) => {
+  await page.addInitScript(() => { window.print = () => { window.printed = document.title; }; });
+  await page.emulateMedia({ colorScheme: "dark" });
+  await cmd("edit", { id: HOSTILE, summary_html: "<p>Snäll text</p><script>window.hacked = 1</script><img src=x onerror='window.hacked = 1'><p style='color:red' onclick='x'>Mer</p>" });
+  await open(page, `#mote-${HOSTILE}`);
+  await page.click("#export");
+  await page.click("#x-print");
+  await eventually(async () => assert.ok(await page.evaluate(() => window.printed)));
+  assert.equal(await page.isVisible("#print"), false); // only on paper
+  assert.equal(await page.locator("#print :is(script, img, style, [onclick], [style])").count(), 0);
+  await page.emulateMedia({ media: "print", colorScheme: "dark" });
+  assert.equal(await page.isVisible("#side"), false);
+  await see(page, "#print", "Snäll text");
+  assert.deepEqual(await page.evaluate(() => [getComputedStyle(document.body).backgroundColor, getComputedStyle(document.querySelector("#print p")).color]), ["rgb(255, 255, 255)", "rgb(26, 26, 26)"]);
+  await page.evaluate(() => dispatchEvent(new Event("afterprint")));
+  assert.equal(await page.locator("#print > *").count(), 0);
+  assert.equal(await page.evaluate(() => window.hacked), undefined);
+}, { noise: ["Applying inline style"] }); // the policy at work
+
+test("import: pasted text with details, and what happens after", async (page) => {
+  await open(page);
+  await page.click("#import");
+  await page.click("#i-send");
+  await see(page, "#importform [role=alert]", "Klistra in en text");
+  await page.fill("#i-text", "---\ndate: i tisdags\n---\nHej <b>där</b>");
+  await see(page, "#importform", "Texten börjar med uppgifter");
+  await page.fill("#i-title", "Gammalt möte");
+  await page.fill("#importform [role=combobox]", "Arkiv");
+  await page.check("#i-sensitive");
+  await page.click("#i-send");
+  await see(page, "#importform [role=alert]", "Fyll i datum och tid");
+  assert.equal(await focused(page), "i-started");
+  await page.fill("#i-started", "2026-11-03T09:30");
+  await shot(page, "import");
+  await page.click("#i-send");
+  await see(page, "#view h1", "Gammalt möte");
+  const sent = (await calls("POST", "/api/import")).at(-1).body;
+  assert.deepEqual([sent.title, sent.tags, sent.sensitive, sent.type, sent.language], ["Gammalt möte", ["arkiv"], true, "meeting", "sv"]);
+  assert.match(sent.started, /^2026-11-03T09:30/);
+  await see(page, "#view", "Bearbetar texten");
+}, { noise: ["422"] });
+
+test("import: a file is checked before it is read, and nothing is processed without the tick", async (page) => {
+  await open(page, "#importera");
+  const pick = (name, buffer) => page.setInputFiles("#i-file", { name, mimeType: "", buffer });
+  await pick("x.pdf", Buffer.from("x"));
+  await see(page, "#importform", "slutar på .md eller .txt");
+  await pick("x.txt", Buffer.alloc(2 * 1024 * 1024 + 1, 97));
+  await see(page, "#importform", /för stor[^]*Högst 2 MB/);
+  await pick("x.txt", Buffer.from([0x68, 0xff, 0xfe]));
+  await see(page, "#importform", "inte vanlig text i UTF-8");
+  assert.equal(await page.inputValue("#i-text"), "");
+  await pick("protokoll.md", Buffer.from("Vi sågs i går."));
+  await see(page, "#importform", "protokoll.md är inläst");
+  assert.equal(await page.inputValue("#i-text"), "Vi sågs i går.");
+  await page.uncheck("#i-process");
+  await page.click("#side nav a[href='#installningar']");
+  await see(page, "#view h1", "Inställningar");
+  await page.goBack(); // the form is kept
+  assert.equal(await page.inputValue("#i-text"), "Vi sågs i går.");
+  await page.click("#i-send");
+  await see(page, "#toast", "Texten är importerad");
+  const all = await cmd("requests");
+  assert.equal(all.find((r) => r.path === "/api/import").body.source_name, "protokoll.md");
+  assert.ok(!all.some((r) => r.path.endsWith("/process")));
+});
+
+// ---------------------------------------------------------------- glossary and settings
+
+test("glossary: saved, and both versions when it was changed elsewhere", async (page) => {
+  await open(page, "#ordlista");
+  await page.fill("#gloss", "KB-Whisper\nÅsa <b>Öberg</b>");
+  await page.click("#gloss-save");
+  await see(page, "main", "Sparat");
+  await page.fill("#gloss", "Mitt");
+  await cmd("set", { glossary: { text: "Deras", revision: "other", editable: true } });
+  await page.click("#gloss-save");
+  assert.equal(await page.inputValue("#gloss-theirs"), "Deras");
+  await page.click("#gloss-mine");
+  await see(page, "main", "Sparat");
+  assert.equal((await calls("PUT", "/api/glossary")).at(-1).body.revision, "other");
+  await page.fill("#gloss", "x".repeat(101));
+  await page.click("#gloss-save");
+  await see(page, "main", "högst 100 tecken");
+}, { noise: ["409", "422"] });
+
+test("glossary that belongs to another file is only shown", async (page) => {
+  await cmd("set", { glossary: { text: "Fast", revision: "x", editable: false } });
+  await open(page, "#ordlista");
+  await see(page, "#glossary-locked", "--glossary");
+  assert.equal(await page.locator("#gloss-save").count(), 0);
+});
+
+test("templates: an own one, and back to the built-in with undo", async (page) => {
+  await open(page, "#ordlista");
+  await page.fill("#tpl-meeting", "Bara beslut");
+  await page.click("#tpl-meeting-save");
+  await see(page, "main", "Din egen mall används");
+  await page.click("#reset-meeting");
+  await see(page, "#toast", "inbyggda mallen är tillbaka");
+  await eventually(async () => assert.match(await page.inputValue("#tpl-meeting"), /^Executive summary/));
+  await page.click("#toast-action");
+  await eventually(async () => assert.equal(await page.inputValue("#tpl-meeting"), "Bara beslut"));
+  assert.deepEqual(await page.evaluate(lowContrast), []);
+  await shot(page, "glossary");
+});
+
+test("settings are saved one by one, locked ones say why", async (page) => {
+  await open(page, "#installningar");
+  await page.selectOption("#s-language", "sv");
+  await see(page, "#s-language-said", "Sparat");
+  await page.fill("#s-llm_model_ollama", "gemma3:12b");
+  await page.keyboard.press("Tab");
+  await see(page, "#s-where", "gemma3:12b");
+  await page.click("#fine summary");
+  await page.fill("#s-threshold", "0,02");
+  await page.fill("#s-beam_size", "99");
+  await page.keyboard.press("Tab");
+  await see(page, "#fine [role=alert]", "Det värdet går inte att använda");
+  assert.equal(await page.inputValue("#s-beam_size"), "99");
+  await page.fill("#s-beam_size", "");
+  await page.click("#s-keep_raw");
+  await see(page, "#s-keep_raw-said", "Sparat");
+  const sent = (await calls("PATCH", "/api/settings")).map((r) => r.body);
+  assert.deepEqual(sent, [{ language: "sv" }, { llm_model_ollama: "gemma3:12b" }, { threshold: 0.02 }, { beam_size: 99 }, { beam_size: null }, { keep_raw: false }]);
+  await see(page, "#s-ollama_url-locked", "mic2md settings set ollama_url");
+  await cmd("edit", { id: RELEASE });
+  await open(page, "#spela-in");
+  await eventually(async () => assert.equal(await page.inputValue("#f-lang"), "sv"));
+}, { noise: ["422"] });
+
+test("text goes to a cloud only after a yes", async (page) => {
+  await open(page, "#installningar");
+  await see(page, "#s-where", "All text stannar på datorn");
+  await page.selectOption("#s-backend", "copilot");
+  await see(page, "dialog", /lämnar då datorn[^]*Andra program på datorn/);
+  await page.click("dialog .pri");
+  await eventually(async () => assert.equal(await page.inputValue("#s-backend"), "ollama"));
+  assert.equal((await calls("PATCH", "/api/settings")).length, 0);
+  await page.selectOption("#s-backend", "claude");
+  await page.click("dialog button:has-text('Ja, skicka')");
+  await see(page, "#s-where", "Texten lämnar datorn och skickas till Claude");
+  await see(page, "#mode", "Claude");
+  assert.equal(await page.isVisible("#s-llm_model_ollama"), false);
+  await page.selectOption("#s-backend", "ollama"); // back home: no question
+  await see(page, "#s-where", "All text stannar på datorn");
+  await page.fill("#s-llm_model_ollama", "gpt-oss:120b-cloud");
+  await page.keyboard.press("Tab");
+  await see(page, "dialog", "Skicka texten till");
+  await page.keyboard.press("Escape");
+  await eventually(async () => assert.equal(await page.inputValue("#s-llm_model_ollama"), ""));
+});
+
+test("settings: problems with what to do, models, language and the key", async (page) => {
+  await cmd("set", { status: { problems: [
+    { code: "microphone_not_found", message: "m", data: { name: "<b>USB</b>" } },
+    { code: "whisper_model_missing", message: "m", data: { language: "sv", model: "large" } },
+    { code: "llm_unreachable", message: "m", data: {} },
+    { code: "something_new", message: "From the server", data: {} },
+  ] } });
+  await open(page, "#installningar");
+  await see(page, "#problems", /<b>USB<\/b> är inte ansluten[^]*svenska \(large\)[^]*From the server/);
+  assert.deepEqual(await page.evaluate(lowContrast), []);
+  await shot(page, "settings");
+  await page.click("#check-again");
+  await see(page, "#toast", "Kontrollerat");
+  await page.selectOption("#s-ui_language", "en");
+  await see(page, "#view h1", "Settings");
+  assert.equal(await focused(page), "s-ui_language");
+  await page.click("#rotate");
+  await see(page, "dialog", "stop working until they get the new one");
+  await page.click("dialog button:has-text('Create a new key')");
+  await see(page, "#key-said", "The new key is saved in the file");
+});
+
+test("narrow and dark: the pages for changing things", async (page) => {
+  const check = async (name) => {
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${name} is too wide`);
+    assert.deepEqual(await page.evaluate(lowContrast), [], name);
+    await shot(page, `narrow-${name}`);
+  };
+  await cmd("edit", { id: RELEASE, title: "Långtordutanmellanslag".repeat(8), tags: ["a".repeat(60)] });
+  await open(page, `#mote-${RELEASE}`);
+  await page.click("#export");
+  await check("export");
+  await page.keyboard.press("Escape");
+  await page.click("#more");
+  await check("more");
+  await page.click("#do-process");
+  await check("process");
+  await page.keyboard.press("Escape");
+  await page.click("#edit-details");
+  await check("details");
+  await page.click("#e-cancel");
+  for (const hash of ["#importera", "#ordlista", "#installningar"]) {
+    await open(page, hash);
+    if (hash === "#installningar") await page.click("#fine summary");
+    await check(hash.slice(1));
+  }
+}, { viewport: { width: 380, height: 800 }, colorScheme: "dark" });
+
+test("both languages have the same texts", async (page) => {
+  await open(page);
+  const odd = await page.evaluate(async () => {
+    const read = async (file) => (await (await fetch(file)).text());
+    const all = {};
+    for (const file of ["/js/i18n.js", "/js/strings-manage.js"]) {
+      let lang = null;
+      for (const line of (await read(file)).split("\n")) {
+        const start = line.match(/^  (sv|en): \{/);
+        if (start) lang = start[1];
+        if (/^  \},?$/.test(line)) lang = null;
+        if (!lang) continue;
+        for (const [, key, text] of line.matchAll(/(?:^|[ ,{])([a-z_0-9]+): ("(?:[^"\\]|\\.)*")/g)) {
+          const holes = [...text.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort().join();
+          (all[key] ??= {})[lang] = holes;
+        }
+      }
+    }
+    return Object.entries(all).filter(([, v]) => v.sv !== v.en).map(([key]) => key);
+  });
+  assert.deepEqual(odd, []);
+});
 
 test("narrow and dark: nothing sticks out and the contrast is enough", async (page) => {
   const check = async (name) => {
