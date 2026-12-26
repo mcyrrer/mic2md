@@ -278,11 +278,14 @@ def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
         except (OSError, UnicodeDecodeError):  # usually there is none
             return []
 
+    def keep_original() -> bool:
+        return deps.recording_config("en").keep_raw
+
     job_manager = jobs.JobManager(
         output_dir,
         llm_status.guard,
         terms=terms,
-        keep_original=lambda: deps.recording_config("en").keep_raw,
+        keep_original=keep_original,
     )
     model_files = downloads.Downloads(deps.recording_config)
     recorder = recordings.RecordingManager(
@@ -316,7 +319,7 @@ def create_app(output_dir: Path, *, port: int, deps: Deps) -> FastAPI:
         job_manager,
         refuse_unfinished=recorder.refuse_unfinished,
         refresh_search=app.state.search.refresh,
-        keep_original=deps.recording.config.keep_raw,
+        keep_original=keep_original,
     )
     # Only for openapi.json: the middleware does the checking.
     documented = [Depends(HTTPBearer(auto_error=False, description="The key in the key file."))]

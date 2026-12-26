@@ -101,7 +101,7 @@ class Editor:
         *,
         refuse_unfinished: Callable[[str], None],
         refresh_search: Callable[[], None],
-        keep_original: bool = True,
+        keep_original: Callable[[], bool] = lambda: True,
     ) -> None:
         self._store, self._jobs = store, jobs
         self._refuse_unfinished, self._refresh_search = refuse_unfinished, refresh_search
@@ -183,7 +183,7 @@ class Editor:
                 before = data.decode("utf-8")
                 meta = split_front_matter(edit.normalize(before))[0]
                 text = self._apply(before, meta, change)
-                if text_too and self._keep_original and not meta.get("llm_model"):
+                if text_too and self._keep_original() and not meta.get("llm_model"):
                     original, _ = own_transcript(edit.normalize(before))
                     if original != own_transcript(edit.normalize(text))[0]:
                         keep_raw(path, original)
