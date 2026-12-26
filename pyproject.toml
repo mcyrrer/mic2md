@@ -20,7 +20,7 @@ dependencies = [
 ]
 
 [project.urls]
-Repository = "https://github.com/mcyrrer/McVoice2Text"
+Repository = "https://github.com/mcyrrer/mic2md"
 
 [project.scripts]
 mic2md = "mic2md.cli:app"
