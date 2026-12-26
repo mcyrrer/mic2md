@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from mic2md.meetings import current_events, one_line, participant_label, pick_current
+from mic2md.meetings import current_events, one_line, participant_label
 
 
 class _Date:
@@ -32,26 +32,26 @@ class _Event:
 NOW = datetime(2026, 9, 23, 10, 15)
 
 
-def test_pick_current_ignores_all_day_past_and_future():
+def test_current_events_ignores_all_day_past_and_future():
     events = [
         _Event("all day", datetime(2026, 9, 23), datetime(2026, 9, 24), all_day=True),
         _Event("earlier", datetime(2026, 9, 23, 9), datetime(2026, 9, 23, 10)),
         _Event("later", datetime(2026, 9, 23, 11), datetime(2026, 9, 23, 12)),
     ]
-    assert pick_current(events, NOW) is None
+    assert current_events(events, NOW) == []
 
 
-def test_pick_current_prefers_latest_start_when_overlapping():
+def test_current_events_prefers_latest_start_when_overlapping():
     events = [
         _Event("workshop", datetime(2026, 9, 23, 9), datetime(2026, 9, 23, 12)),
         _Event("standup", datetime(2026, 9, 23, 10), datetime(2026, 9, 23, 10, 30)),
     ]
-    assert pick_current(events, NOW).title() == "standup"
+    assert current_events(events, NOW)[0].title() == "standup"
 
 
-def test_pick_current_end_is_exclusive():
+def test_current_events_end_is_exclusive():
     events = [_Event("done", datetime(2026, 9, 23, 10), datetime(2026, 9, 23, 10, 15))]
-    assert pick_current(events, NOW) is None
+    assert current_events(events, NOW) == []
 
 
 def test_participant_label():
@@ -64,19 +64,19 @@ def test_one_line():
     assert one_line(" Sprint\nplanning  ") == "Sprint planning"
 
 
-def test_pick_current_includes_meetings_starting_within_grace():
+def test_current_events_includes_meetings_starting_within_grace():
     soon = _Event("soon", datetime(2026, 9, 23, 10, 18), datetime(2026, 9, 23, 11))
     later = _Event("later", datetime(2026, 9, 23, 10, 30), datetime(2026, 9, 23, 11))
-    assert pick_current([soon, later], NOW).title() == "soon"
-    assert pick_current([soon], NOW, grace_s=0) is None
+    assert current_events([soon, later], NOW)[0].title() == "soon"
+    assert current_events([soon], NOW, grace_s=0) == []
 
 
-def test_pick_current_prefers_upcoming_over_ending_meeting():
+def test_current_events_prefers_upcoming_over_ending_meeting():
     events = [
         _Event("ending", datetime(2026, 9, 23, 9), datetime(2026, 9, 23, 10, 20)),
         _Event("next", datetime(2026, 9, 23, 10, 20), datetime(2026, 9, 23, 11)),
     ]
-    assert pick_current(events, NOW).title() == "next"
+    assert current_events(events, NOW)[0].title() == "next"
 
 
 def test_current_events_lists_all_overlapping_latest_start_first():

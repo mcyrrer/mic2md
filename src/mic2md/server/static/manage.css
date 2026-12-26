@@ -1,0 +1,82 @@
+/* Changing, importing and exporting sessions, the glossary, the settings, and printing. */
+
+/* session page */
+.tools { position: relative; }
+.menu { position: relative; }
+.popover { position: absolute; right: 0; top: calc(100% + 6px); z-index: 7; width: min(330px, calc(100vw - 32px)); padding: 10px; background: var(--bg); border: 1.5px solid var(--ink); border-radius: 8px; }
+.popover button { border-color: transparent; text-align: left; }
+.popover button:hover { background: var(--soft); }
+.popover p { font-size: 14px; padding: 0 16px; }
+.popover .ck { padding: 0 16px; }
+.danger { color: var(--red); }
+.details { background: var(--soft); border-radius: 12px; padding: clamp(16px, 3vw, 24px); margin-bottom: 28px; }
+.details .chips li { background: var(--rule); }
+.details .note { background: var(--bg); }
+.editor { max-width: 76ch; }
+.editor textarea, dialog textarea { resize: vertical; line-height: 1.5; }
+.edit-text { margin-bottom: 18px; }
+dl { margin: 0; }
+dl div { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 10px; }
+dt { font-weight: 600; }
+dd { margin: 0; overflow-wrap: anywhere; }
+li.split { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; }
+dialog { overflow-wrap: anywhere; }
+dialog small { display: block; padding-left: 34px; }
+.warn code { font-weight: 400; }
+
+.details .box { background: var(--bg); }
+/* An empty message takes no room, but stays where screen readers look for news. */
+:is(.editor, .details, #importform, .pair, .set, dialog) p:empty { position: absolute; }
+#importform { max-width: 820px; }
+
+/* glossary */
+.pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr)); gap: clamp(28px, 4vw, 56px); align-items: start; }
+
+/* settings */
+.set { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.9fr); gap: 16px 40px; padding: 26px 0; border-top: 1.5px solid var(--rule); align-items: start; }
+.set .plain li:first-child { border-top: 0; padding-top: 0; }
+.set small:empty { display: none; }
+.told { gap: 0 10px; justify-content: space-between; }
+.set .value { font-weight: 500; overflow-wrap: anywhere; min-height: 32px; }
+.set code { font: 14px ui-monospace, Menlo, monospace; overflow-wrap: anywhere; }
+#file-problems { margin-bottom: 24px; }
+@media (max-width: 760px) {
+  .set { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 520px) {
+  .menu { position: static; }
+  .popover { left: 0; right: 0; width: auto; }
+  dl div { grid-template-columns: minmax(0, 1fr); gap: 0; }
+}
+
+/* What is printed: the page that the server exports, put in #print by export.js. */
+#print { display: none; }
+@media print {
+  :root:root { --bg: #fff; --ink: #1a1a1a; --dim: #555; --soft: #f4f4f4; --rule: #999; color-scheme: light; }
+  @page { margin: 2cm; }
+  html, body { height: auto; }
+  #print:not(:empty) { display: block; font: 10.5pt/1.5 Figtree, system-ui, sans-serif; overflow-wrap: anywhere; }
+  body:has(#print:not(:empty)) > :not(#print) { display: none !important; }
+  #print main { padding: 0; max-width: none; }
+  #print :is(h1, h2, h3, h4, h5, h6) { line-height: 1.25; margin: 1.4em 0 .4em; font-weight: 700; letter-spacing: 0; break-after: avoid; }
+  #print h1 { font-size: 15pt; }
+  #print header h1 { font-size: 20pt; margin-top: 0; }
+  #print h2 { font-size: 12.5pt; }
+  #print :is(h3, h4, h5, h6) { font-size: 11pt; }
+  #print :is(p, ul, ol, pre, blockquote) { margin: 0 0 .7em; }
+  #print dl div { display: flex; gap: .5em; }
+  #print dt::after { content: ":"; }
+  #print table { border-collapse: collapse; width: 100%; margin: .8em 0; }
+  #print :is(th, td) { border: 1px solid #999; padding: .3em .5em; text-align: left; vertical-align: top; overflow-wrap: break-word; } /* "anywhere" lets a wide column squeeze the others to a letter */
+  #print tr { break-inside: avoid; }
+  #print thead { display: table-header-group; }
+  #print .ta-center { text-align: center; }
+  #print .ta-right { text-align: right; }
+  #print pre { white-space: pre-wrap; background: #f4f4f4; padding: .6em; }
+  #print code { font: .92em ui-monospace, Menlo, Consolas, monospace; }
+  #print blockquote { padding-left: 1em; border-left: 3px solid #bbb; }
+  #print .lines { list-style: none; padding: 0; }
+  #print .lines li { margin: .35em 0; }
+  #print time { font-variant-numeric: tabular-nums; color: #555; }
+  #print :is(p, li) { orphans: 2; widows: 2; }
+}

@@ -27,8 +27,11 @@ HALLUCINATIONS = {
     "svensktextning",
 }
 
+GLOSSARY_FILE = "glossary.txt"  # in the output folder
+
 # Whisper's prompt holds about 224 tokens; leave room for the previous sentence.
 MAX_VOCABULARY_CHARS = 600
+GLOSSARY_FILE = "glossary.txt"  # in the output folder
 PREVIOUS_CHARS = 200
 
 # Whisper's encoder sees 30 s as 1500 frames. A partial only needs the frames for its audio
@@ -94,10 +97,25 @@ def mark_uncertain(text: str, uncertain: set[str]) -> str:
     return _WORD.sub(lambda m: m[0] + "(?)" if word_key(m[0]) in uncertain else m[0], text)
 
 
+# Only from the start of a word: trying from every letter takes quadratic time on a very long one.
+_MARKED = re.compile(r"(?<![\w'’-])[\w'’-]++\(\?\)")
+
+
+def split_uncertain(text: str) -> tuple[str, list[str]]:
+    """Inverse of :func:`mark_uncertain`: the text without the marks, and the marked words."""
+    words = [w.removesuffix("(?)") for w in _MARKED.findall(text)]
+    return _MARKED.sub(lambda m: m[0].removesuffix("(?)"), text), list(dict.fromkeys(words))
+
+
 def read_glossary(path: Path) -> list[str]:
+    """:func:`glossary_terms` of a file."""
+    return glossary_terms(path.read_text(encoding="utf-8"))
+
+
+def glossary_terms(text: str) -> list[str]:
     """One term per line; blank lines and ``#`` comments are skipped, duplicates dropped."""
     terms: list[str] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         term = " ".join(line.split())
         if term and not term.startswith("#") and term not in terms:
             terms.append(term)

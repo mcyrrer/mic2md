@@ -3,7 +3,7 @@
 ## Overview
 
 `mic2md` is a single-user, local-first CLI for real-time dictation on macOS Apple
-Silicon. It has no server, no persisted process, and no concept of accounts: each
+Silicon. It has no central server, no background process, and no concept of accounts: each
 invocation is one operation (record, polish, summarize, tag, reindex) that reads and
 writes plain Markdown files on disk. The three external systems it talks to are all
 optional and independently substitutable: the microphone (via `sounddevice`), the
@@ -21,18 +21,19 @@ mic → frames → Segmenter (VAD) → utterance audio → Transcriber (whisper.
     → (optional) summarize / tag pass → index.md rebuild
 ```
 
-Two threads only: the `sounddevice` callback thread (produces frames into a
-`queue.Queue`, does no work) and the main thread (`Recorder.run`, consumes the queue,
-drives VAD, transcription, and UI). `llm._run_cli` additionally spawns short-lived
-reader/writer threads per external CLI call, joined before returning.
+Two threads record: the `sounddevice` callback thread (produces frames into a
+`queue.Queue`, does no work) and the one that runs `RecordingEngine` (consumes the queue, drives
+VAD and transcription, and is the only one to touch the Whisper model). In the CLI that is the main
+thread, which also reads the keys; a server gives the engine a thread of its own. An LLM call (`llm._pump`) additionally reads in a short-lived
+thread, so that the caller can be cancelled while it waits; `llm._run_cli` adds threads that feed
+stdin and read stderr.
 
 ## Key Components
 
 - **`cli.py`** — Typer app and orchestration layer. Defines all commands and shared
-  options, and hosts the `Recorder` class, which is the main-loop state machine tying
-  together audio, VAD, transcription and the writer. Also owns interactive prompts
-  (`_ask`, `_meeting_meta`, `_import_external`) and the LLM-progress spinner
-  (`LlmProgress`/`LineStreamer`/`_stream_llm`). No other module talks to Typer, rich
+  options, owns the interactive prompts (`_ask`, `_meeting_meta`, `_import_external`), and shows
+  the events of the engine (`RecordingScreen`, which also reads the keys for typed notes) and of
+  the pipeline (`StepPrinter`/`LineStreamer`). No other module talks to Typer, rich
   `Console`, or `sys.stdin`/`stdout` directly — `cli.py` is the only place user I/O
   happens (aside from `models.py`'s download progress bar).
 - **`audio.py`** — `MicStream` (context manager wrapping a `sounddevice.InputStream`,
@@ -60,14 +61,31 @@ reader/writer threads per external CLI call, joined before returning.
 - **`llm.py`** — Backend-agnostic chat interface (`chat()` dispatches to
   `_ollama_chat`/`_claude_chat`/`_copilot_chat`) plus the three prompt templates
   (`SYSTEM_PROMPT` for polish, `SUMMARY_PROMPT`, `TAGS_PROMPT`) and post-processing
-  (`strip_wrapping`, `drop_title_time`, tag `normalize_tag`/`parse_tags`). `check()`
+  (`strip_wrapping`, `drop_title_time`, `parse_tags`). `check()`
   validates a backend is reachable/installed before a recording starts, so failures
   surface early with an actionable message. CLI backends run via `_run_cli` from an
   empty temp directory specifically to avoid loading the *target* project's own
   CLAUDE.md/AGENTS.md into the polishing model's context.
+- **`engine.py`** — `RecordingEngine`, the state machine that ties together audio, VAD,
+  transcription and the writer: `loading → recording → finishing → done | failed`. Used through
+  `run()` or `start()`, `stop()`, `add_note()` and a callback for events (state, partial, line, note,
+  level, busy, error). `stop()` can be called from any thread at any time; the sentence in progress is
+  always finished, and nothing said after it is kept. `recording_lock()` allows one recording per computer.
+- **`longtext.py`** — Estimates tokens, cuts a transcript between lines and joins the polished parts.
+  `llm.Calls` uses it when a text and its answer don't fit in the model's window.
+- **`actions.py`**, **`deadlines.py`** — The task list of actions and decisions in the session file: reading,
+  editing, merging new suggestions with your changes, and the LLM call for them.
+- **`pipeline.py`** — The LLM steps (`polish`, `tags`, `actions`, `summary`) on a session file, for the CLI and
+  the web server. `process_session` checks that the model is there, reads the file, checks consent, runs the steps in order, saves each
+  result at once and rebuilds the index. Progress goes to a callback as `Event`; the outcome is a
+  `Result`. Knows nothing about terminals. `cancel` (a `threading.Event`) stops it from another
+  thread.
+- **`locks.py`** — `file_lock(path, kind)`, held against other threads and, with `flock` on a small
+  file in the config folder, against other processes. Two kinds: `run` (one LLM run per file) and
+  `write` (read, change, write back), so an edit never waits for a model.
 - **`meetings.py`** — Isolated EventKit integration (macOS Calendar). Finds the
   meeting "in progress" (with a 5-minute grace window before start) and its
-  attendees, exposed as a single `current_meeting()` call the CLI treats as
+  attendees, exposed as a single `current_meetings()` call the CLI treats as
   best-effort (any exception is caught and just produces an interactive prompt or
   empty metadata instead of blocking a recording).
 - **`index.py`** — Rebuilds `index.md` by scanning every session file's front matter
@@ -77,7 +95,7 @@ reader/writer threads per external CLI call, joined before returning.
 - **`writer.py`** — All Markdown file-format logic: front-matter
   serialization/parsing, session filename/path derivation, the append-as-you-go
   `SessionWriter`, atomic final rewrite (`write_final`), summary-block
-  insertion/extraction, tag formatting, and external-file import
+  insertion/extraction, tag normalizing, merging and formatting, and external-file import
   (`import_document`). This is the module that encodes the on-disk data format and is
   the single source of truth for it — `cli.py` and `index.py` both depend on its
   parsing functions rather than re-implementing front-matter handling.
@@ -85,18 +103,36 @@ reader/writer threads per external CLI call, joined before returning.
   uncertain-word underlining) with no side effects beyond producing `rich` renderables;
   `cli.py` is responsible for actually printing it via `Live`.
 
+- **`server/`** — `mic2md web`: a FastAPI app on `127.0.0.1` with a JSON API for the sessions and the
+  static web UI. `auth.py` checks every request in one middleware, `sessions.py` reads the files (the
+  list is cached per file by time and size), `markdown.py` makes harmless HTML. `recordings.py` owns the
+  one recording: the engine's events go through `feed.py` to any number of browsers, and `jobs.py` runs
+  the LLM steps from a queue, one job at a time, after `cloud.py` has checked where the text goes.
+  `downloads.py` fetches speech recognition models. A recording ends when its file is complete; its LLM
+  steps are then an ordinary job, so the next meeting can start at once. State is only kept in
+  memory: Markdown files stay the source of truth. Imported only by that command.
+- **`search.py`** — Full-text search in the sessions (SQLite FTS5). The database is a cache outside
+  the output folder, compared with the files before every search, so a new recording or a finished step
+  is found at once. A thread builds it in small batches from when the server starts; searches answer
+  from what is there.
+- **`settings.py`** — The user's config folder and the API key in it, and where the search index is.
+- **`preferences.py`** — `settings.json`: every setting with its default and check, a reading that never
+  fails, and one way to change it. The CLI gets it as Click's `default_map`, the server reads it at every use.
+- **`templates.py`** — Your own instructions for the summary, one file per session type.
+
 ## Key Use Cases
 
 1. **Record** (`mic2md`, default command) — Loads/downloads the Whisper model,
-   optionally looks up the calendar meeting (or asks interactively on a TTY),
+   takes the recording lock, optionally looks up the calendar meeting (or asks interactively on a TTY),
    opens the mic, and loops: segment → transcribe finished utterances → append to
    the session file live, while also re-transcribing the in-progress utterance as a
    fast "partial" purely for on-screen preview (never persisted). Ctrl+C stops the
-   loop; `Recorder.finish` re-commits any interrupted utterance and flushes the
-   segmenter's tail buffer so nothing spoken is lost. Then runs one polish pass and
+   loop without interrupting anything; `RecordingEngine._finish` transcribes the sound still in the
+   queue and the segmenter's tail buffer so nothing spoken is lost, also if Ctrl+C is pressed
+   again (once more, 3 seconds after the message about it, gives up on them, for a Whisper that hangs). Then runs one polish pass and
    (if not `--no-llm`) one tagging pass, writes the final file, and rebuilds the
    index. With no subcommand this is actually implemented as `summarize` under the
-   hood (record → polish → summarize → tag in one pass).
+   hood (record → polish → tag → list actions → summarize in one pass).
 2. **Polish** (`mic2md polish FILE` / `p`) — Re-runs just the LLM cleanup pass on an
    existing session file's raw transcript (or imports an external file first). Used to
    retry a failed/skipped polish, or to re-polish with a different backend/model.
@@ -108,7 +144,7 @@ reader/writer threads per external CLI call, joined before returning.
    summary block in place.
 4. **Tag** (`mic2md tag [FILES...] [--all]`) — Backfills/refreshes the `tags:` front
    matter on existing session files (e.g. ones made before tagging existed, or
-   `--all` for every currently-untagged session), reusing `index.known_tags` so the
+   `--all` for every session without LLM tags), reusing `index.known_tags` so the
    model prefers existing tags over near-duplicate new ones.
 5. **Reindex** (`mic2md reindex`) — Migrates any session files sitting flat in the
    output directory (older layout) into `transcripts/YYYY-MM/`, then rebuilds
@@ -120,6 +156,8 @@ reader/writer threads per external CLI call, joined before returning.
    free session-name slot; the original file is never modified or deleted.
 7. **Models** (`mic2md models`) — Lists the Whisper model registry and cache status;
    pure read, no recording/LLM involved.
+8. **Web** (`mic2md web` / `w`) — Serves the UI and the API until Ctrl+C: reads
+   sessions, records, and runs LLM steps. Ctrl+C during a recording saves it first.
 
 ## Domain Rules & Invariants
 
@@ -127,16 +165,27 @@ reader/writer threads per external CLI call, joined before returning.
   they're transcribed (`SessionWriter.append`), before any LLM call. If polish fails
   or is skipped (`--no-llm`, Ollama unreachable, LLM error, Ctrl+C during polish), the
   raw transcript is kept as the file's body and a warning is printed — the code path
-  never crashes or discards it (`_run_polish` returns `None` on any `LLMError` or
-  `KeyboardInterrupt`).
-- **Raw text is dropped only after a successful polish.** `write_final`/`finalize`
-  only replace the raw body with the polished text when `polished` is truthy;
+  never crashes or discards it (`pipeline.process_session` turns every failure of a step into an
+  entry in its `Result`, and into `failed:` in the front matter).
+- **A failure costs one sentence, not the recording.** If Whisper fails twice on a sentence, a line
+  `[t] (not transcribed, N s)` takes its place and its sound is kept in memory for another try at the
+  end. Three in a row end the recording. A lost microphone is opened again for about 10 seconds, and
+  the gap is marked too. These lines stay in the polished text (`writer.keep_gaps`).
+- **An edit made during the recording is kept**, a `sensitive: true` above all. `finalize` then only
+  adds the duration and lines that aren't in the file yet. If recorded lines are gone from it (an editor
+  saved an older version), all of them are kept in `<name>.raw.md`, or put back if no text was left.
+- **An edit made while a model works is never overwritten.** Before saving, the file is read again.
+  Tags and a summary are added to what is there now. Polish replaces the text, so if the file changed
+  it fails and says why.
+- **Raw text is replaced only after a successful polish, and kept.** The original goes to
+  `<name>.raw.md` first (`writer.keep_raw`, never overwritten; `--no-keep-raw` skips it), and a
+  re-run of `polish` starts from it. `write_final` only replaces the raw body with the polished text when `polished` is truthy;
   otherwise the raw text (with a synthesized `# Transcript …` heading) becomes the
   final content.
 - **Atomic rewrites everywhere a file is finalized or rebuilt.** Every place that
   replaces a whole file's content (`writer.write_final`, `insert_summary`,
   `update_front_matter`, `import_document`, `index.update`, `models.download`) writes
-  to a `<name>.tmp` sibling and calls `Path.replace()`, so a crash mid-write can never
+  to a temp file beside it and calls `Path.replace()`, so a crash mid-write can never
   leave a half-written file in place of a good one.
 - **Session filenames are the identity key.** `writer.session_filename`:
   `%Y-%m-%dT%H-%M-%S.md`, ISO 8601 with `-` instead of `:`, plus an optional
@@ -153,13 +202,17 @@ reader/writer threads per external CLI call, joined before returning.
   block (also accepting the pre-rename `voice2text:summary` marker for backward
   compatibility) — the summary block is always stripped before transcript text is
   fed back into any LLM prompt.
+- **Sensitive text needs consent to leave the computer.** `pipeline.process_session` raises
+  `ConsentRequired` for a session marked `sensitive: true` before anything is sent, so no caller can
+  forget it (`cli._may_send` runs the same check first, to be able to ask), and `index.collect` replaces such a session's
+  title and tags before anything else sees them.
 - **`index.md` is a derived, disposable artifact.** It is fully regenerated from
   session front matter on every mutating command and by `reindex`; the code never
   edits it incrementally, and its own footer tells the reader edits will be
   overwritten.
 - **Partial (in-progress) transcriptions are never persisted** — they exist only in
   `LiveView.partial` for on-screen preview and are recomputed with fast, low-context,
-  greedy decoding; only `Recorder.commit` (finished utterances) writes to the
+  greedy decoding; only `RecordingEngine._commit` (finished utterances) writes to the
   `SessionWriter`.
 - **pywhispercpp param statefulness.** `Model.transcribe(**params)` mutates a shared
   struct that persists between calls, so `Transcriber.transcribe` must set every
@@ -184,7 +237,7 @@ reader/writer threads per external CLI call, joined before returning.
 
 ## User Roles
 
-Single-user, local CLI — there is no authentication, multi-tenancy, or shared state.
+Single-user, local CLI — apart from the key to `mic2md web` there is no authentication, multi-tenancy, or shared state.
 The only "role" distinction in the code is environmental, not a user role: whether
 stdout is a TTY (interactive prompts + rich UI) vs. piped (`_emit_stdout` writes only
 the final document, so `mic2md | pbcopy` works), and whether a run is attended

@@ -60,11 +60,6 @@ def current_events(events: list, now: datetime, grace_s: float = GRACE_S) -> lis
     return current
 
 
-def pick_current(events: list, now: datetime, grace_s: float = GRACE_S) -> object | None:
-    """The default meeting: the current one that started last."""
-    return next(iter(current_events(events, now, grace_s)), None)
-
-
 def _request_access(store) -> bool:
     import EventKit
 
@@ -102,11 +97,6 @@ def to_meeting(event) -> Meeting:
         start=datetime.fromtimestamp(_start(event)),
         end=datetime.fromtimestamp(_end(event)),
     )
-
-
-def current_meeting(now: datetime | None = None) -> Meeting | None:
-    """The meeting in progress that started last, or None (see ``current_meetings``)."""
-    return next(iter(current_meetings(now)), None)
 
 
 def current_meetings(now: datetime | None = None) -> list[Meeting]:

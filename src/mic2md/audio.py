@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import queue
 from collections import deque
 from collections.abc import Callable
@@ -90,6 +91,8 @@ class Segmenter:
     def feed(self, frame: np.ndarray) -> np.ndarray | None:
         """Consume one frame; return a finished utterance when one ends."""
         level = rms(frame)
+        # First: if the detector fails, the frame has not been counted.
+        loud = self.detector(frame) if self.detector else False
         self.level = level
         pos = self._fed
         self._fed += frame.size
@@ -101,7 +104,8 @@ class Segmenter:
                 self._noise = float(np.median(self._calib))
             return None
 
-        loud = self.detector(frame) if self.detector else level >= self.threshold
+        if not self.detector:
+            loud = level >= self.threshold
         self.speaking = loud
 
         if not self._buf:
@@ -135,6 +139,22 @@ class Segmenter:
         """Return whatever is buffered (used when recording stops)."""
         return self._finish() if self._buf else None
 
+    def take(self) -> tuple[list[np.ndarray], float]:
+        """The frames that are buffered, however little speech there is in them, and when they (or
+        else the next frame) start; for when speech detection no longer works."""
+        frames, self._buf = self._buf, []
+        return frames, (self._start if frames else self._fed) / self.sample_rate
+
+    def jump_to(self, seconds: float) -> None:
+        """The next frame starts here: there was a time without sound. Call after flush()."""
+        self._preroll.clear()
+        self._fed = max(self._fed, int(seconds * self.sample_rate))
+
+    @property
+    def position_s(self) -> float:
+        """Where the next frame starts, in seconds from the first one."""
+        return self._fed / self.sample_rate
+
     def _finish(self) -> np.ndarray | None:
         audio = np.concatenate(self._buf)
         self.last_start_s = self._start / self.sample_rate
@@ -153,12 +173,15 @@ class MicStream:
         self.device = device
         self.sample_rate = sample_rate
         self.frames: queue.Queue[np.ndarray] = queue.Queue()
-        self.overflows = 0
         self._stream = None
+        self.name = ""  # of the device that was opened
+        # Set when the recording is stopped: from then on nothing that is heard is kept, however
+        # long it takes to close the device.
+        self.muted = False
 
     def _callback(self, indata, frames, time_info, status) -> None:  # noqa: ARG002
-        if status and status.input_overflow:
-            self.overflows += 1
+        if self.muted:
+            return
         self.frames.put(indata[:, 0].copy())
 
     def __enter__(self) -> MicStream:
@@ -173,19 +196,57 @@ class MicStream:
             callback=self._callback,
         )
         self._stream.start()
+        with contextlib.suppress(Exception):
+            self.name = sd.query_devices(self._stream.device)["name"]
         return self
 
+    def again(self) -> MicStream:
+        """A new stream for the same microphone, after this one has stopped and been closed.
+
+        The same device only, also when the computer has numbered them anew since; if none was
+        chosen, whatever is the default now. Raises an exception if it isn't there."""
+        import sounddevice as sd
+
+        # PortAudio only looks for devices when it starts.
+        with contextlib.suppress(Exception):
+            sd._terminate()
+        sd._initialize()
+        device = self.device
+        if isinstance(device, int) and self.name:
+            same = [i for i, name, _ in list_input_devices() if name == self.name]
+            if not same:
+                raise RuntimeError(f"{self.name} is not connected.")
+            device = device if device in same else same[0]
+        return MicStream(device, self.sample_rate)
+
     def __exit__(self, *exc) -> None:
-        if self._stream is not None:
-            self._stream.stop()
-            self._stream.close()
-            self._stream = None
+        stream, self._stream = self._stream, None
+        if stream is not None:
+            try:
+                stream.stop()
+            finally:
+                stream.close()
+
+    @property
+    def active(self) -> bool:
+        """Whether the sound system still delivers: false after it gave up on the device."""
+        try:
+            return self._stream is not None and self._stream.active
+        except Exception:  # PortAudio raises plain Exceptions
+            return False
 
 
-def list_input_devices() -> list[tuple[int, str, bool]]:
-    """Return (index, name, is_default) for every device with input channels."""
+def list_input_devices(refresh: bool = False) -> list[tuple[int, str, bool]]:
+    """Return (index, name, is_default) for every device with input channels.
+
+    PortAudio looks for devices only when it starts. ``refresh`` starts it again, so that a program
+    that runs for long finds a new headset, and the new default. It breaks open streams, so never do
+    that while something records in this process."""
     import sounddevice as sd
 
+    if refresh:
+        sd._terminate()
+        sd._initialize()
     default_in = sd.default.device[0]
     return [
         (i, d["name"], i == default_in)
