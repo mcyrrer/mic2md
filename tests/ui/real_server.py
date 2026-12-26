@@ -26,8 +26,10 @@ from recording_fakes import FakeOllama, Studio  # noqa: E402
 
 from mic2md import settings  # noqa: E402
 from mic2md.meetings import Meeting  # noqa: E402
+from mic2md.preferences import Fixed  # noqa: E402
 from mic2md.server import app as server  # noqa: E402
 from mic2md.server.auth import Auth  # noqa: E402
+from mic2md.server.preferences import LiveSettings  # noqa: E402
 
 DEMO = [
     "Then we can start. The first point is the plan for the release.",
@@ -96,13 +98,20 @@ def main() -> None:
     meeting = Meeting("Planning 2.4", ["Anna Berg", "Lund, Erik"], now, now + timedelta(hours=1))
     sock = server.bind(0)
     port = sock.getsockname()[1]
+    # As if these were given as options; the rest is read from settings.json.
+    fixed = {"ollama_url": ollama.url, "llm_model_ollama": "fake", "threshold": 0.01}
     deps = server.Deps(
-        auth, model="fake", llm_url=ollama.url, recording=recording, find_meetings=lambda: [meeting]
+        auth,
+        recording=recording,
+        find_meetings=lambda: [meeting],
+        settings=LiveSettings({name: Fixed(value, "flag") for name, value in fixed.items()}),
+        new_key=settings.rotate_key,
     )
     web_app = server.create_app(output_dir, port=port, deps=deps)
     url = f"http://127.0.0.1:{port}"
     login = f"{url}/login?code={auth.new_code(300)}"
     hello = {"url": url, "login": login, "output_dir": str(output_dir), "key": auth.key}
+    hello["config_dir"] = os.environ["MIC2MD_CONFIG_DIR"]
     print(login if args.demo else json.dumps(hello), flush=True)
     if args.demo:
         threading.Thread(target=talk, args=(studio,), daemon=True).start()

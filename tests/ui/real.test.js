@@ -1,6 +1,6 @@
 // The web UI in Chromium against the real server, engine and pipeline, with a fake microphone,
 // Whisper and Ollama (real_server.py):  node tests/ui/real.test.js [name filter]
-// Needs Playwright with Chromium. PYTHON=<path> picks the Python; default: the one in .venv, else uv's.
+// Needs Playwright with Chromium. SHOTS=<folder> saves the printed page there. PYTHON=<path> picks the Python; default: the one in .venv, else uv's.
 "use strict";
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
@@ -297,6 +297,147 @@ test("a lost microphone keeps the text", async (page, server) => {
   await see(page, "#view", "Try again");
 });
 
+/** Import a text on its page; resolves to the session as the API gives it. */
+async function importText(page, server, text, { title = "", sensitive = false, process = false } = {}) {
+  await page.goto(`${server.url}/#importera`);
+  await page.fill("#i-text", text);
+  await page.fill("#i-title", title);
+  await page.setChecked("#i-sensitive", sensitive);
+  await page.setChecked("#i-process", process);
+  await page.click("#i-send");
+  await eventually(() => assert.match(page.url(), /#mote-\d{4}/));
+  await page.waitForSelector("#edit-details");
+  return server.api(`/api/sessions/${page.url().split("#mote-")[1]}`);
+}
+const HOSTILE = "<img src=x onerror=window.hacked=1><script>window.hacked=1</script>";
+
+test("import, change, mark as sensitive, delete and undo", async (page, server) => {
+  const session = await importText(page, server, `---\ndate: 2026-11-03T09:30:00\nlanguage: sv\ntags: [arkiv]\n---\n\nVi sågs. ${HOSTILE}\n\n[00:01:10] Klart.\n`, { title: `Möte ${HOSTILE}` });
+  assert.deepEqual([session.started.slice(0, 16), session.language, session.tags], ["2026-11-03T09:30", "sv", ["arkiv"]]);
+  await see(page, "#view h1", HOSTILE);
+  await page.click("#edit-details");
+  await page.fill("#e-title", "Lönesamtal med Erik");
+  await page.fill("#e-people", "Erik Lund, Åsa Öberg");
+  await page.click("#e-save");
+  await see(page, "#view h1", "Lönesamtal med Erik");
+
+  // The file is changed in another program while the text is edited here.
+  await page.click("#tab-original");
+  await page.click("#edit-original");
+  const mine = "Vi sågs igen.\n\n[00:01:10] Allt klart.";
+  await page.fill("#edit-body", mine);
+  const name = Object.keys(server.files()).find((file) => !file.endsWith(".raw.md"));
+  const month = path.join(server.output_dir, "transcripts", "meeting", "2026-11");
+  fs.writeFileSync(path.join(month, name), server.files()[name].replace("Klart.", "Ändrat i Obsidian."));
+  await page.click("#edit-body-save");
+  await see(page, "#edit-body-clash", "ändrats någon annanstans");
+  assert.match(await page.inputValue("#edit-body-theirs"), /Ändrat i Obsidian/);
+  assert.equal(await page.inputValue("#edit-body"), mine);
+  await page.click("#edit-body-mine");
+  await see(page, "#panel", "Allt klart.");
+  assert.match(server.files()[name], /Allt klart\./);
+
+  await page.click("#more");
+  await page.click("#do-hide");
+  await eventually(() => assert.match(page.url(), /#mote-2026-11-03T09-30-00(\/|$)/));
+  await see(page, "#view h1", "Lönesamtal med Erik");
+  assert.ok(!Object.keys(server.files()).join().includes("mote-"));
+  await page.goto(`${server.url}/#oversikt`);
+  await see(page, ".line", "Enskilt samtal");
+  assert.ok(!(await page.innerText("body")).includes("Lönesamtal"));
+
+  await page.click(".line a");
+  await page.click("#more");
+  await page.click("#do-delete");
+  await see(page, "#deleted", "Enskilt samtal");
+  assert.equal(Object.keys(server.files()).length, 0);
+  await page.click("#deleted button");
+  await see(page, ".line", "Enskilt samtal");
+  assert.ok(Object.values(server.files()).some((text) => text.includes("Allt klart.")));
+  assert.equal(await page.evaluate(() => window.hacked), undefined);
+}, { locale: "sv-SE", noise: ["409"] });
+
+test("import and process, change the summary, and process again over it", async (page, server) => {
+  await importText(page, server, "We met and talked about the budget.", { title: "Budget", process: true });
+  await see(page, "#panel", "The summary.");
+  await page.click("#edit-sammanfattning");
+  await page.fill("#edit-summary", "My own words.");
+  await page.click("#edit-summary-save");
+  await see(page, "#panel", "My own words.");
+  await see(page, "#panel", "Call Bo"); // the actions are still there
+  await page.click("#more");
+  await page.click("#do-process");
+  await page.uncheck("#step-actions");
+  await see(page, "dialog", "You have changed this text");
+  await page.click("dialog .pri");
+  await page.click("dialog button:has-text('Replace my changes')");
+  await see(page, "#panel", "The summary.");
+  assert.ok(!Object.values(server.files()).join().includes("My own words."));
+}, { noise: ["409"] });
+
+test("exports: Markdown, Word and the printed page", async (page, server) => {
+  const wide = "| # | Fråga | Ansvarig |\n|---|:---|---:|\n| 1 | Ska pilotkunderna få kunddokumentationssystemet tidigare, och i så fall med vilken support? | Anna Berg |";
+  await importText(page, server, `## Öppna frågor\n\n${wide}\n\n${HOSTILE}\n\n${"Ett längre stycke om releasen. ".repeat(400)}`, { title: "Export: å/ä", sensitive: true });
+  await page.click("#export");
+  await see(page, "#x-warning", "skyddas inte längre");
+  for (const kind of ["md", "docx"]) {
+    if (kind !== "md") await page.click("#export");
+    const [download] = await Promise.all([page.waitForEvent("download"), page.click(`#x-${kind}`)]);
+    assert.match(download.suggestedFilename(), new RegExp(`^[^/:]+\\.${kind}$`));
+    assert.ok(!download.suggestedFilename().includes("Export")); // sensitive
+    const data = fs.readFileSync(await download.path());
+    if (kind === "md") assert.match(String(data), /# Export: å\/ä[^]*Öppna frågor/);
+    else assert.equal(data.subarray(0, 2).toString(), "PK");
+  }
+  await page.evaluate(() => { window.print = () => { window.printed = document.title; }; });
+  await page.click("#export");
+  await page.click("#x-print");
+  await eventually(async () => assert.ok(await page.evaluate(() => window.printed)));
+  assert.ok(!(await page.evaluate(() => window.printed)).includes("Export"));
+  await page.emulateMedia({ media: "print" });
+  const printed = await page.innerText("body");
+  assert.match(printed, /Export: å\/ä[^]*Öppna frågor[^]*Ansvarig/);
+  assert.ok(!printed.includes("Inställningar") && !printed.includes("Redigera"));
+  const cells = await page.locator("#print td").evaluateAll((all) => all.map((td) => td.getBoundingClientRect().width));
+  assert.ok(cells[0] < cells[1] && cells[2] > 40, String(cells));
+  const pdf = await page.pdf(process.env.SHOTS ? { path: path.join(process.env.SHOTS, "print.pdf") } : {});
+  assert.ok((String(pdf).match(/\/Type \/Page\b/g) ?? []).length >= 2); // the long text goes on
+  assert.equal(await page.evaluate(() => window.hacked), undefined);
+}, { locale: "sv-SE" });
+
+test("settings, the glossary, templates and a new key reach the files", async (page, server) => {
+  const file = (name) => path.join(server.config_dir, name);
+  await page.goto(`${server.url}/#installningar`);
+  await see(page, "#s-ollama_url-locked", "Decided by an option");
+  await page.selectOption("#s-type", "thoughts");
+  await see(page, "#s-type-said", "Saved");
+  await page.uncheck("#s-keep_raw");
+  await see(page, "#s-keep_raw-said", "Saved");
+  const saved = JSON.parse(fs.readFileSync(file("settings.json"), "utf8"));
+  assert.deepEqual([saved.type, saved.keep_raw], ["thoughts", false]);
+  await page.click("#rotate");
+  await page.click("dialog button:has-text('Create a new key')");
+  await see(page, "#key-said", "saved in the file");
+  const old = server.key;
+  server.key = fs.readFileSync(file("api-key"), "utf8").trim();
+  assert.notEqual(server.key, old);
+
+  await page.goto(`${server.url}/#spela-in`); // still signed in
+  await eventually(async () => assert.equal(await page.inputValue("#f-type"), "thoughts"));
+  await page.goto(`${server.url}/#ordlista`);
+  await page.fill("#gloss", "Åsa Öberg\nKB-Whisper");
+  await page.click("#gloss-save");
+  await see(page, "main", "Saved.");
+  assert.equal(fs.readFileSync(path.join(server.output_dir, "glossary.txt"), "utf8").trim(), "Åsa Öberg\nKB-Whisper");
+  await page.fill("#tpl-meeting", "Only decisions");
+  await page.click("#tpl-meeting-save");
+  await see(page, "main", "Your own template is used");
+  assert.equal((await server.api("/api/templates/meeting")).builtin, false);
+  await page.click("#reset-meeting");
+  await see(page, "#toast", "built-in template is back");
+  assert.equal((await server.api("/api/templates/meeting")).builtin, true);
+});
+
 test("Ctrl+C in the terminal saves the recording first", async (page, server) => {
   await record(page, server);
   await server.say("A whole sentence.");
@@ -321,14 +462,14 @@ async function main() {
   let failed = 0;
   for (const { name, fn, options } of tests) {
     if (process.argv[2] && !name.includes(process.argv[2])) continue;
-    const { noise = [] } = options;
+    const { noise = [], locale = "en-US" } = options;
     const problems = [];
     const began = Date.now();
     let server;
     let context;
     try {
       server = await startServer();
-      context = await browser.newContext({ locale: "en-US" });
+      context = await browser.newContext({ locale });
       context.setDefaultTimeout(8000);
       context.on("page", (page) => {
         page.on("pageerror", (error) => problems.push(`page error: ${error.stack}`));
