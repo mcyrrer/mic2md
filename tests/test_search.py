@@ -3,7 +3,6 @@ import contextlib
 import json
 import os
 import random
-import re
 import sqlite3
 import stat
 import threading
@@ -793,10 +792,10 @@ def test_nothing_is_left_of_a_deleted_session(out, how):
     before = _db(out).stat().st_ino
     ix.update()
     live = {w for _, numbers in files[30:] for w in numbers}
-    left = set(
-        re.findall(rb"070\d{7}", b"".join(p.read_bytes() for p in _db(out).parent.iterdir()))
-    )
-    assert {w.decode() for w in left} <= live
+    gone = {w for _, numbers in files[:30] for w in numbers} - live
+    data = b"".join(p.read_bytes() for p in _db(out).parent.iterdir())
+    # Not every "070…": the times of the files are in there too, in nanoseconds.
+    assert not [w for w in gone if w.encode() in data]
     assert ix.search(files[30][1][0], [str(files[30][0])]).total == 1
     assert _count(out) == (10 if how == "deleted" else 40)
     after = _db(out).stat().st_ino
