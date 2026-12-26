@@ -607,3 +607,15 @@ def test_the_terminal_asks_before_it_replaces_an_edit(
     assert done.exit_code == 0, done.output
     assert "HANDWRITTEN" not in path.read_text()
     assert path.with_name(path.stem + ".raw.1.md").read_text() == "HANDWRITTEN\n"
+
+
+def test_changed_while_the_job_waited(client, out, path, model):
+    first = process(client, make(out, 2), "polish")
+    assert model.started.wait(5)
+    second = process(client, path, "summary")
+    path.write_text(edit.set_keys(path.read_text(), {"summary_edited": "true"}))
+    model.go.set()
+    ended(client, first)
+    job = ended(client, second)
+    assert job["error"]["code"] == "would_replace_edited" and model.calls == 1
+    assert "The summary." in path.read_text()

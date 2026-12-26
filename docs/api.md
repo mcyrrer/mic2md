@@ -333,7 +333,7 @@ the file from the start, so they can be run after a crash; `failed_steps` leaves
 
 If `polish` would replace a text that you changed (`body_edited`), or `summary` a summary (`summary_edited`), the
 answer is 409 `edited`, unless you send `"replace_edited": true`. The job looks again before each step, and fails with
-`edited` if you changed it since. What is replaced is first saved beside the session as `.raw.<n>.md`, unless
+`would_replace_edited` if you changed it since. What is replaced is first saved beside the session as `.raw.<n>.md`, unless
 `keep_raw` is off. Only changes through the API are known, not those made in an editor.
 
 An `allow_cloud` for a session that isn't sensitive doesn't count if it is marked so before the text is sent.
@@ -346,7 +346,7 @@ written so far, in all parts of a long text. `error` is `{code, message}`:
 `llm_unreachable`, `llm_model_missing`, `llm_cli_missing`, `llm_timeout`, `llm_too_long` (the
 answer), `llm_text_too_long`, `llm_no_room` (because of the glossary and notes), `llm_bad_answer`, `llm_failed`,
 `cloud_consent_required`, `cloud_unknown`, `cloud_moved` (another service than when it was started),
-`file_changed`, `edited`, `no_transcript`, `disk` or `internal`.
+`file_changed`, `would_replace_edited`, `no_transcript`, `disk` or `internal`.
 
 ### `GET /api/jobs`, `GET /api/jobs/{id}`, `POST /api/jobs/{id}/cancel`
 
