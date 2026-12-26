@@ -176,8 +176,18 @@ export default {
           document.getElementById(id)?.focus({ preventScroll: true });
         });
         return made;
-      }, { shown: languageName, wide: true })),
+      }, { shown: languageName, wide: true }), themeField()),
       part("api", "set_api", "set_api_help", keyPart()));
+
+    /** Kept in this browser (js/theme.js), not in the settings file. */
+    function themeField() {
+      const el = h("select", { id: "s-theme", "aria-describedby": "s-theme-help", onchange: () => globalThis.theme.set(el.value || null) },
+        ["", "light", "dark"].map((value) => h("option", { value }, t(`theme_${value || "auto"}`))));
+      const show = () => { el.value = globalThis.theme.get() ?? ""; };
+      show();
+      ctx.listen(window, "mic2md:theme", show);
+      return h("div", { class: "field w" }, h("label", { for: "s-theme" }, t("set_theme")), el, h("small", { id: "s-theme-help" }, t("set_theme_help")));
+    }
 
     fields.forEach((one) => one.update());
     ctx.listen(window, "mic2md:status", () => {

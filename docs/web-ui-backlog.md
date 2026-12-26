@@ -161,7 +161,7 @@ text keeps up with the server in the same process.*
 
 ### 9. UI: shell and overview (M)
 
-- [x] Menu, light and dark theme, and a clear sign of whether text stays local or goes to a cloud.
+- [x] Menu, light and dark theme (auto by default, or chosen under Settings), and a clear sign of whether text stays local or goes to a cloud.
 - [x] Recent sessions, including failed LLM runs.
 - [x] Styles and fonts are served from the package. Nothing is loaded from the internet.
 - [x] Strict content security policy.

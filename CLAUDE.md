@@ -449,6 +449,9 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   rounds and groups.
   A session can get a new id (marked sensitive): `session-tools.newId`, and `mic2md:moved`. Text of a
   setting's outcome stands beside its label, since a new line would move what the user is clicking.
+- **Light and dark**: `js/theme.js` puts the choice (kept in the browser) in `data-theme` on `<html>`; auto has
+  none. A plain script in the head, so the page never flashes. The dark colours stand twice in `app.css`:
+  change both.
 - **Printing**: `export.js` puts the server's HTML export, cleaned by `dom.printable`, in `#print`, the
   only thing that `@media print` shows. The CSP blocks the export's own `<style>`, so `manage.css` has
   the same rules; change both.

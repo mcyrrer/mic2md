@@ -15,12 +15,19 @@
   --blue: #0a5cff; --red: #cf1b14; --amber: #ffb400; --on: #fff;
   --pad-x: clamp(16px, 4vw, 56px); --pad-y: clamp(24px, 3.5vw, 48px);
 }
+/* The same colours twice: dark by the computer's choice, and by the user's (js/theme.js). */
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme=light]) {
     --bg: #0e1116; --ink: #f3f4f6; --dim: #a9afb9; --soft: #1a1f27; --rule: #323945;
     --field: #7a8290; --blue: #6b9cff; --red: #ff6a61; --on: #0e1116;
   }
 }
+:root[data-theme=dark] {
+    --bg: #0e1116; --ink: #f3f4f6; --dim: #a9afb9; --soft: #1a1f27; --rule: #323945;
+    --field: #7a8290; --blue: #6b9cff; --red: #ff6a61; --on: #0e1116;
+}
+:root[data-theme=light] { color-scheme: light; }
+:root[data-theme=dark] { color-scheme: dark; }
 
 * { box-sizing: border-box; min-width: 0; }
 html, body { height: 100%; }

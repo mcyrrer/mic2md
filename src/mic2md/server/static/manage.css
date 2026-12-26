@@ -52,7 +52,7 @@ dialog small { display: block; padding-left: 34px; }
 /* What is printed: the page that the server exports, put in #print by export.js. */
 #print { display: none; }
 @media print {
-  :root { --bg: #fff; --ink: #1a1a1a; --dim: #555; --soft: #f4f4f4; --rule: #999; color-scheme: light; }
+  :root:root { --bg: #fff; --ink: #1a1a1a; --dim: #555; --soft: #f4f4f4; --rule: #999; color-scheme: light; }
   @page { margin: 2cm; }
   html, body { height: auto; }
   #print:not(:empty) { display: block; font: 10.5pt/1.5 Figtree, system-ui, sans-serif; overflow-wrap: anywhere; }

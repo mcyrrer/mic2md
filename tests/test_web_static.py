@@ -16,7 +16,8 @@ SVG_NAMESPACE = "http://www.w3.org/2000/svg"
 def test_no_inline_code_in_index():
     html = (STATIC / "index.html").read_text(encoding="utf-8")
     assert not re.search(r"<style|\sstyle=|\son\w+=|javascript:", html)
-    assert re.findall(r"<script[^>]*>(.*?)</script>", html, re.S) == [""]
+    scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.S)
+    assert scripts and not any(scripts)
 
 
 def test_nothing_is_loaded_from_the_internet():
@@ -38,6 +39,12 @@ def test_files_named_by_the_page_exist():
     for path in (STATIC / "js").rglob("*.js"):
         for name in re.findall(r'^import .*?from "([^"]+)";', path.read_text("utf-8"), re.M):
             assert (path.parent / name).is_file(), f"{path}: {name}"
+
+
+def test_dark_is_the_same_by_the_computer_and_by_choice():
+    css = (STATIC / "app.css").read_text(encoding="utf-8")
+    dark = re.findall(r"--bg: #0e1116;[^}]*", css)
+    assert len(dark) == 2 and dark[0].split() == dark[1].split()
 
 
 def test_normalize_cases_are_what_python_gives():

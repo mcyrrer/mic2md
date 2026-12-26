@@ -1643,6 +1643,42 @@ test("settings: problems with what to do, models, language and the key", async (
   await see(page, "#key-said", "The new key is saved in the file");
 });
 
+for (const [computer, other] of [["light", "dark"], ["dark", "light"]]) {
+  test(`light or dark by choice, on a ${computer} computer`, async (page) => {
+    const COLOURS = { light: "rgb(255, 255, 255)", dark: "rgb(14, 17, 22)" };
+    const look = () => page.evaluate(() => [getComputedStyle(document.body).backgroundColor, getComputedStyle(document.documentElement).colorScheme]);
+    await open(page, "#installningar");
+    assert.equal(await page.inputValue("#s-theme"), ""); // auto
+    assert.equal((await look())[0], COLOURS[computer]);
+
+    await page.selectOption("#s-theme", other);
+    assert.deepEqual(await look(), [COLOURS[other], other]);
+    assert.deepEqual(await page.evaluate(lowContrast), []);
+    await shot(page, `theme-${other}`);
+    const second = await page.context().newPage();
+    await second.goto(page.url());
+    await second.waitForSelector("#s-theme");
+    assert.equal(await second.inputValue("#s-theme"), other);
+    // Before anything of the page's own scripts has run.
+    await second.route("**/js/app.js", (route) => route.abort());
+    await second.reload();
+    assert.equal(await second.evaluate(() => getComputedStyle(document.body).backgroundColor), COLOURS[other]);
+    await second.unroute("**/js/app.js");
+    await second.reload();
+    await second.waitForSelector("#s-theme");
+
+    await page.emulateMedia({ media: "print" });
+    assert.deepEqual(await look(), [COLOURS.light, "light"]); // paper is white
+    await page.emulateMedia({ media: "screen" });
+
+    await page.selectOption("#s-theme", ""); // the other tab follows
+    assert.equal((await look())[0], COLOURS[computer]);
+    await eventually(async () => assert.equal(await second.inputValue("#s-theme"), ""));
+    await page.emulateMedia({ colorScheme: other }); // and auto follows the computer at once
+    assert.equal((await look())[0], COLOURS[other]);
+  }, { colorScheme: computer, noise: ["Failed to load resource"] });
+}
+
 test("narrow and dark: the pages for changing things", async (page) => {
   const check = async (name) => {
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${name} is too wide`);
