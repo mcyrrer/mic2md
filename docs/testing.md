@@ -144,8 +144,8 @@ pytest shows one warning, about `httpx` in Starlette's `TestClient`. It wants th
 nothing else here needs and isn't in `uv.lock`. The warning is harmless until Starlette drops `httpx`; then add
 `httpx2` to the `dev` group.
 
-In a script, don't start pytest with `&`: the shell then makes it ignore SIGINT, and the tests that press
-Ctrl+C fail or hang.
+In a script, don't start pytest with `&` or `nohup`: it then ignores SIGINT or SIGHUP, and the tests that press
+Ctrl+C or close the terminal fail or hang.
 
 ## Manual / end-to-end testing notes
 

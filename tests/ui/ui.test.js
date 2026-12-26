@@ -1052,6 +1052,9 @@ test("text that isn't on the disk is told about on the overview and on the sessi
   await eventually(async () => assert.equal(await page.locator("#unsaved").count(), 0)); // it is saved now
 });
 
+/** The page asks what goes on when it gets the focus, and else every few seconds. */
+const askNow = (page) => page.evaluate(() => { dispatchEvent(new Event("focus")); });
+
 test("narrow in English: the menu fits while recording, and the next recording takes the message away", async (page) => {
   await page.setViewportSize({ width: 380, height: 800 });
   await startRecording(page);
@@ -1075,6 +1078,7 @@ test("narrow in English: the menu fits while recording, and the next recording t
   await page.click("#recbtn"); // from the session's page, which tells about the job itself
   await page.waitForSelector("#start");
   await cmd("job", { status: "done" });
+  await askNow(page);
   await see(page, "#toast", "The text has been processed");
   await page.click("#start");
   await page.waitForSelector("#stage");
@@ -1094,6 +1098,7 @@ test("news about the last recording that comes during the next one is shown besi
   await cmd("job", { status: "done" });
   await page.click("#start");
   await page.waitForSelector("#stage");
+  await askNow(page);
   release();
   await see(page, "#toast", "Texten är bearbetad");
   const [message, stop] = [await page.locator("#toast").boundingBox(), await page.locator("#stop").boundingBox()];
