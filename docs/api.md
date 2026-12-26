@@ -296,7 +296,7 @@ The recording in progress, or how the last one ended (until the next one starts 
 | `use_llm` | Whether the LLM steps run afterwards, as a job |
 | `download` | `{done, total}` in bytes while the model is downloaded, else `null` |
 | `missing` | Sentences that could not be transcribed. The text has a line where they were said |
-| `error` | `{code, message}` or `null`. `code`: `model`, `download`, `mic`, `transcription`, `disk`, `edited` (someone changed the file, and lines that were gone are saved again), `vad` or `internal`. Only the state `failed` means that the recording has ended because of it |
+| `error` | `{code, message}` or `null`. `code`: `model`, `download`, `download_damaged` (the model had the wrong checksum and was deleted), `mic`, `transcription`, `disk`, `edited` (someone changed the file, and lines that were gone are saved again), `vad` or `internal`. Only the state `failed` means that the recording has ended because of it |
 
 The LLM steps are not a part of the recording: see the session's `job` and `failed_steps`. If the disk is
 full, the server keeps the lines that aren't in the file and tries again every ten seconds, and when it

@@ -1,0 +1,11 @@
+{
+  "name": "mic2md-ui-tests",
+  "private": true,
+  "description": "Only for the browser tests. The app itself has no Node packages.",
+  "scripts": {
+    "test": "node ui.test.js && node real.test.js"
+  },
+  "devDependencies": {
+    "playwright": "1.63.0"
+  }
+}

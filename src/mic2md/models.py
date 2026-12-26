@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import time
 from collections.abc import Callable
@@ -30,6 +31,17 @@ class DownloadCancelled(Exception):
     """``stopped()`` became true. Nothing is left of the download."""
 
 
+class ModelDamaged(Exception):
+    """What was downloaded isn't the file that this version of mic2md expects. It is deleted."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The downloaded speech recognition model is not the expected file (its checksum is "
+            "wrong), so it was deleted. Try again. If it happens every time, something on the "
+            "network changes the download."
+        )
+
+
 @dataclass(frozen=True)
 class ModelSpec:
     language: str
@@ -38,17 +50,30 @@ class ModelSpec:
     remote_file: str
     local_file: str
     size_mb: int  # about
+    revision: str  # the commit, so that a change in the repository doesn't stop downloads
+    sha256: str  # of the file in that commit
 
     @property
     def url(self) -> str:
-        return f"{HF_BASE}/{self.repo}/resolve/main/{self.remote_file}"
+        return f"{HF_BASE}/{self.repo}/resolve/{self.revision}/{self.remote_file}"
 
 
-def _openai(size: str, remote_file: str, size_mb: int) -> ModelSpec:
-    return ModelSpec("en", size, "ggerganov/whisper.cpp", remote_file, remote_file, size_mb)
+# The checksums are Hugging Face's own (`lfs.oid`), read on 2026-12-26 from
+# https://huggingface.co/api/models/<repo>/tree/<revision>. See docs/security.md.
+def _openai(size: str, remote_file: str, size_mb: int, sha256: str) -> ModelSpec:
+    return ModelSpec(
+        "en",
+        size,
+        "ggerganov/whisper.cpp",
+        remote_file,
+        remote_file,
+        size_mb,
+        "5359861c739e955e79d9a303bcbc70fb988958b1",
+        sha256,
+    )
 
 
-def _kb(size: str, size_mb: int) -> ModelSpec:
+def _kb(size: str, size_mb: int, revision: str, sha256: str) -> ModelSpec:
     # KBLab publishes every size under the same file name, so give each a unique local name.
     return ModelSpec(
         "sv",
@@ -57,20 +82,57 @@ def _kb(size: str, size_mb: int) -> ModelSpec:
         "ggml-model-q5_0.bin",
         f"ggml-kb-whisper-{size}-q5_0.bin",
         size_mb,
+        revision,
+        sha256,
     )
 
 
 REGISTRY: dict[str, dict[str, ModelSpec]] = {
     "en": {
-        "base.en": _openai("base.en", "ggml-base.en-q5_1.bin", 60),
-        "small.en": _openai("small.en", "ggml-small.en-q5_1.bin", 190),
-        "medium.en": _openai("medium.en", "ggml-medium.en-q5_0.bin", 540),
-        "large-v3-turbo": _openai("large-v3-turbo", "ggml-large-v3-turbo-q5_0.bin", 570),
+        "base.en": _openai(
+            "base.en",
+            "ggml-base.en-q5_1.bin",
+            60,
+            "4baf70dd0d7c4247ba2b81fafd9c01005ac77c2f9ef064e00dcf195d0e2fdd2f",
+        ),
+        "small.en": _openai(
+            "small.en",
+            "ggml-small.en-q5_1.bin",
+            190,
+            "bfdff4894dcb76bbf647d56263ea2a96645423f1669176f4844a1bf8e478ad30",
+        ),
+        "medium.en": _openai(
+            "medium.en",
+            "ggml-medium.en-q5_0.bin",
+            540,
+            "76733e26ad8fe1c7a5bf7531a9d41917b2adc0f20f2e4f5531688a8c6cd88eb0",
+        ),
+        "large-v3-turbo": _openai(
+            "large-v3-turbo",
+            "ggml-large-v3-turbo-q5_0.bin",
+            570,
+            "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+        ),
     },
     "sv": {
-        "small": _kb("small", 190),
-        "medium": _kb("medium", 540),
-        "large": _kb("large", 1080),
+        "small": _kb(
+            "small",
+            175,
+            "3564d61a42fc210ceaa55a22a96dd64478959c78",
+            "6768836a51abc902e420c613153e6d418c90ea2774e913274d02ab23170225b7",
+        ),
+        "medium": _kb(
+            "medium",
+            540,
+            "0abe10b9d7f75d0902656e5c06c5c4d549604dc5",
+            "7f8762e0ade9e0073674c0d5acae942a0b1ea98add9baa008ee89c94eaba43d0",
+        ),
+        "large": _kb(
+            "large",
+            1080,
+            "d5d5984b4d8f7c4847a8ea203f1976285fb28300",
+            "6d2863812d7410322bb7d8647a5c7260761300fa946714c9ed66d22bb30bcb19",
+        ),
     },
 }
 
@@ -104,6 +166,40 @@ def local_path(spec: ModelSpec) -> Path:
     return cache_dir() / spec.local_file
 
 
+def _mark(target: Path) -> Path:
+    return target.with_name(target.name + ".sha256")
+
+
+def _mark_text(spec: ModelSpec, target: Path) -> str:
+    """Says which file was checked: an exchanged one has another size, time or inode."""
+    info = target.stat()
+    return f"{spec.sha256} {info.st_size} {info.st_mtime_ns} {info.st_ino}\n"
+
+
+def is_checked(spec: ModelSpec) -> bool:
+    """Whether the model is here and its checksum was right, without reading all of it again."""
+    target = local_path(spec)
+    try:
+        return _mark(target).read_text() == _mark_text(spec, target)
+    except (OSError, ValueError):
+        return False
+
+
+def _set_mark(spec: ModelSpec, target: Path) -> None:
+    with contextlib.suppress(OSError):  # then it is checked again next time
+        _mark(target).write_text(_mark_text(spec, target))
+
+
+def _is_right(spec: ModelSpec, target: Path, stopped: Callable[[], bool]) -> bool:
+    digest = hashlib.sha256()
+    with target.open("rb") as fh:
+        while chunk := fh.read(1 << 20):
+            if stopped():
+                raise DownloadCancelled
+            digest.update(chunk)
+    return digest.hexdigest() == spec.sha256
+
+
 def remove_stale_parts() -> None:
     """Delete what a download left behind when the program was killed. One that goes on, here or in
     another process, is left alone."""
@@ -130,21 +226,27 @@ def ensure_model(
 ) -> Path:
     """Return the local path for ``spec``, downloading it first if it is not cached.
 
+    Its checksum is compared before it is used for the first time, also if an older version of
+    mic2md downloaded it. One that is wrong is downloaded again, and only replaced by a right one.
+
     Progress is shown in the terminal, or given to ``on_progress`` as (bytes, bytes in all or None).
-    Raises :class:`DownloadCancelled` soon after ``stopped()`` becomes true."""
+    Raises :class:`DownloadCancelled` soon after ``stopped()`` becomes true, and
+    :class:`ModelDamaged` if what was downloaded is wrong."""
     target = local_path(spec)
-    if target.exists():
+    if is_checked(spec):
         return target
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
         # Two at once would write to the same .part file.
         with file_lock(target, "download", stopped=stopped):
-            if target.exists():
+            if is_checked(spec):
                 return target
-            if on_progress is None:
-                download(spec.url, target, console or Console(stderr=True))
-            else:
-                fetch(spec.url, target, on_progress, stopped)
+            if not (target.exists() and _is_right(spec, target, stopped)):
+                if on_progress is None:
+                    download(spec.url, target, spec.sha256, console or Console(stderr=True))
+                else:
+                    fetch(spec.url, target, spec.sha256, on_progress, stopped)
+            _set_mark(spec, target)
     except TimeoutError:
         raise DownloadCancelled from None
     return target
@@ -153,11 +255,15 @@ def ensure_model(
 def fetch(
     url: str,
     target: Path,
+    sha256: str,
     on_progress: Callable[[int, int | None], None],
     stopped: Callable[[], bool] = lambda: False,
 ) -> None:
-    """Download to ``target``, which exists only when all of it is there."""
+    """Download to ``target``, which exists only when all of it is there and has the checksum.
+
+    Raises :class:`ModelDamaged` if it hasn't."""
     partial = _partial(target)
+    digest = hashlib.sha256()
     try:
         with httpx.stream("GET", url, follow_redirects=True, timeout=30.0) as resp:
             resp.raise_for_status()
@@ -169,17 +275,20 @@ def fetch(
                     if stopped():
                         raise DownloadCancelled
                     fh.write(chunk)
+                    digest.update(chunk)
                     done += len(chunk)
                     on_progress(done, total)
         if stopped():
             raise DownloadCancelled
+        if digest.hexdigest() != sha256:
+            raise ModelDamaged
         partial.replace(target)
     except BaseException:
         partial.unlink(missing_ok=True)
         raise
 
 
-def download(url: str, target: Path, console: Console) -> None:
+def download(url: str, target: Path, sha256: str, console: Console) -> None:
     """:func:`fetch` with a progress bar in the terminal."""
     console.print(f"[bold]Downloading Whisper model[/] {target.name}\n[dim]{url}[/]")
     with Progress(
@@ -191,4 +300,9 @@ def download(url: str, target: Path, console: Console) -> None:
         console=console,
     ) as progress:
         task = progress.add_task(target.name, total=None)
-        fetch(url, target, lambda done, total: progress.update(task, completed=done, total=total))
+        fetch(
+            url,
+            target,
+            sha256,
+            lambda done, total: progress.update(task, completed=done, total=total),
+        )

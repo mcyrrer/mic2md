@@ -15,6 +15,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
 
+import httpx
 import typer
 from rich.console import Console
 from rich.live import Live
@@ -100,6 +101,7 @@ app = typer.Typer(
 )
 
 DEFAULT_OUTPUT_DIR = Path.home() / "Documents" / "mic2md"
+DEFAULT_PORT = 8765  # of `mic2md web`
 
 
 class Backend(StrEnum):
@@ -1441,6 +1443,14 @@ def _record(
             path, model_name = models.ensure_model(spec, console), spec.size
     except ValueError as e:
         raise typer.BadParameter(str(e), param_hint="--model-size") from e
+    except models.ModelDamaged as e:
+        console.print(f"[red]No model:[/] {e}")
+        raise typer.Exit(1) from e
+    except (httpx.HTTPError, OSError) as e:
+        why = escape(str(e)) or type(e).__name__
+        console.print(f"[red]The speech recognition model could not be downloaded:[/] {why}")
+        console.print("Is the computer online, and is there room on the disk?")
+        raise typer.Exit(1) from e
 
     if not no_llm:
         try:
@@ -2203,8 +2213,10 @@ def web(
     ] = DEFAULT_OUTPUT_DIR,
     port: Annotated[
         int,
-        typer.Option("--port", "-p", envvar="MIC2MD_PORT", help="Port on 127.0.0.1."),
-    ] = 8765,
+        typer.Option(
+            "--port", "-p", envvar="MIC2MD_PORT", min=0, max=65535, help="Port on 127.0.0.1."
+        ),
+    ] = DEFAULT_PORT,
     no_open: Annotated[
         bool,
         typer.Option("--no-open", help="Print the sign-in link instead of opening the browser."),
@@ -2229,18 +2241,27 @@ def web(
     import webbrowser
 
     from mic2md import settings
-    from mic2md.server import app as server
-    from mic2md.server import running
-    from mic2md.server.auth import CODE_TTL_S, PRINTED_CODE_TTL_S, Auth
-    from mic2md.server.preferences import LiveSettings
+
+    try:
+        from mic2md.server import app as server
+        from mic2md.server import running
+        from mic2md.server.auth import CODE_TTL_S, PRINTED_CODE_TTL_S, Auth
+        from mic2md.server.preferences import LiveSettings
+    except ImportError as e:
+        console.print(f"[red]This installation is not complete:[/] {escape(str(e))}")
+        console.print("Install mic2md again; see INSTALL.md.")
+        raise typer.Exit(1) from e
 
     # Backend, model, address and keep_raw are read from the context, with where they come from:
     # what no option or variable decides can be changed while the server runs.
     settings_now = LiveSettings(_fixed_settings(ctx))
     glossary = _inherit(ctx, "glossary", glossary)
     output_dir = _inherit(ctx, "output_dir", output_dir).expanduser()
+    if output_dir == DEFAULT_OUTPUT_DIR:  # before the first recording there is none
+        with suppress(OSError):
+            output_dir.mkdir(parents=True, exist_ok=True)
     if not output_dir.is_dir():
-        console.print(f"[red]No such folder:[/] {output_dir}")
+        console.print(f"[red]No such folder:[/] {escape(str(output_dir))}", soft_wrap=True)
         raise typer.Exit(1)
     try:
         auth = Auth(settings.api_key(lambda m: console.print(f"[yellow]⚠[/] {escape(m)}")))
@@ -2249,10 +2270,19 @@ def web(
         console.print(f"[red]No API key:[/] {escape(str(e))}", soft_wrap=True)
         raise typer.Exit(1) from e
 
+    def opens(link: str) -> bool:
+        try:
+            return webbrowser.open(link)
+        except (webbrowser.Error, OSError):
+            return False
+
     def sign_in(new_code: Callable[[float], str | None]) -> None:
         """Open the browser with a one-time link, or print one."""
         link = f"http://127.0.0.1:{port}/login?code="
-        if not no_open and (code := new_code(CODE_TTL_S)) and webbrowser.open(link + code):
+        if not no_open and (code := new_code(CODE_TTL_S)) and opens(link + code):
+            again = "mic2md web --no-open" + (f" -p {port}" if port != DEFAULT_PORT else "")
+            text = f"Opened your browser. No page there? Run `{again}` in another terminal window."
+            console.print(f"[dim]{text}[/]", highlight=False, soft_wrap=True)
             return
         if code := new_code(PRINTED_CODE_TTL_S):
             text = f"Sign in (works once, within 5 minutes): {link}{code}"
@@ -2260,16 +2290,17 @@ def web(
 
     try:
         sock = server.bind(port)
-    except (OSError, OverflowError) as e:
-        if getattr(e, "errno", None) == errno.EADDRINUSE and (
-            code := running.login_code(port, auth, PRINTED_CODE_TTL_S)
-        ):
+    except OSError as e:
+        taken = e.errno == errno.EADDRINUSE
+        if taken and (code := running.login_code(port, auth, PRINTED_CODE_TTL_S)):
             console.print(
                 f"mic2md web already runs on port {port}, with the options it was started with."
             )
             sign_in(lambda ttl: code)
             return
-        console.print(f"[red]Can't listen on port {port}:[/] {e}")
+        why = "another program uses it" if taken else e.strerror or str(e)
+        console.print(f"[red]Can't listen on port {port}:[/] {why}.")
+        console.print("Choose another port, for example: mic2md web --port 8766")
         raise typer.Exit(1) from e
     with sock:
         port = sock.getsockname()[1]

@@ -212,11 +212,6 @@ def _find(output_dir: Path, trash_id: str) -> _Entry:
     return entry
 
 
-def session_name(output_dir: Path, trash_id: str) -> str:
-    """The file name of the session with this id in the trash; Gone if there is none."""
-    return _find(output_dir, trash_id).session
-
-
 def restore(output_dir: Path, trash_id: str) -> Path:
     """Put a session and its originals back where they were, and return its file.
 

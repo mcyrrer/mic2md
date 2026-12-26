@@ -164,7 +164,7 @@ text keeps up with the server in the same process.*
 - [x] Menu, light and dark theme, and a clear sign of whether text stays local or goes to a cloud.
 - [x] Recent sessions, including failed LLM runs.
 - [x] Styles and fonts are served from the package. Nothing is loaded from the internet.
-- [ ] Strict content security policy.
+- [x] Strict content security policy.
 
 **Done when:** it covers what today's `web.py` shows, which is then removed.
 
@@ -181,7 +181,7 @@ running the server.
 
 ### 11. UI: session page (M)
 
-- [ ] Summary and polished text as formatted Markdown, with HTML from the files made harmless.
+- [x] Summary and polished text as formatted Markdown, with HTML from the files made harmless.
 - [x] Tabs for polished text, original and notes. Uncertain words are marked in the original.
 - [x] Section times in the polished text link to that place in the original.
 
@@ -260,13 +260,16 @@ Today they are free text in the summary. The status you set must live in the Mar
 
 ### 18. Hardening and release (M)
 
-- [ ] Browser tests of the main flows with a fake engine. Accessibility check against WCAG 2.1 AA.
-- [ ] UI text in Swedish and English.
-- [ ] Checksums for downloaded models.
-- [ ] Copilot: the transcript is passed as a command argument and can be seen by other processes.
+- [x] Browser tests of the main flows with a fake engine, also in CI.
+- [ ] Accessibility check against WCAG 2.1 AA.
+- [x] UI text in Swedish and English.
+- [x] Checksums for downloaded models.
+- [x] Copilot: the transcript is passed as a command argument and can be seen by other processes.
   Warn in the UI, or remove the choice there until the CLI offers another way. (The settings
   page, the recording form, the import and "Process again" warn as long as Copilot is chosen.)
-- [ ] `docs/security.md` rewritten: it says there is no network listener.
+- [x] `docs/security.md` rewritten: it said there was no network listener.
+- [x] README from installation to the first summary in the browser.
+- [ ] Follow the README on a clean Mac.
 - [ ] Choose a license for the repository.
 
 **Done when:** a clean Mac can go from install to a finished summary using only the README.

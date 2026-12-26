@@ -19,8 +19,7 @@ from mic2md import audio, engine, index, pipeline
 from mic2md.engine import AlreadyRecording, RecordingConfig, RecordingEngine
 from mic2md.models import DownloadCancelled
 from mic2md.server.cloud import CloudGuard, Consent
-from mic2md.server.downloads import FAILED as DOWNLOAD_FAILED
-from mic2md.server.downloads import Downloads
+from mic2md.server.downloads import DownloadFailed, Downloads
 from mic2md.server.errors import ApiError, public_text
 from mic2md.server.feed import Feed, parse_id
 from mic2md.server.importing import one_line, people
@@ -86,7 +85,7 @@ class _Run:
         self.view = view
         self.engine: RecordingEngine | None = None
         self.stopped = False  # someone asked for that
-        self.download_failed = False
+        self.download_failed: ErrorDetail | None = None
         self.edited = False  # recorded lines were gone from the file, and are saved again
         self.mic_on = False
         self.ended = threading.Event()  # the file is complete, and the LLM steps are in the queue
@@ -293,8 +292,8 @@ class RecordingManager:
 
             try:
                 config.model_path = self.downloads.ensure(spec, on_progress, lambda: run.stopped)
-            except OSError:
-                run.download_failed = True
+            except DownloadFailed as e:
+                run.download_failed = e.detail
                 raise
             except DownloadCancelled:  # also from the form in another tab: that cancels the start
                 run.stopped = True
@@ -454,7 +453,7 @@ class RecordingManager:
             return None
         error = _problem(eng.error_code or "internal") if eng.error else None
         if run.download_failed:
-            error = DOWNLOAD_FAILED
+            error = run.download_failed
         if writer is not None and writer.unsaved:
             error = _problem("disk")
             with self._saving:

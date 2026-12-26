@@ -25,3 +25,35 @@ jobs:
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync ruff format --check .
       - run: uv run --no-sync pytest -q
+
+  # The web UI in Chromium. No traces, videos or screenshots are saved or uploaded.
+  ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [ui, real]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/ui/package-lock.json
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('tests/ui/package-lock.json') }}
+      - run: pip install uv
+      - run: uv sync --locked --python 3.13
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: tests/ui
+      - run: npx --no-install playwright install --with-deps --only-shell chromium
+        working-directory: tests/ui
+      - run: uv run --no-sync node tests/ui/${{ matrix.suite }}.test.js

@@ -54,6 +54,83 @@ Index updated: ~/Documents/mic2md/index.md
   `index.md` — browsable straight in Obsidian or any Markdown viewer, no extra tooling.
 - **English and Swedish**, out of the box.
 
+## Get started on a Mac
+
+For a Mac with Apple Silicon. You need [Homebrew](https://brew.sh) and about 8 GB of free disk space.
+[INSTALL.md](INSTALL.md) has the details, other ways to install, and Linux.
+
+**1. Install.** The model for editing and summaries is about 6.6 GB.
+
+```bash
+brew install uv ollama
+brew services start ollama
+ollama pull qwen3.5:9b
+uv tool install git+https://github.com/mcyrrer/mic2md
+```
+
+If the terminal then says `command not found: mic2md`, run `uv tool update-shell` and open a new window.
+
+**2. Start.**
+
+```bash
+mic2md web
+```
+
+Your browser opens, signed in. Leave the terminal window open: mic2md runs there, and Ctrl+C stops it.
+
+**3. Record.** Click **Record**, choose the language, and click **Start recording**.
+
+- macOS asks whether your *terminal* may use the calendar (to fill in the meeting) and the microphone.
+  mic2md works without the calendar, but not without the microphone. It may also ask about the Documents
+  folder, where your recordings are saved.
+- The first recording in a language downloads its speech recognition: about 570 MB for English and 1.1 GB for
+  Swedish. Wait until the page says that it is listening.
+
+**4. Stop.** Click **Stop and summarize**. When the steps are done, the page shows the summary, with the
+actions and decisions, and the edited text.
+
+Prefer the terminal? `mic2md` records there and makes the same summary; Ctrl+C stops the recording.
+
+### Where your data is
+
+| Folder | What |
+|---|---|
+| `~/Documents/mic2md` | Your recordings as Markdown files, and `index.md`. Deleted ones are in `.mic2md-trash` for 30 days |
+| `~/.config/mic2md` | Settings, summary templates and the key to the API |
+| `~/.cache/mic2md` | Speech recognition models, and the search index with the text of your recordings |
+
+The sound is never saved. [docs/security.md](docs/security.md) says what is protected and what isn't.
+
+### Update
+
+Stop mic2md first, then:
+
+```bash
+uv tool install --reinstall git+https://github.com/mcyrrer/mic2md
+```
+
+### Uninstall
+
+```bash
+uv tool uninstall mic2md
+rm -rf ~/.cache/mic2md ~/.config/mic2md
+ollama rm qwen3.5:9b          # if nothing else uses it
+```
+
+Your recordings stay in `~/Documents/mic2md`. Delete that folder too if you don't want them.
+
+### If something doesn't work
+
+| Problem | What to do |
+|---|---|
+| No page opens | Run `mic2md web --no-open` in another terminal window, and open the link it prints |
+| "You are not signed in" | Run `mic2md web` again, also while it runs. The browser is signed out when mic2md restarts |
+| "Can't listen on port 8765" | Another program uses it: `mic2md web --port 8766` |
+| No text while you talk | Allow the terminal in System Settings → Privacy & Security → Microphone, then quit and reopen the terminal. `mic2md --list-devices` shows the microphones |
+| The meeting isn't filled in | Allow the terminal under Calendars in the same place |
+| Ollama is not reachable | `brew services start ollama`. The recording is saved anyway; click **Try again**, or run `mic2md summarize FILE` |
+| The model download fails | Try again. mic2md compares the checksum and never uses a damaged file |
+
 ## Features
 
 - **Live transcription.** A grey partial line updates several times a second while you speak
@@ -157,7 +234,7 @@ Index updated: ~/Documents/mic2md/index.md
   meeting title is known, it's added as a short slug, e.g. `2026-09-23T20-15-30-release-planning.md`.
 - **English and Swedish.** English uses OpenAI Whisper `large-v3-turbo`. Swedish uses
   [KB-Whisper](https://huggingface.co/KBLab) from the National Library of Sweden.
-- **Models download automatically** on first use.
+- **Models download automatically** on first use, and their checksums are compared.
 - **Pipe-friendly.** The UI is written to stderr and the final document to stdout, so
   `mic2md | pbcopy` works.
 
@@ -224,7 +301,7 @@ Without a command, `mic2md` records, polishes and summarizes. `p` and `s` are sh
 | `notes` (`n`) | Paste a transcript (end with Ctrl+D, or pipe it in) and save it as a session without any LLM pass; asks for date, language, type and meeting |
 | `tag [FILE...] [--all]` | Add topic tags. Named files are always re-tagged; `--all` picks every session without LLM tags. Your own tags are kept |
 | `reindex` | Rebuild `index.md`, move sessions saved by older versions into `transcripts/meeting/YYYY-MM/` and clear the search index |
-| `web` (`w`) | Record and read your sessions in a web page, with an [API](docs/api.md), on `127.0.0.1` (`--port/-p`, default 8765). Opens the browser signed in; `--no-open` prints the sign-in link instead. Run it again to sign in once more while it runs. Ctrl+C stops it, and saves a recording in progress first. Recordings use `-m`, `--model-path`, `--vad`, `--threshold`, `--silence-ms` and `--beam-size` from before the command. macOS asks whether your terminal may use the microphone and the calendar |
+| `web` (`w`) | Record and read your sessions in a web page, with an [API](docs/api.md), on `127.0.0.1` (`--port/-p`, default 8765). Makes the default output folder if it is missing. Opens the browser signed in; `--no-open` prints the sign-in link instead. Run it again to sign in once more while it runs. Ctrl+C stops it, and saves a recording in progress first. Recordings use `-m`, `--model-path`, `--vad`, `--threshold`, `--silence-ms` and `--beam-size` from before the command. macOS asks whether your terminal may use the microphone and the calendar |
 | `settings` | Show your settings and where each comes from. `settings set NAME VALUE` saves one, `settings unset NAME` goes back to the default |
 | `models` | List Whisper models and which are downloaded |
 
@@ -254,7 +331,6 @@ Without a command, `mic2md` records, polishes and summarizes. `p` and `s` are sh
 | `--ollama-url` | `OLLAMA_HOST` | `http://localhost:11434` | Ollama server |
 | `-o, --output-dir` | `MIC2MD_OUTPUT_DIR` | `~/Documents/mic2md` | Holds `index.md` and `transcripts/<type>/YYYY-MM/` |
 | `-d, --device` | `MIC2MD_DEVICE` | system default | Microphone ID or name |
-| `-t, --transcript` | | off | Print each finished sentence to the terminal as it's committed (the live partial line always shows) |
 | `--vad` | `MIC2MD_VAD` | `silero` | Speech detection: `silero` (neural) or `energy` (loudness threshold) |
 | `--beam-size` | `MIC2MD_BEAM_SIZE` | `5` | Beam search width for finished sentences; `1` = greedy (a bit faster) |
 | `--silence-ms` | | `700` | Pause length that ends a sentence |
@@ -307,8 +383,8 @@ file replaces the built-in sections. Decisions and actions are always listed sep
 | en | `base.en` | ~60 MB | Very fast, lower accuracy |
 | en | `small.en` | ~190 MB | Good balance on older machines |
 | en | `medium.en` | ~540 MB | |
-| en | `large-v3-turbo` *(default)* | ~550 MB | Best accuracy, fast with Metal |
-| sv | `small` | ~190 MB | KB-Whisper |
+| en | `large-v3-turbo` *(default)* | ~570 MB | Best accuracy, fast with Metal |
+| sv | `small` | ~175 MB | KB-Whisper |
 | sv | `medium` | ~540 MB | KB-Whisper |
 | sv | `large` *(default)* | ~1.1 GB | KB-Whisper, best Swedish accuracy |
 
@@ -395,18 +471,7 @@ Ctrl+C ─▶ flush last words ─▶ LLM polish (streamed) ─▶ LLM tags ─�
 - The calendar lookup only works on macOS. Elsewhere it's skipped with a warning and you're
   asked for the meeting instead.
 
-## Quick start
-
-See **[INSTALL.md](INSTALL.md)** for full setup. Short version (macOS):
-
-```bash
-brew install uv ollama
-ollama serve &                 # or start the Ollama app
-ollama pull qwen3.5:9b
-uv tool install /path/to/mic2md
-mic2md                         # English
-mic2md --lang sv               # Swedish
-```
+## Stopping and problems while recording
 
 Press **Ctrl+C** to stop recording. Press Ctrl+C again during polishing to skip it and keep
 the raw transcript. Pressed again while the last words are transcribed, it only says how to give up

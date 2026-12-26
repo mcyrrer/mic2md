@@ -37,9 +37,9 @@ You can use any other chat model with `--llm` or `MIC2MD_LLM`, for example
 
 ## 3. Install mic2md
 
-From the project directory:
-
 ```bash
+uv tool install git+https://github.com/mcyrrer/mic2md
+# or, from a checkout:
 uv tool install .
 ```
 
@@ -57,9 +57,11 @@ mic2md --version
 mic2md --list-devices
 ```
 
-**Updating** after pulling new code:
+**Updating**:
 
 ```bash
+uv tool install --reinstall git+https://github.com/mcyrrer/mic2md
+# or, from a checkout with the new code:
 uv tool install --reinstall .
 ```
 
@@ -81,16 +83,20 @@ If you clicked "Don't Allow", or you never got the prompt and nothing is transcr
 2. Turn on the switch for your terminal app.
 3. Quit and reopen the terminal.
 
+The calendar works the same way, under **Calendars**. `mic2md web` asks for both on behalf of the terminal
+that it was started in.
+
 ## 5. First run: model download
 
 The first run for each language downloads its Whisper model from Hugging Face:
 
 | Command | Model | Size |
 |---|---|---|
-| `mic2md` | `ggml-large-v3-turbo-q5_0.bin` | ~550 MB |
+| `mic2md` | `ggml-large-v3-turbo-q5_0.bin` | ~570 MB |
 | `mic2md --lang sv` | `KBLab/kb-whisper-large` `ggml-model-q5_0.bin` | ~1.1 GB |
 
-Models are cached in `~/.cache/mic2md/models/`. You can change this with
+Models are cached in `~/.cache/mic2md/models/`. Each is compared with its published checksum before it is
+used the first time; a wrong one is deleted. You can change this with
 `MIC2MD_CACHE_DIR`. Run `mic2md models` to see what's downloaded.
 
 **Already have a ggml model?** Point to it instead of downloading:
@@ -118,11 +124,10 @@ export OLLAMA_HOST=http://192.168.1.10:11434       # remote Ollama server
 **Nothing appears while I talk**
 - Check microphone permission (step 4).
 - Run `mic2md --list-devices` and pick the right mic with `-d ID`.
-- Stay quiet for the first half second. That's when the noise level is calibrated. If you
-  start talking right away, the threshold ends up too high.
 - Watch the `mic` meter in the status bar. It turns green when your voice counts as speech.
-  If it never turns green, set a lower fixed threshold, e.g. `--threshold 0.005`. If it stays
-  green in a noisy room, set a higher one, e.g. `--threshold 0.03`.
+- With `--vad energy`, stay quiet for the first half second, when the noise level is measured. If the meter
+  never turns green, set a lower fixed threshold, e.g. `--threshold 0.005`. If it stays green in a
+  noisy room, set a higher one, e.g. `--threshold 0.03`.
 
 **Sentences get cut in the middle**: raise `--silence-ms` to something like 1000.
 
@@ -167,5 +172,6 @@ Transcription runs on the CPU unless you build `pywhispercpp` with CUDA yourself
 ```bash
 uv tool uninstall mic2md
 rm -rf ~/.cache/mic2md          # downloaded Whisper models and the search index
-# Your transcripts in ~/Documents/mic2md are left untouched.
+rm -rf ~/.config/mic2md         # settings, templates and the API key
+# Your transcripts in ~/Documents/mic2md are left untouched, deleted ones (.mic2md-trash) too.
 ```
