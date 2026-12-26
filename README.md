@@ -495,3 +495,8 @@ uv run mic2md
 uv run pytest
 uv run ruff check . && uv run ruff format .
 ```
+
+## License
+
+[MIT](LICENSE). The font Figtree in the web UI has its own license, the
+[SIL Open Font License](src/mic2md/server/static/fonts/OFL.txt).

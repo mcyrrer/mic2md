@@ -270,7 +270,7 @@ Today they are free text in the summary. The status you set must live in the Mar
 - [x] `docs/security.md` rewritten: it said there was no network listener.
 - [x] README from installation to the first summary in the browser.
 - [ ] Follow the README on a clean Mac.
-- [ ] Choose a license for the repository.
+- [x] Choose a license for the repository: MIT.
 
 **Done when:** a clean Mac can go from install to a finished summary using only the README.
 
