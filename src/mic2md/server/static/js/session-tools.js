@@ -22,11 +22,11 @@ const splitNames = (text) => text.split(",").map((name) => name.trim()).filter(B
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const FIELDS = ["title", "participants", "tags", "sensitive"];
 
-/** Which text a tab shows and lets you change. */
+/** Which text a tab shows and lets you change, if `fits(session)`. The notes can't be changed. */
 const TEXTS = {
-  sammanfattning: { field: "summary", textOf: (s) => s.summary ?? "", label: "edit_summary", help: "edit_summary_help" },
-  putsad: { field: "body", textOf: (s) => s.body_markdown, label: "edit_body", help: "edit_body_help" },
-  original: { field: "body", textOf: (s) => s.body_markdown, label: "edit_original", help: "edit_original_help" },
+  sammanfattning: { fits: () => true, field: "summary", textOf: (s) => s.summary ?? "", label: "edit_summary", help: "edit_summary_help" },
+  putsad: { fits: (s) => s.polished, field: "body", textOf: (s) => s.body_markdown, label: "edit_body", help: "edit_body_help" },
+  original: { fits: (s) => !s.polished && s.original?.length > 0, field: "body", textOf: (s) => s.body_markdown, label: "edit_original", help: "edit_original_help" },
 };
 
 /**
@@ -254,8 +254,7 @@ export function sessionTools(ctx, page) {
 
   function editButton(tab) {
     const s = page.session();
-    const fits = tab === "sammanfattning" || (tab === "putsad" ? s.polished : !s.polished && s.original?.length > 0);
-    if (editing || !fits || page.live() || isBusy(s.job)) return null;
+    if (editing || !TEXTS[tab]?.fits(s) || page.live() || isBusy(s.job)) return null;
     return h("p", { class: "edit-text" }, h("button", { type: "button", id: `edit-${tab}`, onclick: () => begin(tab) }, t(TEXTS[tab].label)));
   }
 

@@ -301,6 +301,7 @@ export default {
     let wasLive = live();
     const catchUp = () => reload().then(follow);
     ctx.listen(window, "mic2md:state", () => {
+      if (live() !== wasLive) keepBox(draw); // what can be edited is another
       if (live() || wasLive) catchUp();
       else keepBox(drawNotice);
       wasLive = live();

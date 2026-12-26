@@ -573,6 +573,104 @@ test("the timeline of a real session", async (page, server) => {
   await see(page, ".prose .on", "Nytt datum");
 });
 
+const TABS = ["sammanfattning", "putsad", "original", "anteckningar"];
+
+/** One session in each state that a page can meet: {name: [id, the tabs with an edit button]}. */
+function writeStates(server) {
+  const folder = path.join(server.output_dir, "transcripts", "meeting", "2026-11");
+  fs.mkdirSync(folder, { recursive: true });
+  const raw = "[00:00:05] We talked about the maybe(?) budget.\n";
+  const note = "\n<!-- mic2md:notes -->\n## Notes\n\n- **00:00:07** Ask Erik\n<!-- /mic2md:notes -->\n";
+  const summary = "<!-- mic2md:summary -->\nThe short version.\n<!-- /mic2md:summary -->\n\n";
+  const actions = "<!-- mic2md:actions -->\n## Actions\n\n- [ ] Call Bo (owner: Anna?; at: 00:00:05)\n<!-- /mic2md:actions -->\n\n";
+  const polished = "# Budget\n\n## Money (00:00:05)\n\nWe talked about the budget.\n";
+  const all = {
+    polished: ["llm_model: x\n", `${summary}${actions}${polished}${note}`, raw, ["sammanfattning", "putsad"]],
+    "polished, nothing more": ["llm_model: x\n", polished, null, ["sammanfattning", "putsad"]],
+    unpolished: ["", `${raw}\n[00:00:07] NOTE: Ask Erik\n`, null, ["sammanfattning", "original"]],
+    "unpolished with a summary": ["", `${summary}${raw}${note}`, null, ["sammanfattning", "original"]],
+    "no text": ["", "", null, ["sammanfattning"]],
+    "only a note": ["", note, null, ["sammanfattning"]],
+    "polished to nothing": ["llm_model: x\n", "", null, ["sammanfattning", "putsad"]],
+    sensitive: ["sensitive: true\nllm_model: x\n", `${summary}${actions}${polished}${note}`, raw, ["sammanfattning", "putsad"]],
+    "sensitive, unpolished": ["sensitive: true\n", `${raw}${note}`, null, ["sammanfattning", "original"]],
+    "all steps failed": ["failed: polish, tags, actions, summary\n", `${raw}${note}`, null, ["sammanfattning", "original"]],
+    "last steps failed": ["llm_model: x\nfailed: actions, summary\n", `${polished}${note}`, raw, ["sammanfattning", "putsad"]],
+    "missing sentences": ["", `${raw}[00:00:09] (not transcribed, 4 s)\n`, null, ["sammanfattning", "original"]],
+  };
+  return Object.fromEntries(Object.entries(all).map(([name, [front, body, original, editable]], i) => {
+    const id = `2026-11-${String(i + 1).padStart(2, "0")}T10-00-00`;
+    fs.writeFileSync(path.join(folder, `${id}.md`), `---\ndate: ${id.slice(0, 10)} 10:00:00\nlanguage: en\ntype: meeting\nmeeting: M${i}\nduration: 00:10:00\n${front}---\n\n${body}`);
+    if (original) fs.writeFileSync(path.join(folder, `${id}.raw.md`), original);
+    return [name, [id, editable]];
+  }));
+}
+
+/** Every tab of a session: chosen on the page, by its address, and after a reload. */
+async function everyTab(page, server, name, id, editable) {
+  const right = async (tab, how) => {
+    await see(page, `#tab-${tab}[aria-selected=true]`, /./);
+    await eventually(async () => assert.notEqual((await page.innerText("#panel")).trim(), "", `${name}, ${tab}, ${how}: empty`));
+    const buttons = await page.locator("#panel .edit-text button").evaluateAll((all) => all.map((el) => el.id));
+    assert.deepEqual(buttons, editable.includes(tab) ? [`edit-${tab}`] : [], `${name}, ${tab}, ${how}`);
+  };
+  await page.goto(`${server.url}/#oversikt`);
+  await page.goto(`${server.url}/#mote-${id}`);
+  await page.waitForSelector("#panel");
+  for (const tab of [...TABS, ...TABS.toReversed()]) {
+    await page.click(`#tab-${tab}`);
+    await right(tab, "clicked");
+  }
+  for (const tab of TABS) {
+    await page.goto(`${server.url}/#mote-${id}/${tab}`);
+    await page.reload();
+    await page.waitForSelector("#panel");
+    await right(tab, "reloaded");
+  }
+  for (const tab of editable) { // the editor opens and closes
+    await page.click(`#tab-${tab}`);
+    await page.click(`#edit-${tab}`);
+    await page.waitForSelector(".editor textarea");
+    await page.click(".editor button:has-text('Cancel')");
+    await right(tab, "edited");
+  }
+}
+
+test("every tab of every kind of session opens", async (page, server) => {
+  for (const [name, [id, editable]] of Object.entries(writeStates(server))) await everyTab(page, server, name, id, editable);
+});
+
+test("every tab opens while the session is recorded, and while it is processed", async (page, server) => {
+  await server.tell("ollama", { mode: "hang" });
+  await record(page, server);
+  const { session_id: id } = await server.api("/api/recordings/current");
+  await everyTab(page, server, "recording, no text yet", id, []);
+  await server.say("Hello there.");
+  await page.goto(`${server.url}/#spela-in`);
+  await page.fill("#note", "Ask Erik");
+  await page.keyboard.press("Enter");
+  await see(page, "#notes", "Ask Erik");
+  await everyTab(page, server, "recording", id, []);
+  await page.goto(`${server.url}/#spela-in`);
+  await page.click("#stop");
+  await see(page, "#view h1", "Testing");
+  await see(page, "#view", "Processing");
+  await everyTab(page, server, "processed", id, []);
+});
+
+test("the notes of a session that nobody has processed: on its page and from a search", async (page, server) => {
+  const [id] = writeStates(server).unpolished;
+  await page.goto(`${server.url}/#mote-${id}`);
+  await page.click("#tab-anteckningar");
+  await see(page, "#panel", "Ask Erik");
+  await page.reload();
+  await see(page, "#panel", "Ask Erik");
+  await page.goto(`${server.url}/#sok`);
+  await page.fill("#q", "ask erik");
+  await page.locator(`.hits a[href*="${id}"]`).first().click();
+  await see(page, "#panel .on", "Ask Erik");
+});
+
 // ---------------------------------------------------------------- runner
 
 async function main() {
