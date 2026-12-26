@@ -403,3 +403,18 @@ def test_a_move_never_replaces_a_file(tmp_path, monkeypatch, links):
     b.unlink()
     move_to_new(a, b)
     assert b.read_text() == "a" and not a.exists()
+
+
+def test_two_names_of_an_ordinary_session_are_no_interrupted_rename(session):
+    """Only marking a session as sensitive takes the title out of a name. Without the mark a copy
+    under the other name is somebody's own."""
+    for p in (session, *originals(session)):
+        p.with_name(p.name.replace("-plan", "")).write_bytes(p.read_bytes())
+    before = sorted(session.parent.iterdir())
+    assert index.rename_leftovers(session.parent) == []
+    index.finish_renames(session.parent)
+    assert sorted(session.parent.iterdir()) == before
+    for p in (session, neutral(session)):
+        sensitive(p)
+    index.finish_renames(session.parent)
+    assert not session.exists() and neutral(session).exists()
