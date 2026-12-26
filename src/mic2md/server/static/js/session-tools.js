@@ -3,7 +3,7 @@
 import { get, patch, sessionPath } from "./api.js";
 import { deleteSession } from "./deleted.js";
 import { fill, h } from "./dom.js";
-import { draftsOf, dropDraft, getDraft, keepDraft, mayDrop } from "./drafts.js";
+import { draftsOf, dropDraft, getDraft, keepDraft, mayDrop, mayLose } from "./drafts.js";
 import { problemText, saveOver, textEditor } from "./editor.js";
 import { exportMenu } from "./export.js";
 import { t } from "./i18n.js";
@@ -40,8 +40,14 @@ export function sessionTools(ctx, page) {
   const keys = { details: `details:${id}`, sammanfattning: `summary:${id}`, putsad: `body:${id}`, original: `raw:${id}` };
   let editing = Object.keys(keys).find((name) => getDraft(keys[name])) ?? null; // one at a time
   let editor = null; // of a text
-  const mayLeave = () => mayDrop([...Object.values(keys), ...draftsOf(`action:${id}:`).map(([key]) => key)]);
-  ctx.mayLeave = mayLeave;
+  const mine = () => [...Object.values(keys), ...draftsOf(`action:${id}:`).map(([key]) => key)];
+  ctx.mayLeave = () => mayDrop(mine());
+  /** Change the session. If the page has been made anew meanwhile, the new one shows it. */
+  const change = async (changes) => {
+    const answer = await patch(path, changes);
+    if (ctx.left && answer.id === id) dispatchEvent(new CustomEvent("mic2md:session", { detail: id }));
+    return answer;
+  };
 
   const form = h("div");
   const note = h("div");
@@ -120,6 +126,8 @@ export function sessionTools(ctx, page) {
       return Object.fromEntries(FIELDS.filter((name) => !same(now[name], old[name])).map((name) => [name, now[name]]));
     };
     draft.dirty = () => !!draft.tagText.trim() || Object.keys(changes()).length > 0;
+    draft.words = () => [["title", draft.title], ["participants", draft.people], ["tags", [...draft.tags, draft.tagText.trim()].filter(Boolean).join(", ")]]
+      .filter(([, text]) => text.trim()).map(([name, text]) => `${t(name)}: ${text}`).join("\n");
 
     const title = h("input", { id: "e-title", maxlength: 200, autocomplete: "off", value: draft.title, oninput: () => { draft.title = title.value; } });
     const people = h("input", { id: "e-people", autocomplete: "off", "aria-describedby": "e-people-help", value: draft.people, oninput: () => { draft.people = people.value; } });
@@ -154,6 +162,7 @@ export function sessionTools(ctx, page) {
         dropDraft(key);
         return end(null);
       }
+      const sent = JSON.stringify([mine(), draft.tagText]);
       saving = true;
       form.inert = true; // what is typed now would be lost
       save.textContent = t("saving");
@@ -161,7 +170,7 @@ export function sessionTools(ctx, page) {
       try {
         const old = valuesOf(draft.base);
         result = await saveOver(draft.base, {
-          read, write: (from) => patch(path, { revision: from.revision, ...wanted }),
+          read, write: (from) => change({ revision: from.revision, ...wanted }),
           clashes: (s) => Object.keys(wanted).some((name) => !same(valuesOf(s)[name], old[name]) && !same(valuesOf(s)[name], wanted[name])),
         });
       } catch (error) {
@@ -169,7 +178,8 @@ export function sessionTools(ctx, page) {
       }
       saving = form.inert = false;
       save.textContent = t("save");
-      if (result?.saved) {
+      if (result?.saved && JSON.stringify([mine(), draft.tagText]) !== sent) draft.base = result.saved; // typed on in a new form
+      else if (result?.saved) {
         dropDraft(key);
         end(result.saved);
         if (!ctx.left) toast(t("saved"));
@@ -217,7 +227,7 @@ export function sessionTools(ctx, page) {
   async function markSensitive() {
     try {
       const { saved } = await saveOver(page.session(), {
-        read, clashes: () => false, write: (from) => patch(path, { revision: from.revision, sensitive: true }),
+        read, clashes: () => false, write: (from) => change({ revision: from.revision, sensitive: true }),
       });
       if (ctx.left) return;
       take(saved);
@@ -228,9 +238,10 @@ export function sessionTools(ctx, page) {
   }
 
   async function erase() {
-    if (!(await mayLeave())) return;
+    if (!(await mayLose(mine()))) return;
     try {
       await deleteSession(page.session());
+      mine().forEach(dropDraft); // not before: a deletion can fail
       ctx.go(overviewHash({}));
     } catch (error) {
       if (!ctx.left) toast(problemText(error));
@@ -245,7 +256,7 @@ export function sessionTools(ctx, page) {
     const { field, textOf, label, help } = TEXTS[tab];
     editor ??= textEditor({
       key: keys[tab], id: `edit-${field}`, label: t(label), help: t(help), lang: page.session().language, base: page.session(), textOf, read,
-      write: (text, from) => patch(path, { revision: from.revision, [field]: text }),
+      write: (text, from) => change({ revision: from.revision, [field]: text }),
       done: end, errors: { invalid: "edit_no_text" },
     });
     if (el.firstChild !== editor.el) fill(el, editor.el);

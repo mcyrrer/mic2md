@@ -28,6 +28,18 @@ export function keepFocus(redraw) {
   if (id && document.activeElement?.id !== id) document.getElementById(id)?.focus({ preventScroll: true });
 }
 
+/** Copy what is in a text field, or select it if that isn't allowed. Resolves to what to say (a key). */
+export async function copyFrom(field) {
+  try {
+    await navigator.clipboard.writeText(field.value);
+    return "kept_copied";
+  } catch {
+    field.focus();
+    field.select();
+    return "kept_select";
+  }
+}
+
 const ICONS = {
   home: ["M4 11l8-7 8 7v9H4z"],
   book: ["M5 4h14v16H5z", "M9 4v16"],

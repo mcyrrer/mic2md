@@ -4,7 +4,7 @@ import { errorText, get, patch, post, rotateKey } from "../api.js";
 import { ask } from "../dialog.js";
 import { fill, h, keepFocus } from "../dom.js";
 import { problemText } from "../editor.js";
-import { destination, number } from "../format.js";
+import { destination, number, numberText, parseNumber } from "../format.js";
 import { forgetLanguage, known, setLanguage, t } from "../i18n.js";
 import { currentStatus, pageTitle, refreshStatus, toast } from "../shell.js";
 
@@ -120,11 +120,7 @@ export default {
         el.placeholder = placeholder();
       } };
     };
-    const parseNumber = (text) => {
-      const value = Number(text.replace(",", "."));
-      return Number.isFinite(value) ? value : undefined; // refused here
-    };
-    const numeric = { inputmode: "decimal", parse: parseNumber, format: (value) => number(value), placeholder: () => t("set_default") };
+    const numeric = { inputmode: "decimal", parse: parseNumber, format: numberText, placeholder: () => t("set_default") };
     const choices = (name, text) => () => now.choices[name].map((value) => [value, text(value)]);
     const languageName = (code) => t(`lang_${code}`);
     const typeName = (type) => t(`type_${type}`);
@@ -167,8 +163,8 @@ export default {
       part("rec", "set_rec", "set_rec_help", field("language", select(choices("language", languageName)), { shown: languageName }), field("type", select(choices("type", typeName)), { shown: typeName }),
         device, whisper("sv"), whisper("en"), h("div", { class: "w" }, field("calendar", check, flag)),
         h("details", { class: "w", id: "fine" }, h("summary", null, t("set_fine")), h("div", { class: "form" },
-          field("vad", select(choices("vad", (value) => t(`vad_${value}`))), { shown: (value) => t(`vad_${value}`) }), field("threshold", input(numeric)),
-          field("silence_ms", input(numeric)), field("beam_size", input(numeric))))),
+          field("vad", select(choices("vad", (value) => t(`vad_${value}`))), { shown: (value) => t(`vad_${value}`) }), field("threshold", input(numeric), { shown: numberText }),
+          field("silence_ms", input(numeric), { shown: numberText }), field("beam_size", input(numeric), { shown: numberText })))),
       part("privacy", "set_privacy", null, h("div", { class: "w" }, field("keep_raw", check, flag)), h("p", { class: "w" }, t("set_privacy_text"))),
       part("look", "set_look", null, field("ui_language", (id, change) => {
         const made = select(() => [["", t("ui_browser")], ["sv", "Svenska"], ["en", "English"]])(id, async (value) => {

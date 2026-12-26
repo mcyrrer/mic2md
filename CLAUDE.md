@@ -430,7 +430,12 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
   field is shown for the user to choose. Unsaved text is a draft (`drafts.keepDraft`, an object with
   `dirty()`) that survives a redrawn page and a new sign-in; `ctx.mayLeave` asks before the user leaves it.
   An action being edited is the draft `action:<session>:<n>`, on the session page and the actions page alike.
-  A view whose tabs drop drafts says so with `redraws(params)`.
+  A view whose tabs drop drafts says so with `redraws(params)`. Every way to close an editor goes through
+  `mayDrop`; what can still fail afterwards (a deletion) asks with `mayLose` and drops the drafts when it is done.
+  After a save, compare the draft with what was sent: a redrawn page has a new field with the same draft.
+  A session that is gone shows its drafts to copy (`editor.lostTexts`; `text` or `words()` of a draft).
+- **Numbers in fields** are shown with `format.numberText` and read with `parseNumber`, never `number()`, which
+  rounds and groups.
   A session can get a new id (marked sensitive): `session-tools.newId`, and `mic2md:moved`. Text of a
   setting's outcome stands beside its label, since a new line would move what the user is clicking.
 - **Printing**: `export.js` puts the server's HTML export, cleaned by `dom.printable`, in `#print`, the

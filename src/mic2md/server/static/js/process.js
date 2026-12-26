@@ -178,7 +178,8 @@ export async function startSteps(session, choice = null) {
           if ((await askCloudConsent(status)) !== "yes") return null;
           body.allow_cloud = true;
         } else if (error.code === "edited" && !body.replace_edited) {
-          const yes = await ask(t("replace_title"), t("replace_text"), [["", t("cancel"), "pri"], ["yes", t("replace_yes")]]);
+          const { keep_raw: kept } = await get("/api/settings").catch(() => ({}));
+          const yes = await ask(t("replace_title"), [t("replace_text"), kept && t("replace_kept")].filter(Boolean), [["", t("cancel"), "pri"], ["yes", t("replace_yes")]]);
           if (yes !== "yes") return null;
           body.replace_edited = true;
         } else throw error;

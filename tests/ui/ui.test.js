@@ -1636,6 +1636,263 @@ test("narrow and dark: the pages for changing things", async (page) => {
   }
 }, { viewport: { width: 380, height: 800 }, colorScheme: "dark" });
 
+/** Let the answer to a call wait; the server has it at once. Returns the function that lets it come. */
+async function hold(page, url, method) {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  await page.route(url, async (route) => {
+    if (route.request().method() !== method) return route.fallback();
+    const response = await route.fetch();
+    await gate;
+    await route.fulfill({ response });
+  });
+  return release;
+}
+
+test("what is typed for a session that is gone can still be copied", async (page) => {
+  await open(page, `#mote-${BUDGET}/original`);
+  await page.click("#edit-original");
+  await page.fill("#edit-body", "Mina egna ord");
+  const { sessions } = { sessions: await Promise.all([RELEASE, SECRET].map((id) => full(id))) };
+  await cmd("set", { sessions });
+  await page.click("#edit-body-save");
+  await see(page, ".editor [role=alert]", "Kopiera din text");
+  await page.click("#lang"); // the page is made anew
+  await see(page, "h1", "This recording does not exist");
+  assert.equal(await page.inputValue("#lost-0"), "Mina egna ord");
+  assert.equal(await page.getAttribute("#lost-0", "readonly"), "");
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.click("#lost-copy-0");
+  await see(page, "#view", "Copied.");
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "Mina egna ord");
+  await page.click("#view a");
+  await see(page, "dialog", "You have unsaved changes");
+  await page.click("dialog .pri");
+  assert.equal(await page.inputValue("#lost-0"), "Mina egna ord");
+  await page.click("#view a");
+  await page.click("dialog button:has-text('Discard')");
+  await see(page, "h1", "Overview");
+  // Several at once, and nothing for what wasn't changed.
+  await open(page, `#mote-${RELEASE}`);
+  await act(page, "Boka testperiod").getByRole("button", { name: "Edit" }).click();
+  await page.fill(".editing textarea", "Min åtgärd");
+  await page.click("#edit-details");
+  await page.fill("#e-title", "Min titel");
+  await page.fill("#e-people", "Bo, Åsa");
+  await cmd("set", { sessions: [] });
+  await page.click("#lang");
+  await see(page, "h1", "Inspelningen finns inte");
+  assert.match(await page.inputValue("#lost-0"), /Min åtgärd/);
+  assert.match(await page.inputValue("#lost-1"), /Min titel[^]*Bo, Åsa/);
+  await page.click("#view a");
+  await page.click("dialog button:has-text('Släng')");
+  await see(page, "h1", "Översikt");
+  await open(page, "#mote-2020-01-01T10-00-00");
+  await see(page, "h1", "Inspelningen finns inte");
+  assert.equal(await page.locator("#view textarea").count(), 0);
+}, { noise: ["404"] });
+
+test("import: leaving while it is sent doesn't send it twice or lose what is typed", async (page) => {
+  const go = (hash) => page.evaluate((to) => { location.hash = to; }, hash);
+  const sent = () => calls("POST", "/api/import");
+  await open(page, "#importera");
+  const release = await hold(page, "**/api/import", "POST");
+  await page.uncheck("#i-process");
+  await page.fill("#i-text", "Den första texten");
+  await page.click("#i-send");
+  await eventually(async () => assert.equal((await sent()).length, 1));
+  await go("#oversikt");
+  await see(page, "h1", "Översikt");
+  await go("#importera");
+  await see(page, "#i-send", "Importerar"); // the same form, which can't be sent or changed now
+  assert.equal(await page.inputValue("#i-text"), "Den första texten");
+  assert.ok(await page.locator("#importform").evaluate((el) => el.inert));
+  await page.evaluate(() => document.getElementById("importform").requestSubmit());
+  release();
+  await eventually(() => assert.match(page.url(), /#mote-/));
+  assert.equal((await sent()).length, 1);
+  await go("#importera");
+  await page.waitForSelector("#i-text");
+  assert.equal(await page.inputValue("#i-text"), "");
+  assert.equal(await page.locator("#importform").evaluate((el) => el.inert), false);
+});
+
+test("import: a failure that comes when the user has left is told, and the text is there", async (page) => {
+  const go = (hash) => page.evaluate((to) => { location.hash = to; }, hash);
+  await open(page, "#importera");
+  await cmd("fail", { "POST /api/import": { status: 409, code: "disk", delay: 0.5, times: 1 } });
+  await page.fill("#i-text", "Min text");
+  await page.click("#i-send");
+  await go("#oversikt");
+  await see(page, "#toast", "Disken är full");
+  await go("#importera");
+  await page.waitForSelector("#i-text");
+  assert.equal(await page.inputValue("#i-text"), "Min text");
+  await page.click("#i-send");
+  await eventually(() => assert.match(page.url(), /#mote-/));
+}, { noise: ["409"] });
+
+test("Cancel and Escape ask before something typed is dropped", async (page) => {
+  await open(page, "#atgarder");
+  const edit = () => act(page, "Boka testperiod").getByRole("button", { name: "Redigera" }).click();
+  for (const give of [() => page.keyboard.press("Escape"), () => page.click(".editing button:has-text('Avbryt')")]) {
+    await edit();
+    await page.fill(".editing textarea", "Mina ord");
+    await give();
+    await see(page, "dialog", "ändringar som inte är sparade");
+    await page.keyboard.press("Escape"); // closes the question only
+    assert.equal(await page.inputValue(".editing textarea"), "Mina ord");
+    await give();
+    await page.click("dialog button:has-text('Släng')");
+    await page.waitForSelector(".editing", { state: "detached" });
+    await see(page, "main", "Boka testperiod med pilotkunderna");
+    await edit(); // nothing typed: no question
+    await give();
+    await page.waitForSelector(".editing", { state: "detached" });
+  }
+  await open(page, "#importera");
+  await page.fill("#i-text", "Lång text");
+  await page.click("#i-clear");
+  await page.click("dialog .pri");
+  assert.equal(await page.inputValue("#i-text"), "Lång text");
+  await page.click("#i-clear");
+  await page.click("dialog button:has-text('Släng')");
+  await see(page, "h1", "Översikt");
+  await open(page, "#importera");
+  assert.equal(await page.inputValue("#i-text"), "");
+  await page.click("#i-clear");
+  await see(page, "h1", "Översikt");
+});
+
+for (const [locale, shown, typed] of [
+  ["sv-SE", ["1200", "0,0005"], { silence_ms: [["1 500", 1500], ["1\u00a0600", 1600], ["1\u202f700", 1700]], threshold: [["0,005", 0.005], ["0.02", 0.02]] }],
+  ["en-US", ["1200", "0.0005"], { silence_ms: [["1,500", 1500], ["10,000", 10000], ["1 600", 1600]], threshold: [["0.005", 0.005], ["0,02", 0.02], ["0,005", 0.005]] }],
+]) {
+  test(`settings: numbers as they are written in ${locale}`, async (page) => {
+    await cmd("set", { settings: { silence_ms: 1200, threshold: 0.0005 } });
+    await open(page, "#installningar");
+    await page.click("#fine summary");
+    assert.deepEqual([await page.inputValue("#s-silence_ms"), await page.inputValue("#s-threshold")], shown);
+    for (const [name, pairs] of Object.entries(typed)) {
+      for (const [text, value] of pairs) {
+        await page.fill(`#s-${name}`, text);
+        await page.press(`#s-${name}`, "Tab");
+        await eventually(async () => assert.equal((await calls("PATCH", "/api/settings")).at(-1)?.body[name], value, text));
+        await see(page, `#s-${name}-said`, /./);
+      }
+    }
+    const before = (await calls("PATCH", "/api/settings")).length;
+    await page.fill("#s-silence_ms", "1 50");
+    await page.press("#s-silence_ms", "Tab");
+    await see(page, ".field:has(#s-silence_ms) [role=alert]", /./);
+    assert.equal((await calls("PATCH", "/api/settings")).length, before);
+  }, { locale });
+}
+
+test("search: a title that was hidden or deleted isn't shown again while the new answer comes", async (page) => {
+  await open(page, "#sok");
+  await page.fill("#q", "testperiod");
+  await see(page, ".found", "Releaseplanering");
+  await page.click(".found h2 a");
+  await page.click("#more");
+  await page.click("#do-hide");
+  await eventually(() => assert.match(page.url(), /T10-00-00$/));
+  await cmd("fail", { "GET /api/search": { delay: 1 } });
+  await page.evaluate(() => { location.hash = "#sok"; });
+  await see(page, "#q-status", "Söker");
+  assert.ok(!(await page.innerText("main")).includes("Releaseplanering"));
+});
+
+test("typing while a slow save is on its way is not lost, and counts as unsaved", async (page) => {
+  await open(page, `#mote-${RELEASE}/putsad`);
+  await page.click("#edit-putsad");
+  await page.fill("#edit-body", "Sparat");
+  let release = await hold(page, `**/api/sessions/${RELEASE}`, "PATCH");
+  await page.click("#edit-body-save");
+  await eventually(async () => assert.equal((await full()).body_markdown, "Sparat"));
+  await page.click("#lang");
+  await page.fill("#edit-body", "Sparat och mer");
+  release();
+  await wait(300);
+  assert.equal(await page.inputValue("#edit-body"), "Sparat och mer");
+  await page.click("#menu-overview");
+  await see(page, "dialog", "You have unsaved changes");
+  await page.click("dialog .pri");
+  await page.click("#edit-body-save");
+  await see(page, "#panel", "Sparat och mer");
+  assert.equal((await full()).body_markdown, "Sparat och mer");
+  // The same for the details, and for an action.
+  await page.unrouteAll();
+  await page.click("#edit-details");
+  await page.fill("#e-title", "Ny titel");
+  release = await hold(page, `**/api/sessions/${RELEASE}`, "PATCH");
+  await page.click("#e-save");
+  await eventually(async () => assert.equal((await full()).title, "Ny titel"));
+  await page.click("#lang");
+  await page.fill("#e-title", "Ny titel igen");
+  release();
+  await wait(300);
+  await page.click("#menu-overview");
+  await see(page, "dialog", "ändringar som inte är sparade");
+  await page.click("dialog button:has-text('Släng')");
+  await page.unrouteAll();
+  await open(page, `#mote-${RELEASE}/sammanfattning`);
+  await act(page, "Boka testperiod").getByRole("button", { name: "Redigera" }).click();
+  await page.fill(".editing textarea", "Boka");
+  release = await hold(page, `**/api/sessions/${RELEASE}/actions/*`, "PATCH");
+  await page.click(".editing [type=submit]");
+  await eventually(async () => assert.equal((await full()).actions[1].text, "Boka"));
+  await page.click("#lang");
+  await page.locator(".editing textarea").fill("Boka mer");
+  release();
+  await wait(300);
+  assert.equal(await page.inputValue(".editing textarea"), "Boka mer");
+  await page.click("#menu-overview");
+  await see(page, "dialog", "You have unsaved changes");
+});
+
+test("a deletion that fails keeps what is being typed", async (page) => {
+  await open(page, `#mote-${RELEASE}`);
+  await act(page, "Boka testperiod").getByRole("button", { name: "Redigera" }).click();
+  await page.fill(".editing textarea", "Mina ord");
+  await cmd("fail", { [`DELETE /api/sessions/${RELEASE}`]: { status: 409, code: "busy" } });
+  await page.click("#more");
+  await page.click("#do-delete");
+  await page.click("dialog button:has-text('Släng')");
+  await see(page, "#toast", /./);
+  assert.equal(await page.inputValue(".editing textarea"), "Mina ord");
+  await page.click("#menu-overview");
+  await see(page, "dialog", "ändringar som inte är sparade");
+  await page.click("dialog .pri");
+  await cmd("fail", {});
+  await page.click("#more");
+  await page.click("#do-delete");
+  await page.click("dialog button:has-text('Släng')");
+  await see(page, "h1", "Översikt");
+}, { noise: ["409"] });
+
+test("the question before changes are replaced says that a copy is kept, if it is", async (page) => {
+  await cmd("edit", { id: RELEASE, summary_edited: true });
+  for (const keep_raw of [true, false]) {
+    await cmd("set", { settings: { keep_raw } });
+    await open(page, `#mote-${RELEASE}`);
+    await page.click("#more");
+    await page.click("#do-process");
+    await page.click("dialog .pri");
+    await see(page, "dialog", "Ersätta dina ändringar?");
+    await wait(100);
+    assert.equal((await page.innerText("dialog")).includes("En kopia av det du skrev"), keep_raw);
+    await page.keyboard.press("Escape");
+  }
+}, { noise: ["409"] });
+
+test("the mark for sensitive recordings has the same name for thoughts and meetings", async (page) => {
+  await open(page, "#spela-in");
+  await see(page, "#recform", "Känslig inspelning");
+  await page.click("#lang");
+  await see(page, "#recform", "Sensitive recording");
+});
+
 test("both languages have the same texts, and no part takes a name from another", async (page) => {
   await open(page);
   const odd = await page.evaluate(async () => {
@@ -1910,6 +2167,7 @@ test("an action changed elsewhere is never overwritten", async (page) => {
   await see(page, "main", "Boka i mars");
   assert.equal((await full()).actions[2].text, "Boka i mars");
   await page.click(".editing button:has-text('Avbryt')");
+  await page.click("dialog button:has-text('Släng')");
   await elsewhere((s) => { s.actions[2].text = "Boka i april"; });
   await act(page, "Boka i mars").locator("input").click();
   await see(page, "main [role=alert]", "ändrats någon annanstans");

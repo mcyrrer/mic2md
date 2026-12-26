@@ -14,6 +14,8 @@ const TABS = { summary: "sammanfattning", actions: "sammanfattning", notes: "ant
 const FILTERS = ["type", "tag", "person", "from", "to"];
 
 let last = null; // {key, items, total}: shown at once when the user comes back
+// Not when a session was changed, hidden or deleted: its title must not come back, even for a moment.
+for (const name of ["mic2md:sessions", "mic2md:moved"]) addEventListener(name, () => { last = null; });
 let followed = null; // id of the link that was followed
 
 export default {

@@ -3,6 +3,7 @@
 export default {
   sv: {
     save: "Spara", saving: "Sparar…", saved: "Sparat.", undo_changes: "Ångra ändringarna", more: "Mer", empty: "(tomt)", yes: "Ja", no: "Nej",
+    lost_title: "Det du skrev är inte sparat", lost_text: "Kopiera det innan du går vidare.",
     leave_title: "Du har ändringar som inte är sparade", leave_text: "De försvinner om du går vidare.", leave_stay: "Fortsätt redigera", leave_drop: "Släng ändringarna",
     text_kept: "Det sparades inte, men allt du skrev finns kvar här.",
     clash_text: "Texten har ändrats någon annanstans medan du redigerade. Din version står i fältet ovanför och är inte sparad.",
@@ -31,7 +32,7 @@ export default {
     redo_actions: "Samla beslut och åtgärder", redo_actions_help: "Det du har bockat av eller ändrat blir kvar.",
     redo_summary: "Sammanfatta", redo_summary_help: "Skriver en ny sammanfattning.",
     step_edited: "Du har ändrat den här texten. Ändringarna ersätts.", redo_none: "Välj minst ett steg.",
-    replace_title: "Ersätta dina ändringar?", replace_text: "Du har ändrat texten eller sammanfattningen själv. Den nya bearbetningen ersätter det du skrev.", replace_yes: "Ersätt mina ändringar",
+    replace_title: "Ersätta dina ändringar?", replace_text: "Du har ändrat texten eller sammanfattningen själv. Den nya bearbetningen ersätter det du skrev.", replace_kept: "En kopia av det du skrev sparas i en egen fil bredvid inspelningen.", replace_yes: "Ersätt mina ändringar",
     error_would_replace_edited: "Du ändrade texten eller sammanfattningen medan bearbetningen väntade, så den ersattes inte.",
     process_conflict: "Inspelningen bearbetas redan.",
     where_cloud: "Texten skickas till {backend}. Ljudet skickas aldrig.",
@@ -105,6 +106,7 @@ export default {
   },
   en: {
     save: "Save", saving: "Saving…", saved: "Saved.", undo_changes: "Undo changes", more: "More", empty: "(empty)", yes: "Yes", no: "No",
+    lost_title: "What you wrote is not saved", lost_text: "Copy it before you go on.",
     leave_title: "You have unsaved changes", leave_text: "They are lost if you go on.", leave_stay: "Keep editing", leave_drop: "Discard the changes",
     text_kept: "It was not saved, but everything you wrote is still here.",
     clash_text: "The text was changed somewhere else while you were editing. Your version is in the field above and is not saved.",
@@ -133,7 +135,7 @@ export default {
     redo_actions: "Collect decisions and actions", redo_actions_help: "What you have ticked off or changed stays.",
     redo_summary: "Summarize", redo_summary_help: "Writes a new summary.",
     step_edited: "You have changed this text. Your changes are replaced.", redo_none: "Choose at least one step.",
-    replace_title: "Replace your changes?", replace_text: "You have changed the text or the summary yourself. Processing it again replaces what you wrote.", replace_yes: "Replace my changes",
+    replace_title: "Replace your changes?", replace_text: "You have changed the text or the summary yourself. Processing it again replaces what you wrote.", replace_kept: "A copy of what you wrote is saved in a file of its own beside the recording.", replace_yes: "Replace my changes",
     error_would_replace_edited: "You changed the text or the summary while the processing waited, so it was not replaced.",
     process_conflict: "The recording is already being processed.",
     where_cloud: "The text is sent to {backend}. The audio is never sent.",

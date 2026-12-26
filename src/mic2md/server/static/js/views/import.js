@@ -1,7 +1,7 @@
 // Import a text from elsewhere: pasted, or read from a file here in the browser.
 import { get, post } from "../api.js";
 import { fill, h } from "../dom.js";
-import { dropDraft, keepDraft } from "../drafts.js";
+import { dropDraft, keepDraft, mayDrop } from "../drafts.js";
 import { problemText } from "../editor.js";
 import { number } from "../format.js";
 import { lang, t } from "../i18n.js";
@@ -14,8 +14,41 @@ const MAX_BYTES = 2 * 1024 * 1024; // of the whole request, see server/limits.py
 const megabytes = (n) => number(Math.ceil((n / 1024 / 1024) * 10) / 10);
 
 // Kept while the user looks at other pages.
-const emptyForm = () => ({ text: "", source: "", title: "", people: "", tags: [], tagText: "", started: "", type: "", language: "", sensitive: false, process: true, dirty: () => !!form?.text.trim() });
+function emptyForm() {
+  const made = { text: "", source: "", title: "", people: "", tags: [], tagText: "", started: "", type: "", language: "", sensitive: false, process: true };
+  made.dirty = () => [made.text, made.title, made.people, made.tagText].some((text) => text.trim()) || made.tags.length > 0;
+  return made;
+}
 let form = null;
+let sending = null; // {form, outcome}: a form on its way to the server, also when the user has left
+
+/** Send a form. `outcome` resolves to {session, message} or {error}. The page that shows the form
+ * then, if there is one, says how it went (`watched`); else a message does. */
+function deliver(sent, body, wanted) {
+  const now = { form: sent, watched: () => false };
+  now.outcome = (async () => {
+    let session;
+    try {
+      session = await post("/api/import", body);
+    } catch (error) {
+      sending = null;
+      if (!now.watched()) toast(problemText(error, REASONS), { href: "#importera" });
+      return { error };
+    }
+    sending = null;
+    if (form === sent) {
+      form = null;
+      dropDraft("import");
+    }
+    dispatchEvent(new Event("mic2md:sessions"));
+    const job = wanted ? await startSteps(session, wanted) : null;
+    if (isBusy(job)) refreshJobs();
+    toast([t("imported"), typeof job === "string" && job].filter(Boolean).join(" "), now.watched() ? {} : { href: sessionHash(session.id) });
+    return { session };
+  })();
+  sending = now;
+}
+const REASONS = { invalid_date: "import_date", invalid: "import_invalid" };
 
 /** The names in front matter at the top of the text that have a value. */
 function given(text) {
@@ -48,7 +81,6 @@ export default {
     const defaults = await get("/api/settings", { signal: ctx.signal }).catch(() => ({}));
     if (ctx.left) return;
     let known = new Set();
-    let sending = false;
 
     const said = h("small", { id: "file-help", role: "status" }, t("import_file_help"));
     const file = h("input", { type: "file", id: "i-file", accept: ".md,.markdown,.txt,text/plain,text/markdown", "aria-describedby": "file-help", onchange: choose });
@@ -138,27 +170,23 @@ export default {
         tags: [...form.tags], sensitive: form.sensitive, source_name: form.source };
       const size = new Blob([JSON.stringify(body)]).size;
       if (size > MAX_BYTES) return refuse(t("import_large", { size: megabytes(size), max: megabytes(MAX_BYTES) }), text);
-      sending = true;
-      const wanted = form.process && { steps: ["polish", "tags", "actions", "summary"], status: shown };
+      deliver(form, body, form.process && { steps: ["polish", "tags", "actions", "summary"], status: shown });
+      await follow();
+    }
+
+    /** The form can't be changed or sent again until its answer has come. */
+    async function follow() {
+      const { outcome } = sending;
+      sending.watched = () => !ctx.left;
       // `inert` also takes the focus: it comes back with the page of the import, or below.
       formEl.inert = true;
       submit.textContent = t("importing");
-      let session;
-      try {
-        session = await post("/api/import", body);
-      } catch (error) {
-        sending = formEl.inert = false;
-        submit.textContent = t("import_do");
-        const bad = { invalid_date: started }[error.code];
-        return refuse(problemText(error, { invalid_date: "import_date", invalid: "import_invalid" }), bad ?? submit);
-      }
-      dropDraft("import");
-      form = null;
-      dispatchEvent(new Event("mic2md:sessions"));
-      const job = wanted ? await startSteps(session, wanted) : null;
-      if (isBusy(job)) refreshJobs();
-      toast([t("imported"), typeof job === "string" && job].filter(Boolean).join(" "), ctx.left ? { href: sessionHash(session.id) } : {});
-      ctx.go(sessionHash(session.id));
+      const { session, error } = await outcome;
+      if (ctx.left) return;
+      if (session) return ctx.go(sessionHash(session.id));
+      formEl.inert = false;
+      submit.textContent = t("import_do");
+      refuse(problemText(error, REASONS), error.code === "invalid_date" ? started : submit);
     }
 
     const formEl = h("form", { class: "form", id: "importform", novalidate: true, onsubmit: send },
@@ -170,14 +198,15 @@ export default {
       h("div", { class: "field w" }, h("label", { for: "i-started" }, t("import_started")), started, h("small", { id: "i-started-help" }, t("import_started_help"))),
       h("label", { class: "ck w" }, sensitive, t("sensitive")),
       h("div", { class: "w" }, h("label", { class: "ck" }, process, t("import_process")), where),
-      h("div", { class: "w stack" }, problem, h("div", { class: "row" }, submit, h("button", { type: "button", id: "i-clear", onclick: () => {
+      h("div", { class: "w stack" }, problem, h("div", { class: "row" }, submit, h("button", { type: "button", id: "i-clear", onclick: async () => {
+        if (!(await mayDrop(["import"])) || ctx.left) return;
         form = null;
-        dropDraft("import");
         location.hash = "#oversikt";
       } }, t("cancel")))));
     ctx.listen(window, "mic2md:status", showWhere);
     showWhere();
     drawKnown();
+    if (sending?.form === form) follow();
     fill(ctx.el, h("div", { class: "head" }, h("div", { class: "stack tight" }, h("h1", null, t("import")), h("p", { class: "dim" }, t("import_help")))), formEl);
   },
 };

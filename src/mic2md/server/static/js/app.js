@@ -1,5 +1,6 @@
 import { get, hooks } from "./api.js";
 import { fill, h } from "./dom.js";
+import { lostTexts } from "./editor.js";
 import { hasStoredLanguage, lang, setLanguage, t } from "./i18n.js";
 import { focusHeading, Router } from "./router.js";
 import * as shell from "./shell.js";
@@ -60,7 +61,7 @@ const router = new Router(main, ROUTES, {
   fallback: notFound,
   onChange: shell.navigated,
   onError(ctx, error) {
-    if (error.status === 404 && router.current.name === "session") fill(ctx.el, message(t("session_not_found"), h("a", { href: "#oversikt" }, t("to_overview"))));
+    if (error.status === 404 && router.current.name === "session") fill(ctx.el, message(t("session_not_found"), lostTexts(ctx, router.current.params.id), h("a", { href: "#oversikt" }, t("to_overview"))));
     else if (error.code === "duplicate_id") {
       fill(ctx.el, message(t("duplicate_title"), h("p", null, t("duplicate", { id: router.current.params.id })),
         h("a", { href: "#oversikt" }, t("to_overview"))));

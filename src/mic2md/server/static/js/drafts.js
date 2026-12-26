@@ -3,7 +3,8 @@
 import { ask } from "./dialog.js";
 import { t } from "./i18n.js";
 
-const drafts = new Map(); // key -> an object with dirty(): whether there is something to lose
+// key -> an object with dirty(): whether there is something to lose, and `text` or words(): what it is.
+const drafts = new Map();
 
 export const getDraft = (key) => drafts.get(key);
 export const keepDraft = (key, draft) => drafts.set(key, draft);
@@ -21,14 +22,20 @@ addEventListener("mic2md:moved", ({ detail: { from, to } }) => {
   }
 });
 
-/** For `ctx.mayLeave`, and before an editor is closed: ask if something would be lost. */
+/** What was typed for session `id` and isn't saved: [{key, text}]. */
+export const unsavedOf = (id) => [...drafts].filter(([key, draft]) => key.split(":")[1] === id && draft.dirty())
+  .map(([key, draft]) => ({ key, text: draft.words?.() ?? draft.text }));
+
+/** Ask if something would be lost. The drafts stay, whatever the answer. */
+export async function mayLose(keys) {
+  if (!keys.some((key) => drafts.get(key)?.dirty())) return true;
+  return (await ask(t("leave_title"), t("leave_text"), [["", t("leave_stay"), "pri"], ["yes", t("leave_drop")]])) === "yes";
+}
+
+/** For `ctx.mayLeave`, and before an editor is closed: ask, and drop the drafts after a yes. */
 export async function mayDrop(keys) {
-  const there = keys.filter((key) => drafts.has(key));
-  if (there.some((key) => drafts.get(key).dirty())) {
-    const yes = await ask(t("leave_title"), t("leave_text"), [["", t("leave_stay"), "pri"], ["yes", t("leave_drop")]]);
-    if (yes !== "yes") return false;
-  }
-  there.forEach(dropDraft);
+  if (!(await mayLose(keys))) return false;
+  keys.forEach(dropDraft);
   return true;
 }
 

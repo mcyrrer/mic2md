@@ -3,7 +3,7 @@
 // the file has changed, the change is only made again if that very action is as it was.
 import { errorText, get, patch, sessionPath } from "./api.js";
 import { fill, h, icon, keepFocus } from "./dom.js";
-import { draftsOf, dropDraft, keepDraft } from "./drafts.js";
+import { draftsOf, dropDraft, keepDraft, mayDrop } from "./drafts.js";
 import { clock, day, listTitle, time, typeName } from "./format.js";
 import { plural, t } from "./i18n.js";
 import { sessionHash } from "./router.js";
@@ -193,6 +193,7 @@ export function actionList(ctx, { id, session = null, language, people = [], com
       return change;
     };
     draft.dirty = () => Object.keys(changes()).length > 0;
+    draft.words = () => [draft.text, draft.owner && `${t("action_owner")}: ${draft.owner}`, draft.due && `${t("action_due")}: ${draft.due}`].filter(Boolean).join("\n");
     keepDraft(draftKey, draft);
     const typed = (name) => (e) => { draft[name] = e.currentTarget.value; };
     const text = h("textarea", { id: `${key}-text`, rows: 2, maxlength: 500, lang: language, value: draft.text, oninput: typed("text") });
@@ -208,6 +209,9 @@ export function actionList(ctx, { id, session = null, language, people = [], com
       row.message = "";
       draw();
       (document.getElementById(`${key}-edit`) ?? list.querySelector("input") ?? ctx.el.querySelector("h1"))?.focus({ preventScroll: true });
+    };
+    const giveUp = async () => {
+      if (!save.getAttribute("aria-disabled") && await mayDrop([draftKey])) close();
     };
     const el = h("form", { class: "stack tight", novalidate: true, onsubmit: async (e) => {
       e.preventDefault();
@@ -225,11 +229,12 @@ export function actionList(ctx, { id, session = null, language, people = [], com
       const done = await make(row, change, "action_is_saved", `${key}-edit`);
       save.removeAttribute("aria-disabled");
       save.textContent = t("action_save");
-      if (done) close();
+      // Typed on in a new form, after the page was made anew: that is kept.
+      if (done && JSON.stringify(changes()) === JSON.stringify(change)) close();
     }, onkeydown: (e) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        close();
+        giveUp();
       } else if (e.key === "Enter" && e.target === text && !e.isComposing) {
         e.preventDefault();
         el.requestSubmit(save);
@@ -240,7 +245,7 @@ export function actionList(ctx, { id, session = null, language, people = [], com
     words && h("p", { class: "dim", id: `${key}-words` }, t("action_due_words", { due: action.due })),
     action.owner && !action.owner_confirmed && h("label", { class: "ck" }, sure, t("action_confirm")),
     h("datalist", { id: `${key}-people` }, people.map((value) => h("option", { value }))), message,
-    h("div", { class: "row" }, save, h("button", { type: "button", id: `${key}-cancel`, onclick: close }, t("cancel"))));
+    h("div", { class: "row" }, save, h("button", { type: "button", id: `${key}-cancel`, onclick: giveUp }, t("cancel"))));
     el.alert = (what, gone) => {
       if (message.textContent !== what) message.textContent = what;
       save.hidden = !!gone;

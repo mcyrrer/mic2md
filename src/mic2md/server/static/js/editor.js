@@ -1,6 +1,6 @@
 // Saving over a file that others change, too, and a text field that does it.
-import { fill, h } from "./dom.js";
-import { dropDraft, getDraft, keepDraft, mayDrop } from "./drafts.js";
+import { copyFrom, fill, h } from "./dom.js";
+import { dropDraft, getDraft, keepDraft, mayDrop, unsavedOf } from "./drafts.js";
 import { known, t } from "./i18n.js";
 
 /** Why a change wasn't saved. The same code can mean other things elsewhere, so these are texts of
@@ -24,6 +24,19 @@ export async function saveOver(base, { write, read, clashes }) {
     if (clashes(now)) return { clash: now };
     from = now;
   }
+}
+
+/** For a session that is gone: what was typed for it, to copy. Null if there is nothing. */
+export function lostTexts(ctx, id) {
+  const texts = unsavedOf(id);
+  if (!texts.length) return null;
+  ctx.mayLeave = () => mayDrop(texts.map(({ key }) => key));
+  return h("div", { class: "note stack", id: "lost" }, h("h2", { id: "lost-title" }, t("lost_title")), h("p", null, t("lost_text")), texts.map(({ text }, i) => {
+    const field = h("textarea", { id: `lost-${i}`, readonly: true, rows: Math.min(12, 2 + text.split("\n").length), "aria-labelledby": "lost-title", value: text });
+    const said = h("p", { role: "status" });
+    return h("div", { class: "stack tight" }, field, h("div", { class: "row" },
+      h("button", { type: "button", id: `lost-copy-${i}`, onclick: async () => { said.textContent = t(await copyFrom(field)); } }, t("kept_copy")), said));
+  }));
 }
 
 /**
@@ -111,7 +124,8 @@ export function textEditor({ key, id, label, help, lang, rows = 16, base, textOf
     text.readOnly = false;
     save.removeAttribute("aria-disabled");
     said.textContent = "";
-    if (result?.saved) {
+    if (result?.saved && draft.text !== mine) draft.base = result.saved; // typed on in a new field, after the page was made anew
+    else if (result?.saved) {
       finish(result.saved);
       said.textContent = t("saved");
     } else if (result?.clash) {

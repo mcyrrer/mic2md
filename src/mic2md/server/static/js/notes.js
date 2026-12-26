@@ -1,7 +1,7 @@
 // The note being written and the notes that could not be saved. Nothing the user typed goes away
 // before the server has it or the user says so.
 import { post, sessionPath } from "./api.js";
-import { fill, h } from "./dom.js";
+import { copyFrom, fill, h } from "./dom.js";
 import { problemText } from "./editor.js";
 import { t } from "./i18n.js";
 
@@ -148,16 +148,7 @@ function row(note) {
   }
   return h("div", { class: "stack tight" }, text, said, h("div", { class: "row" },
     adding,
-    button("copy", async () => {
-      try {
-        await navigator.clipboard.writeText(note.text);
-        said.textContent = t("kept_copied");
-      } catch {
-        text.focus();
-        text.select();
-        said.textContent = t("kept_select");
-      }
-    }),
+    button("copy", async () => { said.textContent = t(await copyFrom(text)); }),
     !note.busy && button("discard", () => drop(note))));
 }
 

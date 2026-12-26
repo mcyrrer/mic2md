@@ -23,6 +23,17 @@ export function day(iso) {
 }
 
 export const time = (iso) => format(iso, { hour: "2-digit", minute: "2-digit" });
+/** A number as it is written in a field: nothing that has to be read again is left out or added. */
+export const numberText = (n) => (lang === "sv" ? String(n).replace(".", ",") : String(n));
+
+/** What somebody typed as a number, with spaces or, in English, commas between thousands. Undefined if it isn't one. */
+export function parseNumber(text) {
+  let plain = text.trim().replace(/(\d)\s(?=\d{3}(\D|$))/g, "$1");
+  if (lang === "en" && /^-?[1-9]\d{0,2}(,\d{3})+(\.\d+)?$/.test(plain)) plain = plain.replaceAll(",", "");
+  const value = Number(plain.replace(",", "."));
+  return plain && Number.isFinite(value) ? value : undefined;
+}
+
 export const number = (n) => new Intl.NumberFormat(locale()).format(n);
 
 export function duration(seconds) {
