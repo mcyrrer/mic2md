@@ -12,7 +12,7 @@ from fastapi import APIRouter
 
 from mic2md import models
 from mic2md.engine import RecordingConfig
-from mic2md.models import DownloadCancelled, ModelSpec
+from mic2md.models import DownloadCancelled, ModelDamaged, ModelSpec
 from mic2md.server.errors import ApiError, public_text
 from mic2md.server.schemas import Download, ErrorBody, ErrorDetail, Language, Model, ModelList
 
@@ -20,7 +20,16 @@ FAILED = ErrorDetail(
     code="download",
     message="The speech recognition model could not be downloaded. Is the computer online?",
 )
+DAMAGED = ErrorDetail(code="download_damaged", message=str(ModelDamaged()))
 log = logging.getLogger("mic2md.server")
+
+
+class DownloadFailed(OSError):
+    """``detail`` is what the user is told."""
+
+    def __init__(self, detail: ErrorDetail) -> None:
+        super().__init__(detail.message)
+        self.detail = detail
 
 
 class _Task:
@@ -97,6 +106,9 @@ class Downloads:
             )
         except DownloadCancelled:
             task.cancel.set()
+        except ModelDamaged:
+            log.error("Model %s: the downloaded file has the wrong checksum", spec.size)
+            task.error = DAMAGED
         except Exception as e:
             log.error("Model %s could not be downloaded: %s", spec.size, public_text(str(e)))
             task.error = FAILED
@@ -126,10 +138,11 @@ class Downloads:
         on_progress: Callable[[Download], None],
         stopped: Callable[[], bool],
     ) -> Path:
-        """The model for a recording that is about to start; downloads it, or waits for the
-        download in progress. When the recording is stopped, only a download of its own is."""
-        if (path := models.local_path(spec)).exists():
-            return path
+        """The model for a recording that is about to start; downloads it (or only checks it, if
+        that wasn't done), or waits for the download in progress. When the recording is stopped,
+        only a download of its own is."""
+        if models.is_checked(spec):
+            return models.local_path(spec)
         task, mine = self._begin(spec)
         told = None
         while not task.ended.wait(0.1):
@@ -145,7 +158,7 @@ class Downloads:
                 on_progress(told)
         if task.path is not None:
             return task.path
-        raise DownloadCancelled if task.error is None else OSError(task.error.message)
+        raise DownloadCancelled if task.error is None else DownloadFailed(task.error)
 
     def clean(self) -> None:
         """Remove leftovers of a server that was killed."""

@@ -6,7 +6,9 @@ import subprocess
 import sys
 import threading
 import time
+import webbrowser
 from datetime import datetime
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -876,6 +878,38 @@ def test_help_does_not_import_the_server():
 def test_cli_missing_folder(tmp_path):
     result = CliRunner().invoke(cli.app, ["web", "-o", str(tmp_path / "nope")])
     assert result.exit_code == 1 and "No such folder:" in result.output
+    assert not (tmp_path / "nope").exists()  # it may be misspelled
+
+
+def test_cli_makes_the_default_folder_at_the_first_start(tmp_path, monkeypatch):
+    folder = tmp_path / "Documents" / "mic2md"
+    monkeypatch.setattr(cli, "DEFAULT_OUTPUT_DIR", folder)
+    monkeypatch.setattr(server, "make_server", lambda app: SimpleNamespace(run=lambda sockets: 0))
+    result = CliRunner().invoke(cli.app, ["web", "-o", str(folder), "-p", "0", "--no-open"])
+    assert result.exit_code == 0 and folder.is_dir()
+
+
+def test_cli_without_the_web_packages(out, monkeypatch):
+    monkeypatch.setitem(sys.modules, "mic2md.server.app", None)
+    monkeypatch.delattr("mic2md.server.app")
+    result = CliRunner().invoke(cli.app, ["web", "-o", str(out)])
+    assert result.exit_code == 1 and "not complete" in result.output
+
+
+def test_cli_when_the_browser_does_not_open(out, tmp_path, monkeypatch):
+    def broken(url):
+        raise webbrowser.Error("could not locate runnable browser")
+
+    printed = threading.Event()
+    monkeypatch.setattr("webbrowser.open", broken)
+    say = cli.console.print
+    monkeypatch.setattr(
+        cli.console, "print", lambda *a, **k: (say(*a, **k), "Sign in" in str(a) and printed.set())
+    )
+    fake = SimpleNamespace(run=lambda sockets: printed.wait(5))
+    monkeypatch.setattr(server, "make_server", lambda app: fake)
+    result = CliRunner().invoke(cli.app, ["web", "-o", str(out), "-p", "0"])
+    assert result.exit_code == 0 and "/login?code=" in result.output
 
 
 def test_cli_port_in_use(out, tmp_path, monkeypatch):
@@ -883,7 +917,8 @@ def test_cli_port_in_use(out, tmp_path, monkeypatch):
     with server.bind(0) as taken:
         port = taken.getsockname()[1]
         result = CliRunner().invoke(cli.app, ["web", "-o", str(out), "--port", str(port)])
-    assert result.exit_code == 1 and "Can't listen on port" in result.output
+    assert result.exit_code == 1 and "another program uses it" in result.output
+    assert "--port" in result.output
 
 
 def test_cli_bad_key_file(out, tmp_path, monkeypatch):

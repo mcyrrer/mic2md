@@ -2,6 +2,7 @@
 Whisper and a fake Ollama."""
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -11,6 +12,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -1413,6 +1415,9 @@ def host(monkeypatch, client):
     host = ModelHost()
     url = f"http://127.0.0.1:{host.server.server_port}/model"
     monkeypatch.setattr(models.ModelSpec, "url", property(lambda self: url))
+    english = models.REGISTRY["en"]
+    right = hashlib.sha256(b"x" * 2000).hexdigest()
+    monkeypatch.setitem(english, "base.en", replace(english["base.en"], sha256=right))
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     client.recording.config.model_path = None
     client.recording.config.model_size = "base.en"
@@ -1501,6 +1506,20 @@ def test_a_failed_download_ends_the_start(client, studio, host, caplog):
     host.status = 200
     host.go.set()
     client.begin()
+
+
+def test_a_model_with_the_wrong_checksum_is_not_used(client, studio, host, monkeypatch):
+    english_models = models.REGISTRY["en"]
+    wrong = replace(english_models["base.en"], sha256="0" * 64)
+    monkeypatch.setitem(english_models, "base.en", wrong)
+    host.go.set()
+    client.post("/api/models/en/download")
+    problem = until(lambda: english(client)["error"])
+    assert problem["code"] == "download_damaged" and "checksum" in problem["message"]
+    client.post("/api/recordings", json={"cloud_shown": False})
+    failed = client.wait_for("done", "failed")
+    assert failed["error"] == problem and studio.opened == 0
+    assert not list(models.cache_dir().iterdir())
 
 
 def test_shutdown_ends_a_download(client, host):
