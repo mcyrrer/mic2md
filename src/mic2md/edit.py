@@ -9,6 +9,7 @@ and nothing should be written.
 from __future__ import annotations
 
 import re
+import sys
 from bisect import bisect_left
 from collections.abc import Callable, Iterable
 
@@ -49,6 +50,7 @@ from mic2md.writer import _SUMMARY_OPEN as SUMMARY_OPEN_MARK
 SUMMARY_EDITED = "summary_edited"
 BODY_EDITED = "body_edited"
 
+Place = tuple[int, int]
 Span = tuple[int, int, str]  # start, end, what to put there
 
 
@@ -65,21 +67,51 @@ def normalize(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _pairs(text: str) -> list[int]:
+    """Where the ``\\r\\n`` of ``text`` are in ``normalize(text)``."""
+    return [m.start() - n for n, m in enumerate(re.finditer("\r\n", text))]
+
+
 def _splice(text: str, spans: Iterable[Span]) -> str:
     """``text`` with ``spans`` replaced. Their places are those in ``normalize(text)``; the new
     text gets the line endings that the file has."""
-    pairs = [m.start() - n for n, m in enumerate(re.finditer("\r\n", text))]
+    pairs = _pairs(text)
     windows = len(pairs) * 2 > text.count("\n")
-    parts, at = [], 0
+    parts, at, at_plain = [], 0, 0
     for start, end, new in sorted(spans, key=lambda s: s[:2]):
+        start, end = max(start, at_plain), max(end, at_plain)  # one inside another
+        at_plain = end
         start, end = start + bisect_left(pairs, start), end + bisect_left(pairs, end)
         parts += [text[at:start], new.replace("\n", "\r\n") if windows else new]
         at = end
     return "".join([*parts, text[at:]])
 
 
+def replaces_edited(meta: dict[str, str], steps: Iterable[str]) -> list[str]:
+    """Those of the LLM ``steps`` that would replace something the user has changed."""
+    # Without llm_model the edited text is what polish starts from, and it is kept as the original.
+    edited = {
+        "polish": bool(meta.get("llm_model")) and flagged(meta, BODY_EDITED),
+        "summary": flagged(meta, SUMMARY_EDITED),
+    }
+    return [step for step in steps if edited.get(step)]
+
+
 def flagged(meta: dict[str, str], key: str) -> bool:
     return meta.get(key, "").strip("\"' ").lower() not in {"", *_NOT_SENSITIVE}
+
+
+def _in_body(text: str, change: Callable[[str, dict[str, str]], str]) -> str:
+    """``change`` with a file that has the same body but empty front matter, so that a long one is
+    only read once; and then with the real front matter again."""
+    plain = normalize(text)
+    meta, body = split_front_matter(plain)
+    if body == plain:
+        return change(text, meta)
+    head = len(plain) - len(body)
+    head += bisect_left(_pairs(text), head)
+    fence = "---\r\n" if "\r\n" in text[:head] else "---\n"
+    return text[:head] + change(fence * 2 + text[head:], meta).removeprefix(fence * 2)
 
 
 # --- front matter ---
@@ -180,19 +212,28 @@ class _Pieces:
     def text(self) -> str:
         return "".join(self._source[a:b] for a, b in self._parts)
 
-    def cut(self, start: int, end: int) -> None:
-        """Take away a part; the places are those in :attr:`text`."""
-        parts, at = [], 0
+    def cut(self, *places: tuple[int, int]) -> None:
+        """Take away parts; the places are those in :attr:`text`, in order. In one pass, since a
+        file can have a hundred thousand of them."""
+        left: list[Place] = []
+        cuts = iter([*places, (sys.maxsize, sys.maxsize)])
+        start, end = next(cuts)
+        at = 0  # where the part begins in the text
         for a, b in self._parts:
-            size = b - a
-            left, right = min(max(start - at, 0), size), min(max(end - at, 0), size)
-            parts += [(a, a + left), (a + right, b)] if left < right else [(a, b)]
+            begin, size = 0, b - a
+            while begin < size:
+                if end <= at + begin:
+                    start, end = next(cuts)
+                    continue
+                until = min(max(start - at, begin), size)
+                if begin < until:
+                    left.append((a + begin, a + until))
+                begin = min(max(end - at, until), size)
             at += size
-        self._parts = [(a, b) for a, b in parts if a < b]
+        self._parts = left
 
     def cut_actions(self) -> None:
-        for start, _, _, end in reversed(find_actions(self.text)):
-            self.cut(start, end)
+        self.cut(*((start, end) for start, _, _, end in find_actions(self.text)))
 
     def replace(self, new: str, otherwise: int) -> list[Span]:
         """Put ``new`` where the first text is, and remove the rest; with no text, it goes to the
@@ -211,19 +252,21 @@ def _body_pieces(plain: str) -> _Pieces:
     head = len(plain) - len(split_front_matter(plain)[1])
     pieces = _Pieces(plain, head, len(plain))
     if found := _find_summary(pieces.text):
-        pieces.cut(found[0], found[2])
+        pieces.cut((found[0], found[2]))
     pieces.cut_actions()
     text = pieces.text
     if found := _find_notes(text):
         # One line break stays, so that the text on both sides isn't joined.
-        pieces.cut(min(found[0] + 1, found[2]) if text[found[0]].isspace() else found[0], found[2])
-    text = pieces.text
-    for m in reversed(list(RAW_NOTE_LINE.finditer(text))):
-        pieces.cut(m.start(), m.end())
-    while found := _find_raw_section(pieces.text):
-        pieces.cut(found[0], found[2])
+        start = min(found[0] + 1, found[2]) if text[found[0]].isspace() else found[0]
+        pieces.cut((start, found[2]))
+    pieces.cut(*(m.span() for m in RAW_NOTE_LINE.finditer(pieces.text)))
+    text, sections, at = pieces.text, [], 0
+    while found := _find_raw_section(text, at):
+        sections.append((found[0], found[2]))
+        at = found[2]
+    pieces.cut(*sections)
     if m := _TRANSCRIPT_HEADING.match(pieces.text):
-        pieces.cut(0, m.end())
+        pieces.cut((0, m.end()))
     return pieces
 
 
@@ -247,6 +290,10 @@ def clean_body(body: str) -> str:
 
 def set_body(text: str, body: str) -> str:
     """Replace the text that is read; summary, actions, notes and an old file's original stay."""
+    return _in_body(text, lambda t, _: _set_body(t, body))
+
+
+def _set_body(text: str, body: str) -> str:
     plain, new = normalize(text), clean_body(body)
     if new == readable_body(plain):
         return text
@@ -266,6 +313,10 @@ def set_body(text: str, body: str) -> str:
 
 def set_summary(text: str, summary: str) -> str:
     """Replace, add or (with no text) remove the summary; a list of actions in it stays."""
+    return _in_body(text, lambda t, _: _set_summary(t, summary))
+
+
+def _set_summary(text: str, summary: str) -> str:
     plain = normalize(text)
     new = safe_markdown(normalize(summary)).strip()
     if not INVISIBLE.sub("", new).strip():
@@ -304,10 +355,13 @@ def set_summary(text: str, summary: str) -> str:
 MAX_NOTE_AT = 99 * 3600 + 59 * 60 + 59  # the file has two digits for the hours
 
 
-def clean_note(text: str) -> str:
-    """One line, as ``SessionWriter.append_note`` writes it."""
+def clean_note(text: str, *, timed: bool = True) -> str:
+    """One line, as ``SessionWriter.append_note`` writes it. A time that a note without one begins
+    with mustn't be read as its own."""
     line = " ".join(strip_control(" ".join(text.split())).split())
     line = line[:MAX_NOTE_CHARS].rstrip().replace("<!--", "<! --")
+    if not timed:
+        line = re.sub(r"\A(?=(?:\*\*|\[)\d\d:\d\d:\d\d(?:\*\*|\]))", r"\\", line)
     return line if INVISIBLE.sub("", line).strip() else ""
 
 
@@ -318,12 +372,16 @@ def _stamp(at: int) -> str:
 def add_note(text: str, note: str, at: int | None) -> str:
     """Add a typed note at its time among the others; without a time it goes last. One that is
     there already, with the same time, isn't added again: the page may not have got the answer."""
+    return _in_body(text, lambda t, meta: _add_note(t, note, at, meta.get("language", "en")))
+
+
+def _add_note(text: str, note: str, at: int | None, language: str) -> str:
     plain = normalize(text)
     before = extract_notes(plain)
     entry = note if at is None else f"[{_stamp(at)}] {note}"
     if at is not None and entry in before:
         return text
-    meta, body = split_front_matter(plain)
+    body = split_front_matter(plain)[1]
     head = len(plain) - len(body)
     block = _find_block(plain, NOTES_OPEN_MARK, NOTES_CLOSE_MARK, head)
     if block:
@@ -341,7 +399,7 @@ def add_note(text: str, note: str, at: int | None) -> str:
             entry = f"[{_stamp(at or 0)}] {note}"
             new = f"[{_stamp(at or 0)}] {NOTE_MARK} {note}\n"
         else:
-            new = format_notes([entry], meta.get("language", "en"))
+            new = format_notes([entry], language)
         spans = [(len(plain), len(plain), gap + new)]
     result = _splice(text, spans)
     now = normalize(result)

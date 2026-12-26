@@ -1,6 +1,7 @@
 """Changing parts of a session file, with everything else left byte for byte."""
 
 import random
+import time
 
 import pytest
 
@@ -222,3 +223,78 @@ def test_random_changes_leave_the_rest():
                 continue
             assert changed(text, new) <= {kind}
             text = new
+
+
+UNITS = {
+    "old originals": "<details><summary>Raw transcript</summary>a</details>x\n",
+    "actions": "<!-- mic2md:actions -->\n- [ ] a\n<!-- /mic2md:actions -->\nx\n",
+    "raw notes": "[00:00:01] NOTE: a\nx\n",
+    "open blocks": "<!-- mic2md:actions -->\n",
+    "line breaks": "\r\n",
+}
+
+
+@pytest.mark.parametrize("what", [*UNITS, "tags", "marks"])
+def test_two_megabytes_of_anything_are_quick(what):
+    size = 2_000_000
+    if what in UNITS:
+        text = "---\nllm_model: m\n---\n\n" + UNITS[what] * (size // len(UNITS[what]))
+    else:
+        unit = {"tags": " a\n", "marks": "sensitive: yes\n"}[what]
+        text = "---\ntags:\n" + unit * (size // len(unit)) + "---\nx"
+    changes = [
+        lambda: edit.set_body(text, "new"),
+        lambda: edit.set_summary(text, "s"),
+        lambda: edit.add_note(text, "n", 3),
+        lambda: edit.set_keys(text, {"tags": "[a]", "meeting": "x"}),
+    ]
+    for change in changes:
+        started = time.process_time()
+        try:
+            change()
+        except edit.EditError:
+            pass
+        assert time.process_time() - started < 6  # about 1 on a normal computer
+
+
+def test_the_parts_that_are_cut_away():
+    rng = random.Random(1)
+    for _ in range(300):
+        text = "".join(rng.choices("abc \n", k=30))
+        pieces, plain = edit._Pieces(text, 0, len(text)), text
+        for _ in range(3):
+            places = sorted(rng.sample(range(len(plain) + 1), min(6, len(plain) // 2 * 2)))
+            cuts = list(zip(places[::2], places[1::2], strict=True))
+            pieces.cut(*cuts)
+            for a, b in reversed(cuts):
+                plain = plain[:a] + plain[b:]
+            assert pieces.text == plain
+
+
+def test_a_change_that_reaches_further_is_refused(monkeypatch):
+    """The last look is there for the cases that nobody thought of."""
+    real = edit._splice
+    for old, new in (
+        ("Some text", "Other text"),
+        ("custom", "costum"),
+        ("Fix it", "Fix"),
+        ("second", "2"),
+    ):
+        with monkeypatch.context() as m:
+            m.setattr(edit, "_splice", lambda t, s, o=old, n=new: real(t, s).replace(o, n))
+            with pytest.raises(edit.EditError):
+                edit.set_keys(FULL, {"meeting": "x"})
+            if old not in ("Some text", "custom"):
+                with pytest.raises(edit.EditError):
+                    edit.set_body(FULL, "x")
+            if old != "custom":
+                with pytest.raises(edit.EditError):
+                    edit.set_summary(FULL, "x")
+
+
+@pytest.mark.parametrize("words", ["**00:00:01** x", "[00:00:09] y", "- **00:00:07** z", "### h"])
+@everywhere
+def test_a_note_that_begins_with_a_time(text, words):
+    note = edit.clean_note(words, timed=False)
+    new = edit.normalize(edit.add_note(text, note, None))
+    assert any(n.endswith(note) for n in extract_notes(new)) and note.endswith(words)
