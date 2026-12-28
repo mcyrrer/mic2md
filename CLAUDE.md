@@ -125,6 +125,19 @@ lauche.sh         Legacy record-then-transcribe script (predecessor, kept for re
    Polish first saves the raw transcript as `<name>.raw.md`, then replaces the text.
    `cli.StepPrinter` shows the events (spinner and streamed text on stderr, or the fullscreen view).
 
+## How agents work here
+
+- **A review covers one commit.** Any later change in `src/` needs a new independent review before it is
+  merged, also a fix for something a review found. Reading your own diff is not an independent review.
+- **Before you say "done" or merge**, name the last commit that was independently reviewed and list what has
+  come after it. If the list isn't empty, ask the user first.
+- **Say how you know.** For each claim: you ran it yourself, an agent reported it, or it isn't checked. Don't
+  write "never", "all" or "only" unless a test shows it.
+- **Ask before you change** the API contract, a default, or what is saved or deleted. List other decisions
+  you made yourself under "Own decisions" in the pull request.
+- **When a test is removed**, name the test that covers the behaviour now, or say that nothing does.
+- **Tests and scripts write only to temporary folders**, never to the user's home or `~/Documents`.
+
 ## Conventions and invariants
 
 - **UI goes to stderr** (`Console(stderr=True)`). stdout only gets the final document, and
